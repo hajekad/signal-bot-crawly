@@ -178,7 +178,7 @@ impl Config {
                 .to_string()
         });
 
-        let model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen3-coder:30b".to_string());
+        let model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "gurubot/jackrong-qwen3.5-claude-reasoning:latest".to_string());
 
         let poll_interval = match env::var("POLL_INTERVAL") {
             Ok(val) => val
