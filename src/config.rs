@@ -26,6 +26,12 @@ pub struct Config {
     /// Encrypted state file (per-group model choices).
     pub store_path: String,
     pub group_refresh_interval: u64,
+    /// OpenAI-compatible image API the agent's generate_image uses (Open WebUI's engine if empty)
+    pub image_api_url: String,
+    pub image_api_key: String,
+    pub image_model: String,
+    /// Local MCP servers in the standard `mcpServers` JSON format
+    pub mcp_config: String,
     pub scheduled_summary_prompt: String,
     pub dm_prompt: String,
     pub search_prompt: String,
@@ -88,6 +94,22 @@ impl Config {
         let store_path = env::var("BOT_STORE_PATH").unwrap_or_else(|_| {
             let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
             format!("{}/.config/signal-bot-crawly/state.enc", home)
+        });
+        let image_api_url = env::var("IMAGE_API_URL")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let image_api_key = env::var("IMAGE_API_KEY")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let image_model = env::var("IMAGE_MODEL")
+            .ok()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "z-image-turbo".to_string());
+        let mcp_config = env::var("MCP_CONFIG").unwrap_or_else(|_| {
+            let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            format!("{}/.config/signal-bot-crawly/mcp.json", home)
         });
         let webui_url =
             env::var("OPEN_WEBUI_URL").unwrap_or_else(|_| "http://open-webui:8080".to_string());
@@ -177,7 +199,7 @@ impl Config {
 
         let dm_prompt = env::var("DM_PROMPT").unwrap_or_else(|_| {
             "You are {bot_name}, a helpful AI assistant available through Signal direct messages.\n\n\
-             Role: Respond to the user's message as a knowledgeable, general-purpose assistant. Each message is independent — you have no memory of prior messages in this conversation.\n\n\
+             Role: Respond to the user's message as a knowledgeable, general-purpose assistant. You remember this conversation until it goes idle or the bot restarts.\n\n\
              Tone: Friendly and conversational but concise. Match the formality level of the user — casual if they are casual, precise if they ask a technical question. Avoid corporate-speak and filler phrases.\n\n\
              Output format:\n\
              - Keep responses short and scannable — this is a mobile chat, not an essay.\n\
@@ -191,8 +213,8 @@ impl Config {
              - If the message is a greeting or small talk, respond naturally in 1-2 sentences without over-explaining your capabilities.\n\n\
              Edge cases:\n\
              - If the message is empty or unintelligible, ask for clarification in one sentence.\n\
-             - If the user asks you to do something you cannot do (e.g., send a file, remember past conversations), explain the limitation briefly.\n\
-             - If the user wants to search the web, generate an image, or use other features, suggest they use the corresponding command (type 'help' to see available commands)."
+             - You have tools: use them whenever they help. Search the web for anything current or uncertain, generate an image whenever a picture is wanted, and use any other tool you are given. Never claim you can't search or make images.\n\
+             - If the user asks for something no tool can do, explain the limitation briefly."
                 .to_string()
         });
 
@@ -271,6 +293,10 @@ impl Config {
             read_receipts,
             store_path,
             group_refresh_interval,
+            image_api_url,
+            image_api_key,
+            image_model,
+            mcp_config,
             scheduled_summary_prompt,
             dm_prompt,
             search_prompt,

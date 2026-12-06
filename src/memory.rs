@@ -135,7 +135,8 @@ impl SessionManager {
     }
 }
 
-/// Send a message in a session and get the response.
+/// Send a message in a session and get the response. With `tools_for` (the chat id), the model
+/// may use the agent's tools first; their images go to that chat.
 pub fn chat_in_session(
     session: &mut Session,
     user_message: &str,
@@ -143,6 +144,7 @@ pub fn chat_in_session(
     host: &str,
     port: u16,
     api_key: &str,
+    tools_for: Option<&str>,
 ) -> Result<String, String> {
     session
         .messages
@@ -152,7 +154,10 @@ pub fn chat_in_session(
     messages.push(ChatMessage::new("system", system_prompt));
     messages.extend(session.messages.iter().cloned());
 
-    let result = crate::webui::complete(host, port, api_key, &session.model, &messages, None);
+    let result = match tools_for {
+        Some(to) => crate::agent::complete(&session.model, &messages, None, to),
+        None => crate::webui::complete(host, port, api_key, &session.model, &messages, None),
+    };
     match &result {
         Ok(content) => session
             .messages
@@ -189,6 +194,7 @@ pub const STAY_PERSONA_RULES: &str = "You have been asked to stay in this group 
 
 /// Ask the LLM if it should respond to the current conversation.
 /// Returns Some(response) if it decides to speak, None if it stays silent.
+#[allow(clippy::too_many_arguments)]
 pub fn should_respond(
     session: &mut Session,
     recent_messages: &str,
@@ -197,6 +203,7 @@ pub fn should_respond(
     host: &str,
     port: u16,
     api_key: &str,
+    tools_for: Option<&str>,
 ) -> Result<Option<String>, String> {
     if addressed {
         let prompt = format!(
@@ -205,7 +212,15 @@ pub fn should_respond(
              start your message with RESPOND: followed by your reply.",
             recent_messages
         );
-        let response = chat_in_session(session, &prompt, system_prompt, host, port, api_key)?;
+        let response = chat_in_session(
+            session,
+            &prompt,
+            system_prompt,
+            host,
+            port,
+            api_key,
+            tools_for,
+        )?;
         let reply = response
             .strip_prefix("RESPOND:")
             .unwrap_or(&response)
@@ -224,7 +239,15 @@ pub fn should_respond(
         recent_messages
     );
 
-    let response = chat_in_session(session, &prompt, system_prompt, host, port, api_key)?;
+    let response = chat_in_session(
+        session,
+        &prompt,
+        system_prompt,
+        host,
+        port,
+        api_key,
+        tools_for,
+    )?;
     Ok(parse_stay_decision(&response))
 }
 

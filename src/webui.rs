@@ -60,11 +60,67 @@ pub fn complete(
     temperature: Option<f64>,
 ) -> Result<String, String> {
     let json_body = completion_body(model, messages, temperature);
+    let body = post_completion(host, port, api_key, &json_body)?;
+    extract_reply(&body)
+}
+
+/// One model turn with `tools` offered: the assistant message, which may hold `tool_calls`.
+/// `messages` are OpenAI-format JSON (tool calls and results included); every text in them is
+/// redacted like in `completion_body`.
+pub fn complete_message(
+    host: &str,
+    port: u16,
+    api_key: &str,
+    model: &str,
+    messages: &[serde_json::Value],
+    temperature: Option<f64>,
+    tools: Option<&[serde_json::Value]>,
+) -> Result<serde_json::Value, String> {
+    let messages: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            if let Some(text) = m["content"].as_str() {
+                m["content"] = serde_json::json!(redact_phone_numbers(text));
+            }
+            m
+        })
+        .collect();
+    let mut body = serde_json::json!({"model": model, "messages": messages, "stream": false});
+    if REQUIRE_ZDR.load(std::sync::atomic::Ordering::Relaxed) {
+        body["provider"] = privacy_routing();
+    }
+    if let Some(t) = temperature {
+        body["temperature"] = serde_json::json!(t);
+    }
+    if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+        body["tools"] = serde_json::json!(tools);
+        body["tool_choice"] = serde_json::json!("auto");
+    }
+    let raw = post_completion(host, port, api_key, &body.to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid chat response ({}): {}", e, truncate(&raw, 200)))?;
+    let message = value["choices"][0]["message"].clone();
+    if message.is_null() {
+        return Err(format!(
+            "No message in chat response: {}",
+            truncate(&raw, 200)
+        ));
+    }
+    Ok(message)
+}
+
+fn post_completion(
+    host: &str,
+    port: u16,
+    api_key: &str,
+    json_body: &str,
+) -> Result<String, String> {
     let (status, body) = http::http_post_with_auth(
         host,
         port,
         "/api/chat/completions",
-        &json_body,
+        json_body,
         Some(api_key),
     )?;
     if status != 200 {
@@ -83,7 +139,7 @@ pub fn complete(
             hint
         ));
     }
-    extract_reply(&body)
+    Ok(body)
 }
 
 /// The assistant text from an OpenAI-format chat completion response.

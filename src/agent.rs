@@ -1,0 +1,643 @@
+//! Tools for the model: web search, image generation, skills and any MCP server, and the loop
+//! that lets the model call them before it answers.
+//!
+//! Everything is configured in Open WebUI, which already has the UI for it: MCP servers under
+//! Admin Settings → External Tools, skills under Workspace → Skills. A local `mcp.json` in the
+//! standard `mcpServers` format adds servers Open WebUI can't run (stdio commands). The registry
+//! is rebuilt in the background every few minutes, so changes apply without a restart.
+
+use crate::mcp;
+use crate::memory::ChatMessage;
+use crate::{http, signal, webui};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
+
+/// Model turns per answer; the last one gets no tools, so it has to answer.
+const MAX_ROUNDS: usize = 8;
+/// Longest tool result handed back to the model, in characters.
+const MAX_RESULT_CHARS: usize = 16000;
+
+/// Where the agent's services are; set once at startup.
+#[derive(Clone)]
+pub struct Settings {
+    pub webui_host: String,
+    pub webui_port: u16,
+    pub webui_api_key: String,
+    /// OpenAI-compatible image API (e.g. https://api.openuncensored.com/v1); Open WebUI's
+    /// image engine when empty
+    pub image_api_url: String,
+    pub image_api_key: String,
+    /// Model when the agent doesn't pick one
+    pub image_model: String,
+    /// Local MCP config in the standard `mcpServers` format
+    pub mcp_config: String,
+}
+
+static SETTINGS: OnceLock<Settings> = OnceLock::new();
+static REGISTRY: RwLock<Option<Arc<Registry>>> = RwLock::new(None);
+static REFRESHING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Debug)]
+struct Skill {
+    id: String,
+    name: String,
+    description: String,
+    content: String,
+}
+
+#[derive(Clone, Debug)]
+struct ImageModel {
+    id: String,
+    about: String,
+}
+
+enum Route {
+    WebSearch,
+    GenerateImage,
+    LoadSkill,
+    ReadSkillFile,
+    Mcp(Arc<mcp::Server>, String),
+}
+
+#[derive(Default)]
+struct Registry {
+    servers: Vec<Arc<mcp::Server>>,
+    skills: Vec<Skill>,
+    tools: Vec<Value>,
+    routes: HashMap<String, Route>,
+    /// MCP server instructions, added to the system prompt
+    instructions: String,
+}
+
+pub fn init(settings: Settings) {
+    let _ = SETTINGS.set(settings);
+    refresh_in_background();
+}
+
+/// Rebuild the registry off the event loop; slow or dead servers never hold up replies.
+pub fn refresh_in_background() {
+    if REFRESHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let registry = build();
+        let summary = format!(
+            "Agent tools: {} ({} MCP server(s), {} skill(s))",
+            registry.tools.len(),
+            registry.servers.len(),
+            registry.skills.len()
+        );
+        *REGISTRY.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(registry));
+        println!("{}", summary);
+        REFRESHING.store(false, Ordering::SeqCst);
+    });
+}
+
+fn current() -> Option<Arc<Registry>> {
+    REGISTRY.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn settings() -> &'static Settings {
+    SETTINGS.get().expect("agent::init not called")
+}
+
+fn build() -> Registry {
+    let s = settings();
+    let previous = current();
+    let mut reg = Registry::default();
+
+    // MCP servers: Open WebUI's connections, then the local file
+    let mut configs: Vec<mcp::ServerConfig> = Vec::new();
+    match http::http_get_with_auth(
+        &s.webui_host,
+        s.webui_port,
+        "/api/v1/configs/tool_servers",
+        &s.webui_api_key,
+    ) {
+        Ok((200, body)) => {
+            let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let (found, skipped) = mcp::parse_openwebui_connections(&v);
+            configs.extend(found);
+            for s in skipped {
+                eprintln!("MCP server skipped: {}", s);
+            }
+        }
+        Ok((401 | 403, _)) => eprintln!(
+            "Open WebUI's MCP servers need an admin API key; only the local MCP config is used"
+        ),
+        Ok((status, _)) => eprintln!("Reading Open WebUI's MCP servers failed (HTTP {})", status),
+        Err(e) => eprintln!("Reading Open WebUI's MCP servers failed: {}", e),
+    }
+    if let Ok(text) = std::fs::read_to_string(&s.mcp_config) {
+        match mcp::parse_config_file(&text) {
+            Ok(found) => configs.extend(found),
+            Err(e) => eprintln!("{}", e),
+        }
+    }
+    for config in configs {
+        // Keep a working connection (and a running stdio server) when nothing changed
+        let kept = previous
+            .as_ref()
+            .and_then(|p| p.servers.iter().find(|s| s.config == config).cloned());
+        let server = match kept {
+            Some(s) => s,
+            None => match mcp::Server::connect(config.clone()) {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    eprintln!("MCP server '{}' unavailable: {}", config.name, e);
+                    continue;
+                }
+            },
+        };
+        reg.servers.push(server);
+    }
+
+    reg.skills = fetch_skills(s);
+    let image_models = fetch_image_models(s);
+
+    reg.add(
+        "web_search",
+        "Search the web for current information: news, prices, weather, facts you are unsure of. \
+         Returns result snippets with links.",
+        json!({"type": "object", "properties": {"query": {"type": "string", "description": "The search query"}}, "required": ["query"]}),
+        Route::WebSearch,
+    );
+    reg.add(
+        "generate_image",
+        &image_tool_description(&image_models),
+        image_tool_schema(&image_models),
+        Route::GenerateImage,
+    );
+    if !reg.skills.is_empty() {
+        let list: Vec<String> = reg
+            .skills
+            .iter()
+            .map(|k| format!("- {}: {}", k.name, k.description))
+            .collect();
+        reg.add(
+            "load_skill",
+            &format!(
+                "Load a skill's full instructions before doing a task it covers. Skills:\n{}",
+                list.join("\n")
+            ),
+            json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
+            Route::LoadSkill,
+        );
+        reg.add(
+            "read_skill_file",
+            "Read a file that a loaded skill refers to.",
+            json!({"type": "object", "properties": {"name": {"type": "string", "description": "The skill"},
+                   "path": {"type": "string", "description": "File path inside the skill"}}, "required": ["name", "path"]}),
+            Route::ReadSkillFile,
+        );
+    }
+    let servers = reg.servers.clone();
+    let mut instructions = Vec::new();
+    for server in &servers {
+        if let Some(i) = &server.instructions {
+            instructions.push(format!("Tools from {}: {}", server.config.name, i.trim()));
+        }
+        for t in &server.tools {
+            let name = tool_name(&server.config.name, &t.name);
+            reg.add(
+                &name,
+                &t.description,
+                t.input_schema.clone(),
+                Route::Mcp(server.clone(), t.name.clone()),
+            );
+        }
+    }
+    reg.instructions = instructions.join("\n\n");
+    reg
+}
+
+impl Registry {
+    fn add(&mut self, name: &str, description: &str, parameters: Value, route: Route) {
+        if self.routes.contains_key(name) {
+            return;
+        }
+        self.tools.push(json!({"type": "function", "function": {
+            "name": name, "description": description, "parameters": parameters}}));
+        self.routes.insert(name.to_string(), route);
+    }
+}
+
+/// `server_tool`, in the characters and length providers accept.
+fn tool_name(server: &str, tool: &str) -> String {
+    let raw = format!("{}_{}", server, tool);
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    clean.chars().take(64).collect()
+}
+
+fn fetch_skills(s: &Settings) -> Vec<Skill> {
+    match http::http_get_with_auth(
+        &s.webui_host,
+        s.webui_port,
+        "/api/v1/skills/",
+        &s.webui_api_key,
+    ) {
+        Ok((200, body)) => serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter(|k| k["is_active"].as_bool() != Some(false))
+            .filter_map(|k| {
+                Some(Skill {
+                    id: k["id"].as_str()?.to_string(),
+                    name: k["name"].as_str()?.to_string(),
+                    description: k["description"].as_str().unwrap_or("").to_string(),
+                    content: k["content"].as_str().unwrap_or("").to_string(),
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The image API's catalog (OpenUncensored lists descriptions and prompt tips per model).
+fn fetch_image_models(s: &Settings) -> Vec<ImageModel> {
+    if s.image_api_url.is_empty() {
+        return Vec::new();
+    }
+    let agent = mcp::http_agent(Duration::from_secs(20));
+    let url = format!("{}/images/models", s.image_api_url.trim_end_matches('/'));
+    let Ok(mut resp) = agent
+        .get(&url)
+        .header("Authorization", &format!("Bearer {}", s.image_api_key))
+        .call()
+    else {
+        return Vec::new();
+    };
+    let Ok(v) = resp.body_mut().read_json::<Value>() else {
+        return Vec::new();
+    };
+    let list = v["data"]
+        .as_array()
+        .or(v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    list.iter()
+        .filter(|m| {
+            m["operations"]
+                .as_array()
+                .is_none_or(|ops| ops.iter().any(|o| o == "generate"))
+        })
+        .filter_map(|m| {
+            Some(ImageModel {
+                id: m["id"].as_str()?.to_string(),
+                about: m["description"].as_str().unwrap_or("").to_string(),
+            })
+        })
+        .collect()
+}
+
+fn image_tool_description(models: &[ImageModel]) -> String {
+    let mut d = String::from(
+        "Generate an image and send it to the chat. Use it whenever someone asks for a picture or \
+         one would clearly help. You are the art director: write a detailed positive prompt \
+         (subject, composition, style, lighting, camera or medium) in the prompt style the chosen \
+         model expects, and a negative prompt listing what to keep out (artifacts, extra limbs, \
+         text, watermarks, plus anything unwanted for this image). The image is delivered \
+         automatically; afterwards just say a short line about it, don't describe the prompt.",
+    );
+    if !models.is_empty() {
+        d.push_str("\n\nModels (pick the best fit):");
+        for m in models {
+            d.push_str(&format!("\n- {}: {}", m.id, m.about));
+        }
+    }
+    d
+}
+
+fn image_tool_schema(models: &[ImageModel]) -> Value {
+    let mut model = json!({"type": "string", "description": "Image model id"});
+    if !models.is_empty() {
+        model["enum"] = json!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>());
+    }
+    json!({"type": "object", "properties": {
+        "prompt": {"type": "string", "description": "Positive prompt"},
+        "negative_prompt": {"type": "string", "description": "What to keep out of the image"},
+        "model": model,
+        "size": {"type": "string", "enum": ["1024x1024", "1024x1536", "1536x1024", "1024x1792", "1792x1024"],
+                 "description": "Portrait, landscape or square"}
+    }, "required": ["prompt"]})
+}
+
+/// The tool specs for a request, or None when there are none.
+pub fn tools() -> Option<(Vec<Value>, String)> {
+    let reg = current()?;
+    (!reg.tools.is_empty()).then(|| (reg.tools.clone(), reg.instructions.clone()))
+}
+
+/// Run one tool call for the chat `to`. Images go straight to the chat; the text goes back to
+/// the model.
+pub fn execute(name: &str, arguments: &str, to: &str) -> String {
+    let Some(reg) = current() else {
+        return "Tools are not ready yet.".to_string();
+    };
+    let Some(route) = reg.routes.get(name) else {
+        return format!("There is no tool called {}.", name);
+    };
+    let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+    let s = settings();
+    println!("Tool call: {}", name);
+    signal::typing(to, false);
+    let text = match route {
+        Route::WebSearch => {
+            let query = args["query"].as_str().unwrap_or("");
+            webui::web_search(&s.webui_host, s.webui_port, &s.webui_api_key, query)
+                .unwrap_or_else(|e| format!("Search failed: {}", e))
+        }
+        Route::GenerateImage => match generate_image(s, &args) {
+            Ok((model, png)) => {
+                match signal::send_images(to, "", &[("image.png".to_string(), png)]) {
+                    Ok(()) => format!("The image ({}) has been sent to the chat.", model),
+                    Err(e) => format!("The image was made but could not be sent: {}", e),
+                }
+            }
+            Err(e) => format!("Image generation failed: {}", e),
+        },
+        Route::LoadSkill => {
+            let wanted = args["name"].as_str().unwrap_or("");
+            match find_skill(&reg, wanted) {
+                Some(k) => {
+                    let files = skill_files(s, k);
+                    if files.is_empty() {
+                        k.content.clone()
+                    } else {
+                        format!("{}\n\nFiles in this skill: {}", k.content, files.join(", "))
+                    }
+                }
+                None => format!("No skill called {}.", wanted),
+            }
+        }
+        Route::ReadSkillFile => {
+            let wanted = args["name"].as_str().unwrap_or("");
+            let path = args["path"].as_str().unwrap_or("");
+            match find_skill(&reg, wanted) {
+                Some(k) => read_skill_file(s, k, path).unwrap_or_else(|e| e),
+                None => format!("No skill called {}.", wanted),
+            }
+        }
+        Route::Mcp(server, tool) => match server.call(tool, args) {
+            Ok(out) => {
+                if !out.images.is_empty() {
+                    if let Err(e) = signal::send_images(to, "", &out.images) {
+                        eprintln!("Sending a tool's image failed: {}", e);
+                    }
+                }
+                if out.is_error {
+                    format!("The tool reported an error: {}", out.text)
+                } else {
+                    out.text
+                }
+            }
+            Err(e) => {
+                // A dropped connection or expired session: reconnect on the next refresh
+                refresh_in_background();
+                format!("The tool failed: {}", e)
+            }
+        },
+    };
+    text.chars().take(MAX_RESULT_CHARS).collect()
+}
+
+fn find_skill<'a>(reg: &'a Registry, name: &str) -> Option<&'a Skill> {
+    reg.skills
+        .iter()
+        .find(|k| k.name.eq_ignore_ascii_case(name.trim()) || k.id == name.trim())
+}
+
+fn skill_files(s: &Settings, skill: &Skill) -> Vec<String> {
+    let path = format!("/api/v1/skills/id/{}/files", skill.id);
+    match http::http_get_with_auth(&s.webui_host, s.webui_port, &path, &s.webui_api_key) {
+        Ok((200, body)) => serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v["files"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|f| f["path"].as_str().map(str::to_string))
+            .filter(|p| p != "SKILL.md")
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn read_skill_file(s: &Settings, skill: &Skill, file: &str) -> Result<String, String> {
+    let list_path = format!("/api/v1/skills/id/{}/files", skill.id);
+    let version =
+        match http::http_get_with_auth(&s.webui_host, s.webui_port, &list_path, &s.webui_api_key) {
+            Ok((200, body)) => serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v["version_id"].as_str().map(str::to_string))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+    let enc = |v: &str| -> String {
+        v.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{:02X}", b),
+            })
+            .collect()
+    };
+    let path = format!(
+        "/api/v1/skills/id/{}/files/content?path={}&version_id={}",
+        skill.id,
+        enc(file),
+        enc(&version)
+    );
+    match http::request(
+        "GET",
+        &s.webui_host,
+        s.webui_port,
+        &path,
+        None,
+        Some(&s.webui_api_key),
+        30,
+    ) {
+        Ok((200, bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok((status, _)) => Err(format!("Could not read {} (HTTP {}).", file, status)),
+        Err(e) => Err(format!("Could not read {}: {}", file, e)),
+    }
+}
+
+/// (model used, image bytes) from the image API, or Open WebUI's engine when none is set.
+fn generate_image(s: &Settings, args: &Value) -> Result<(String, Vec<u8>), String> {
+    use base64::prelude::*;
+    let prompt = args["prompt"].as_str().unwrap_or("").trim();
+    if prompt.is_empty() {
+        return Err("no prompt".to_string());
+    }
+    if s.image_api_url.is_empty() {
+        let url = webui::generate_image(&s.webui_host, s.webui_port, &s.webui_api_key, prompt)?;
+        let png = webui::download_image(&s.webui_host, s.webui_port, &s.webui_api_key, &url);
+        webui::delete_generated_image(&s.webui_host, s.webui_port, &s.webui_api_key, &url);
+        return png.map(|p| ("default".to_string(), p));
+    }
+    let model = args["model"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .unwrap_or(&s.image_model)
+        .to_string();
+    let mut body = json!({"model": model, "prompt": prompt, "n": 1, "response_format": "b64_json"});
+    if let Some(n) = args["negative_prompt"]
+        .as_str()
+        .filter(|n| !n.trim().is_empty())
+    {
+        body["negative_prompt"] = json!(n);
+    }
+    if let Some(size) = args["size"].as_str() {
+        body["size"] = json!(size);
+    }
+    let agent = mcp::http_agent(Duration::from_secs(300));
+    let url = format!(
+        "{}/images/generations",
+        s.image_api_url.trim_end_matches('/')
+    );
+    let mut resp = agent
+        .post(&url)
+        .header("Authorization", &format!("Bearer {}", s.image_api_key))
+        .send_json(&body)
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let v: Value = resp
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024 * 1024)
+        .read_json()
+        .map_err(|e| e.to_string())?;
+    if status != 200 {
+        let msg = v["error"]["message"].as_str().unwrap_or("error");
+        return Err(format!("HTTP {}: {}", status, msg));
+    }
+    let b64 = v["data"][0]["b64_json"]
+        .as_str()
+        .or_else(|| {
+            v["data"][0]["url"]
+                .as_str()
+                .and_then(|u| u.split_once("base64,").map(|(_, d)| d))
+        })
+        .ok_or("no image in the response")?;
+    let png = BASE64_STANDARD.decode(b64).map_err(|e| e.to_string())?;
+    Ok((model, png))
+}
+
+/// A chat completion where the model may call tools first. `to` is the chat that receives
+/// any images. Only the final text comes back.
+pub fn complete(
+    model: &str,
+    messages: &[ChatMessage],
+    temperature: Option<f64>,
+    to: &str,
+) -> Result<String, String> {
+    let s = settings();
+    let Some((tools, instructions)) = tools() else {
+        return webui::complete(
+            &s.webui_host,
+            s.webui_port,
+            &s.webui_api_key,
+            model,
+            messages,
+            temperature,
+        );
+    };
+    let mut convo: Vec<Value> = messages
+        .iter()
+        .map(|m| json!({"role": m.role, "content": m.content}))
+        .collect();
+    if !instructions.is_empty() {
+        match convo.first_mut() {
+            Some(first) if first["role"] == "system" => {
+                let text = format!(
+                    "{}\n\n{}",
+                    first["content"].as_str().unwrap_or(""),
+                    instructions
+                );
+                first["content"] = json!(text);
+            }
+            _ => convo.insert(0, json!({"role": "system", "content": instructions})),
+        }
+    }
+    for round in 0..MAX_ROUNDS {
+        let offer = round + 1 < MAX_ROUNDS;
+        let message = webui::complete_message(
+            &s.webui_host,
+            s.webui_port,
+            &s.webui_api_key,
+            model,
+            &convo,
+            temperature,
+            offer.then_some(tools.as_slice()),
+        )?;
+        let calls = message["tool_calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if calls.is_empty() {
+            return message["content"]
+                .as_str()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| "The model returned an empty answer".to_string());
+        }
+        convo.push(
+            json!({"role": "assistant", "content": message["content"].as_str().unwrap_or(""),
+                          "tool_calls": calls}),
+        );
+        for call in &calls {
+            let name = call["function"]["name"].as_str().unwrap_or("");
+            let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
+            let result = execute(name, arguments, to);
+            convo.push(json!({"role": "tool", "tool_call_id": call["id"], "content": result}));
+        }
+    }
+    Err("The model kept calling tools without answering".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tool_names_are_valid_for_providers() {
+        assert_eq!(
+            tool_name("open-uncensored", "generate_image"),
+            "open-uncensored_generate_image"
+        );
+        assert_eq!(tool_name("my server", "do.it"), "my_server_do_it");
+        assert_eq!(tool_name(&"x".repeat(50), &"y".repeat(50)).len(), 64);
+    }
+
+    #[test]
+    fn test_image_tool_lists_models_as_choices() {
+        let models = vec![ImageModel {
+            id: "pony-diffusion-v6".into(),
+            about: "Start prompts with score_9".into(),
+        }];
+        assert!(image_tool_description(&models)
+            .contains("pony-diffusion-v6: Start prompts with score_9"));
+        assert_eq!(
+            image_tool_schema(&models)["properties"]["model"]["enum"],
+            json!(["pony-diffusion-v6"])
+        );
+        assert!(image_tool_schema(&[])["properties"]["model"]
+            .get("enum")
+            .is_none());
+    }
+}

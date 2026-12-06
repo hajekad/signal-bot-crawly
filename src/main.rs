@@ -1,8 +1,10 @@
+mod agent;
 mod cards;
 mod config;
 mod crypto;
 mod http;
 mod json;
+mod mcp;
 mod memory;
 mod rpc;
 mod scheduler;
@@ -41,6 +43,9 @@ fn main() {
         }
     };
 
+    // ring builds anywhere without cmake; it lacks only post-quantum key exchange
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     webui::set_require_zdr(config.require_zdr);
     if !config.require_zdr {
         eprintln!("Warning: REQUIRE_ZDR=false; LLM requests don't ask for zero data retention");
@@ -60,6 +65,16 @@ fn main() {
     println!("Schedule: {:?}", config.schedule);
     println!("Model: {}", config.model);
     println!("Open WebUI: {}:{}", config.webui_host, config.webui_port);
+
+    agent::init(agent::Settings {
+        webui_host: config.webui_host.clone(),
+        webui_port: config.webui_port,
+        webui_api_key: config.webui_api_key.clone(),
+        image_api_url: config.image_api_url.clone(),
+        image_api_key: config.image_api_key.clone(),
+        image_model: config.image_model.clone(),
+        mcp_config: config.mcp_config.clone(),
+    });
 
     // A missing socket on a cold boot exits here; the service manager restarts us.
     if let Err(e) = signal::connect(&config.signal_cli, TICK) {
@@ -159,6 +174,10 @@ fn main() {
                 }
             }
             signal::purge_attachments(&config.attachments_dir, ATTACHMENT_MAX_AGE);
+            if last_group_refresh != 0 {
+                // New MCP servers, tools and skills from Open WebUI or the local config
+                agent::refresh_in_background();
+            }
             last_group_refresh = now;
         }
 
@@ -736,14 +755,19 @@ fn main() {
                         name,
                         true,
                         &persona_notes(&card, true, known),
+                        &send_id,
                     ),
-                    None => webui::chat(
-                        &config.webui_host,
-                        config.webui_port,
-                        &config.webui_api_key,
+                    None => agent::complete(
                         model,
-                        &group_reply_prompt(&config.bot_name, known),
-                        &user_message,
+                        &[
+                            memory::ChatMessage::new(
+                                "system",
+                                &group_reply_prompt(&config.bot_name, known),
+                            ),
+                            memory::ChatMessage::new("user", &user_message),
+                        ],
+                        Some(0.3),
+                        &send_id,
                     ),
                 };
                 match reply {
@@ -833,6 +857,7 @@ fn main() {
                         &config.webui_host,
                         config.webui_port,
                         &config.webui_api_key,
+                        Some(&group_id),
                     ) {
                         Ok(Some(response)) => {
                             let response = match &persona {
@@ -861,7 +886,7 @@ fn main() {
             println!("DM received");
             send_typing(&config, sender);
             let model = group_models.get(sender).unwrap_or(config.model.as_str());
-            let user_name = msg.sender_name.as_deref().unwrap_or("User");
+            let user_name = sender_label(msg);
 
             let reply = match cards.active(sender) {
                 Some(card) => {
@@ -875,6 +900,7 @@ fn main() {
                         user_name,
                         false,
                         &persona_notes(&card, false, &[]),
+                        sender,
                     )
                 }
                 None => memory::chat_in_session(
@@ -884,6 +910,7 @@ fn main() {
                     &config.webui_host,
                     config.webui_port,
                     &config.webui_api_key,
+                    Some(sender),
                 ),
             };
 
@@ -1102,7 +1129,8 @@ fn group_reply_prompt(bot_name: &str, known: &[(String, String)]) -> String {
         "You are {}, a participant in a Signal group chat. Someone just spoke to you directly, \
          so always answer them. Be concise and natural, like a person in a chat, not an assistant. \
          Reply in the language they wrote in. Use markdown sparingly. \
-         For web search, images or summaries, people tag you with: search <query>, imagine <prompt>, summarize. {}",
+         Use your tools when they help: search the web for anything current, make an image when \
+         someone wants a picture. {}",
         name,
         tagging_hint(known)
     )
@@ -1322,25 +1350,21 @@ fn persona_notes(card: &tavern::Card, group: bool, known: &[(String, String)]) -
 }
 
 /// The next persona reply for a conversation `log` (which already holds the latest message).
+/// The character can use the agent's tools; images go to the chat `to`.
+#[allow(clippy::too_many_arguments)]
 fn persona_reply(
-    config: &config::Config,
+    _config: &config::Config,
     card: &tavern::Card,
     model: &str,
     log: &mut Vec<memory::ChatMessage>,
     user: &str,
     group: bool,
     notes: &str,
+    to: &str,
 ) -> Result<String, String> {
     let setting = tavern::Setting { user, group, notes };
     let messages = card.build_messages(&setting, log);
-    let reply = webui::complete(
-        &config.webui_host,
-        config.webui_port,
-        &config.webui_api_key,
-        model,
-        &messages,
-        None,
-    )?;
+    let reply = agent::complete(model, &messages, None, to)?;
     let reply = card.clean_reply(&reply);
     log.push(memory::ChatMessage::new("assistant", &reply));
     memory::trim_history(log);
@@ -2443,6 +2467,10 @@ mod tests {
             read_receipts: true,
             store_path: "/nonexistent/state.enc".to_string(),
             group_refresh_interval: 300,
+            image_api_url: String::new(),
+            image_api_key: String::new(),
+            image_model: "z-image-turbo".to_string(),
+            mcp_config: "/nonexistent/mcp.json".to_string(),
             summary_prompt: "summary".to_string(),
             scheduled_summary_prompt: "scheduled".to_string(),
             dm_prompt: "dm".to_string(),
