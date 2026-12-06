@@ -1335,19 +1335,34 @@ fn push_user_line(log: &mut Vec<memory::ChatMessage>, line: &str) {
 
 /// How the chat platform works, for the character's definition.
 fn persona_notes(card: &tavern::Card, group: bool, known: &[(String, String)]) -> String {
-    if group {
+    let me = card.display_name();
+    let place = if group {
         format!(
             "This roleplay happens in a Signal group chat with several real people; their messages \
              are prefixed with their names. Write only {}'s next message, with no name prefix. {}",
-            card.display_name(),
+            me,
             tagging_hint(known)
         )
     } else {
         format!(
             "This roleplay happens in a private Signal chat. Write only {}'s next message, with no name prefix.",
-            card.display_name()
+            me
         )
-    }
+    };
+    format!("{} {}", place, persona_tools_note(me, &bot_identity().1))
+}
+
+/// A character plays the bot: tags of the bot address them, and the bot's tools are theirs.
+fn persona_tools_note(me: &str, bot_name: &str) -> String {
+    format!(
+        "In this chat you, {me}, are the one people reach as @{bot}: a message to @{bot} is a \
+         message to you, and there is no separate {bot} to hand anything to. You have tools (web \
+         search, image generation and more). When someone asks you to find, check or research \
+         something, or wants a picture, use the tools yourself and answer with what you found, \
+         staying in character.",
+        me = me,
+        bot = bot_name
+    )
 }
 
 /// The next persona reply for a conversation `log` (which already holds the latest message).
@@ -2479,6 +2494,13 @@ mod tests {
             search_prompt: "search".to_string(),
             fact_check_prompt: "fact_check".to_string(),
         }
+    }
+
+    #[test]
+    fn test_persona_knows_it_is_the_bot() {
+        let note = persona_tools_note("2B", "Crawly");
+        assert!(note.contains("a message to @Crawly is a message to you"));
+        assert!(note.contains("use the tools yourself"));
     }
 
     #[test]
