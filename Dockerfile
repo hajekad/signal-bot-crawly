@@ -8,7 +8,8 @@ COPY src ./src
 RUN touch src/main.rs && cargo build --release
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates && adduser -D appuser
+RUN apk add --no-cache ca-certificates && adduser -D appuser \
+    && mkdir /data && chown appuser /data && chmod 700 /data
 COPY --from=builder /app/target/release/signal-bot-crawly /usr/local/bin/signal-bot
 USER appuser
 CMD ["signal-bot"]

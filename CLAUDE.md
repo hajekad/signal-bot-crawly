@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Signal Bot Crawly is a self-hosted Signal messenger bot written in **pure Rust with zero external crate dependencies** (only std library). It bridges Signal group chats with Open WebUI to provide LLM-powered chat summaries, web search, image generation, and fact-checking. All HTTP, JSON, Base64, and cron scheduling are hand-implemented.
+Signal Bot Crawly is a self-hosted Signal messenger bot written in **Rust with a few well-trusted, standard crates** (serde_json, RustCrypto, regex, base64). It bridges Signal group chats with Open WebUI to provide LLM-powered chat summaries, web search, image generation, fact-checking and character personas (Tavern cards). HTTP to the local services and cron scheduling are hand-implemented.
 
 ## Build & Run Commands
 
@@ -68,13 +68,18 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 | `http.rs` | Hand-written HTTP/1.1 client with chunked transfer encoding, Bearer auth, retry logic |
 | `json.rs` | Hand-written JSON parser: extract strings/numbers/arrays, escape handling, nested structures |
 | `scheduler.rs` | Cron-like scheduling with calendar math (leap years, month lengths, UTC) |
-| `base64.rs` | Base64 encoder for image attachment payloads |
+| `crypto.rs` | XChaCha20-Poly1305 sealing with HKDF-SHA256 keys; legacy ChaCha20 reader for migration |
+| `store.rs` | Encrypted key-value store and sealed-file helpers |
+| `memory.rs` | In-memory conversation sessions (DMs, stay mode) |
+| `tavern.rs` | Character cards (V1/V2/V3 PNG), macros, lorebook, SillyTavern-order prompts |
+| `cards.rs` | Per-chat encrypted card storage and the picked persona (persists across restarts) |
 
 ### Key Design Decisions
 
-- **Zero dependencies**: All protocol handling (HTTP, JSON, Base64) is hand-implemented using only std. This is intentional — do not add external crates.
+- **Dependencies**: only well-trusted, standard crates (serde/serde_json, RustCrypto, regex, base64). Don't hand-roll crypto or parsers that a standard crate covers, and don't add crates beyond that kind.
+- **Privacy**: every LLM request goes through `webui::completion_body`, which adds `provider.zdr`/`data_collection: deny`. Never log message content, prompts, phone numbers or group names. Delete received attachments after use. Keep conversations in memory only.
 - **Blocking I/O**: Uses `thread::sleep` for polling, no async runtime. The 30-second poll interval is the core loop cadence.
-- **In-memory state only**: Messages stored in `HashMap<group_id, Vec<Message>>`, archive in `HashMap<timestamp, Message>`. No database or persistence. Archive caps at ~10k entries (evicts oldest at 12k).
+- **In-memory state only**: Messages stored in `HashMap<group_id, Vec<Message>>`, archive in `HashMap<timestamp, Message>`. Only settings (models, personas) and uploaded character cards persist, encrypted. Archive caps at ~10k entries (evicts oldest at 12k).
 - **Destructive message reads**: Signal API returns messages once — they're consumed on read. Messages must be archived immediately.
 - **Release profile optimized for size**: `-Oz`, LTO, single codegen unit, panic=abort, stripped binary.
 

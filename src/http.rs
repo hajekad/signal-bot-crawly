@@ -168,6 +168,76 @@ fn read_with_retry(stream: &mut TcpStream, max_secs: u64) -> Result<Vec<u8>, Str
     Ok(response)
 }
 
+/// One HTTP/1.1 request with any method and a byte body; returns the status and raw body bytes.
+/// `timeout_secs` bounds the total wait for the response.
+pub fn request(
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    body: Option<(&str, &[u8])>,
+    api_key: Option<&str>,
+    timeout_secs: u64,
+) -> Result<(u16, Vec<u8>), String> {
+    let addr = format!("{}:{}", host, port);
+    let mut stream =
+        TcpStream::connect(&addr).map_err(|e| format!("Failed to connect to {}: {}", addr, e))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| e.to_string())?;
+
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
+        method, path, host, port
+    );
+    if let Some(key) = api_key {
+        head.push_str(&format!("Authorization: Bearer {}\r\n", key));
+    }
+    match body {
+        Some((content_type, data)) => head.push_str(&format!(
+            "Content-Type: {}\r\nContent-Length: {}\r\n\r\n",
+            content_type,
+            data.len()
+        )),
+        None => head.push_str("Content-Length: 0\r\n\r\n"),
+    }
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| match body {
+            Some((_, data)) => stream.write_all(data),
+            None => Ok(()),
+        })
+        .map_err(|e| format!("Failed to write request: {}", e))?;
+
+    let response = read_with_retry(&mut stream, timeout_secs)?;
+    parse_raw_response(&response)
+}
+
+fn parse_raw_response(response: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let sep = b"\r\n\r\n";
+    let sep_pos = response
+        .windows(4)
+        .position(|w| w == sep)
+        .ok_or("Invalid HTTP response: no header/body separator")?;
+    let headers = String::from_utf8_lossy(&response[..sep_pos]);
+    let status: u16 = headers
+        .lines()
+        .next()
+        .and_then(|l| l.split(' ').nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or("Invalid HTTP response: bad status line")?;
+    let body = &response[sep_pos + 4..];
+    let is_chunked = headers.lines().any(|l| {
+        l.to_lowercase().starts_with("transfer-encoding:") && l.to_lowercase().contains("chunked")
+    });
+    let body = if is_chunked {
+        decode_chunked(body)?
+    } else {
+        body.to_vec()
+    };
+    Ok((status, body))
+}
+
 fn parse_http_response_bytes(response: &[u8]) -> Result<(u16, String), String> {
     let sep = b"\r\n\r\n";
     let sep_pos = response

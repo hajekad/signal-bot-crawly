@@ -1,7 +1,56 @@
-//! ChaCha20 stream cipher (RFC 8439) — pure Rust, zero dependencies.
+//! Encryption at rest for the bot's state and character cards.
 //!
-//! Used to encrypt the bot's minimal state file at rest.
-//! Key is derived from the Open WebUI API key at runtime.
+//! `seal`/`open`: XChaCha20-Poly1305 (authenticated, random 24-byte nonce) with the key derived
+//! from the secret via HKDF-SHA256. Format: "CRW2" || nonce || ciphertext+tag.
+//!
+//! The hand-written ChaCha20 below is kept only so `decrypt_legacy` can read state files written
+//! by older versions (unauthenticated, time-derived nonce). Nothing new is written in that format.
+
+use chacha20poly1305::aead::{Aead, Generate, KeyInit};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
+use sha2::Sha256;
+
+const MAGIC: &[u8; 4] = b"CRW2";
+const NONCE_LEN: usize = 24;
+
+fn cipher(secret: &str) -> XChaCha20Poly1305 {
+    let hk = Hkdf::<Sha256>::new(Some(b"signal-bot-crawly state v2"), secret.as_bytes());
+    let mut key = [0u8; 32];
+    hk.expand(b"xchacha20poly1305 key", &mut key)
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
+    XChaCha20Poly1305::new(&key.into())
+}
+
+/// Whether `data` is in the current authenticated format.
+pub fn is_sealed(data: &[u8]) -> bool {
+    data.starts_with(MAGIC)
+}
+
+/// Encrypt and authenticate `plaintext`.
+pub fn seal(secret: &str, plaintext: &[u8]) -> Vec<u8> {
+    let nonce = XNonce::generate();
+    let ciphertext = cipher(secret)
+        .encrypt(&nonce, plaintext)
+        .expect("XChaCha20-Poly1305 encryption cannot fail for in-memory buffers");
+    let mut out = Vec::with_capacity(MAGIC.len() + NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ciphertext);
+    out
+}
+
+/// Verify and decrypt data produced by `seal`. Fails on a wrong secret or any tampering.
+pub fn open(secret: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    if !is_sealed(data) || data.len() < MAGIC.len() + NONCE_LEN {
+        return Err("Not a sealed file".to_string());
+    }
+    let nonce_bytes = &data[MAGIC.len()..MAGIC.len() + NONCE_LEN];
+    let nonce = XNonce::try_from(nonce_bytes).map_err(|_| "Bad nonce".to_string())?;
+    cipher(secret)
+        .decrypt(&nonce, &data[MAGIC.len() + NONCE_LEN..])
+        .map_err(|_| "Decryption failed (wrong key or tampered data)".to_string())
+}
 
 /// ChaCha20 quarter round operation.
 fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
@@ -111,49 +160,8 @@ fn derive_key(secret: &[u8]) -> [u8; 32] {
     key
 }
 
-/// Generate a random nonce using system entropy.
-fn random_nonce() -> [u8; 12] {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let mut nonce = [0u8; 12];
-
-    // Mix multiple entropy sources
-    let time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-
-    let mut hasher = DefaultHasher::new();
-    time.as_nanos().hash(&mut hasher);
-    std::process::id().hash(&mut hasher);
-
-    let h1 = hasher.finish();
-    nonce[0..8].copy_from_slice(&h1.to_le_bytes());
-
-    // Second hash with different seed
-    let mut hasher2 = DefaultHasher::new();
-    (time.as_nanos() ^ 0xdeadbeef).hash(&mut hasher2);
-    let h2 = hasher2.finish();
-    nonce[8..12].copy_from_slice(&h2.to_le_bytes()[..4]);
-
-    nonce
-}
-
-/// Encrypt data. Returns nonce (12 bytes) prepended to ciphertext.
-pub fn encrypt(secret: &str, plaintext: &[u8]) -> Vec<u8> {
-    let key = derive_key(secret.as_bytes());
-    let nonce = random_nonce();
-    let ciphertext = chacha20_xor(&key, &nonce, plaintext);
-
-    let mut output = Vec::with_capacity(12 + ciphertext.len());
-    output.extend_from_slice(&nonce);
-    output.extend_from_slice(&ciphertext);
-    output
-}
-
-/// Decrypt data. Expects nonce (12 bytes) prepended to ciphertext.
-pub fn decrypt(secret: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+/// Decrypt the legacy format: 12-byte nonce prepended to unauthenticated ChaCha20 ciphertext.
+pub fn decrypt_legacy(secret: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < 12 {
         return Err("Data too short to contain nonce".to_string());
     }
@@ -170,62 +178,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_encrypt_decrypt_roundtrip() {
-        let secret = "my-secret-api-key";
-        let plaintext = b"group.abc123=dolphin-mistral\ngroup.xyz789=llama3:8b";
-
-        let encrypted = encrypt(secret, plaintext);
-        let decrypted = decrypt(secret, &encrypted).unwrap();
-
-        assert_eq!(decrypted, plaintext);
+    fn test_seal_open_roundtrip() {
+        let sealed = seal("secret", b"persona\t2");
+        assert!(is_sealed(&sealed));
+        assert_eq!(open("secret", &sealed).unwrap(), b"persona\t2");
     }
 
     #[test]
-    fn test_different_secrets_produce_different_output() {
-        let plaintext = b"test data";
-        let enc1 = encrypt("secret1", plaintext);
-        let enc2 = encrypt("secret2", plaintext);
-
-        // Ciphertexts should differ (different keys, different nonces)
-        assert_ne!(enc1, enc2);
+    fn test_seal_uses_fresh_nonces() {
+        assert_ne!(seal("k", b"same"), seal("k", b"same"));
     }
 
     #[test]
-    fn test_wrong_secret_produces_garbage() {
-        let plaintext = b"sensitive settings";
-        let encrypted = encrypt("correct-secret", plaintext);
-        let decrypted = decrypt("wrong-secret", &encrypted).unwrap();
-
-        assert_ne!(decrypted, plaintext);
+    fn test_open_rejects_wrong_key_and_tampering() {
+        let mut sealed = seal("right", b"card bytes");
+        assert!(open("wrong", &sealed).is_err());
+        let last = sealed.len() - 1;
+        sealed[last] ^= 1;
+        assert!(open("right", &sealed).is_err());
+        assert!(open("right", b"CRW2short").is_err());
     }
 
     #[test]
-    fn test_decrypt_too_short() {
-        assert!(decrypt("key", &[0u8; 5]).is_err());
+    fn test_decrypt_legacy_too_short() {
+        assert!(decrypt_legacy("key", &[0u8; 5]).is_err());
     }
 
     #[test]
-    fn test_encrypt_empty() {
-        let encrypted = encrypt("key", b"");
-        let decrypted = decrypt("key", &encrypted).unwrap();
-        assert_eq!(decrypted, b"");
-    }
-
-    #[test]
-    fn test_encrypt_large_data() {
-        // Test multi-block encryption (>64 bytes)
-        let plaintext = vec![0x42u8; 256];
-        let encrypted = encrypt("key", &plaintext);
-        let decrypted = decrypt("key", &encrypted).unwrap();
-        assert_eq!(decrypted, plaintext);
-    }
-
-    #[test]
-    fn test_nonce_is_unique() {
-        // Two encryptions of the same data should produce different ciphertexts
-        let enc1 = encrypt("key", b"same data");
-        let enc2 = encrypt("key", b"same data");
-        assert_ne!(enc1[..12], enc2[..12]); // nonces differ
+    fn test_decrypt_legacy_known_layout() {
+        // Legacy format: nonce || plaintext XOR ChaCha20(derive_key(secret), nonce, counter 1)
+        let nonce = [7u8; 12];
+        let key = derive_key(b"old-secret");
+        let mut data = nonce.to_vec();
+        data.extend(chacha20_xor(&key, &nonce, b"group.a\tmodel"));
+        assert_eq!(
+            decrypt_legacy("old-secret", &data).unwrap(),
+            b"group.a\tmodel"
+        );
     }
 
     // RFC 8439 Section 2.3.2 test vector
@@ -240,25 +229,6 @@ mod tests {
             0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
         ];
         let block = chacha20_block(&key, &nonce, 1);
-
-        // First 4 bytes of expected output from RFC 8439
-        assert_eq!(block[0], 0x10);
-        assert_eq!(block[1], 0xf1);
-        assert_eq!(block[2], 0xe7);
-        assert_eq!(block[3], 0xe4);
-    }
-
-    #[test]
-    fn test_derive_key_deterministic() {
-        let k1 = derive_key(b"same-input");
-        let k2 = derive_key(b"same-input");
-        assert_eq!(k1, k2);
-    }
-
-    #[test]
-    fn test_derive_key_different_inputs() {
-        let k1 = derive_key(b"input-a");
-        let k2 = derive_key(b"input-b");
-        assert_ne!(k1, k2);
+        assert_eq!(block[..4], [0x10, 0xf1, 0xe7, 0xe4]);
     }
 }

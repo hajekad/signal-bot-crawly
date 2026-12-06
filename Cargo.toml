@@ -2,12 +2,20 @@
 name = "signal-bot-crawly"
 version = "0.1.0"
 edition = "2021"
-description = "Self-hosted Signal bot bridging group chats with Open WebUI for LLM summaries, web search, and image generation. Pure Rust, zero external crate dependencies."
+rust-version = "1.88"
+description = "Self-hosted Signal bot bridging group chats with Open WebUI for LLM summaries, web search, and image generation. Rust with a few standard crates (serde_json, RustCrypto, regex, base64)."
 license = "AGPL-3.0-only"
 repository = "https://github.com/hajekad/signal-bot-crawly"
 readme = "README.md"
 
 [dependencies]
+base64 = "0.23.1"
+chacha20poly1305 = { version = "0.11.0", features = ["getrandom"] }
+hkdf = "0.13.0"
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
 
 [profile.release]
 opt-level = 'z'

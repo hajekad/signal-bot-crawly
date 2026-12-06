@@ -27,6 +27,28 @@ pub struct Message {
     pub group_id: Option<String>,
     pub mentions_bot: bool,
     pub quote: Option<Quote>,
+    pub sender_uuid: Option<String>,
+    /// People tagged in the message, in text order (one per U+FFFC placeholder)
+    pub mentions: Vec<Mention>,
+    /// Files sent with the message (stored by signal-cli until deleted)
+    pub attachments: Vec<Attachment>,
+}
+
+/// A file received with a message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attachment {
+    /// signal-cli's attachment id (also its file name on disk)
+    pub id: String,
+    pub content_type: String,
+    pub filename: Option<String>,
+    pub size: u64,
+}
+
+/// Someone tagged in a received message.
+#[derive(Debug, Clone)]
+pub struct Mention {
+    pub name: String,
+    pub uuid: String,
 }
 
 /// Fetch all groups for the registered phone number.
@@ -88,10 +110,11 @@ pub fn parse_messages(body: &str, bot_id: &str) -> Vec<Message> {
     let envelopes = json::extract_array_objects(body);
     let mut messages = Vec::new();
     for envelope_obj in &envelopes {
-        let text = match json::extract_string(envelope_obj, "message") {
-            Some(t) if !t.is_empty() => t,
-            _ => continue,
-        };
+        let attachments = extract_attachments(envelope_obj);
+        let text = json::extract_string(envelope_obj, "message").unwrap_or_default();
+        if text.is_empty() && attachments.is_empty() {
+            continue;
+        }
         let sender = json::extract_string(envelope_obj, "source")
             .or_else(|| json::extract_string(envelope_obj, "sourceNumber"))
             .unwrap_or_else(|| "unknown".to_string());
@@ -100,6 +123,8 @@ pub fn parse_messages(body: &str, bot_id: &str) -> Vec<Message> {
         let group_id = json::extract_string(envelope_obj, "groupId");
         let mentions_bot = has_bot_mention(envelope_obj, bot_id);
         let quote = extract_quote(envelope_obj);
+        let sender_uuid = json::extract_string(envelope_obj, "sourceUuid");
+        let mentions = extract_mentions(envelope_obj);
         messages.push(Message {
             sender,
             sender_name,
@@ -108,6 +133,9 @@ pub fn parse_messages(body: &str, bot_id: &str) -> Vec<Message> {
             group_id,
             mentions_bot,
             quote,
+            sender_uuid,
+            mentions,
+            attachments,
         });
     }
     messages
@@ -232,6 +260,231 @@ fn has_bot_mention(envelope_json: &str, bot_id: &str) -> bool {
     mentions_section.contains(bot_id)
 }
 
+/// Files attached to the message itself (not those inside a quoted message).
+fn extract_attachments(envelope_json: &str) -> Vec<Attachment> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(envelope_json) else {
+        return Vec::new();
+    };
+    let envelope = value.get("envelope").unwrap_or(&value);
+    let list = envelope
+        .pointer("/dataMessage/attachments")
+        .or_else(|| envelope.pointer("/syncMessage/sentMessage/attachments"))
+        .and_then(|a| a.as_array());
+    list.map(|items| {
+        items
+            .iter()
+            .filter_map(|a| {
+                let id = a["id"].as_str()?;
+                if !is_safe_attachment_id(id) {
+                    return None;
+                }
+                Some(Attachment {
+                    id: id.to_string(),
+                    content_type: a["contentType"].as_str().unwrap_or("").to_string(),
+                    filename: a["filename"].as_str().map(str::to_string),
+                    size: a["size"].as_u64().unwrap_or(0),
+                })
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Attachment ids go into URL paths; allow only signal-cli's file-name characters.
+fn is_safe_attachment_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Download a received attachment's bytes.
+pub fn download_attachment(host: &str, port: u16, id: &str) -> Result<Vec<u8>, String> {
+    if !is_safe_attachment_id(id) {
+        return Err("Invalid attachment id".to_string());
+    }
+    let path = format!("/v1/attachments/{}", id);
+    let (status, body) = http::request("GET", host, port, &path, None, None, 120)?;
+    if status != 200 {
+        return Err(format!("Attachment download failed (HTTP {})", status));
+    }
+    Ok(body)
+}
+
+/// Delete a received attachment from signal-cli's storage, where it otherwise stays unencrypted.
+pub fn delete_attachment(host: &str, port: u16, id: &str) {
+    if !is_safe_attachment_id(id) {
+        return;
+    }
+    let path = format!("/v1/attachments/{}", id);
+    match http::request("DELETE", host, port, &path, None, None, 30) {
+        Ok((200..=204, _)) | Ok((404, _)) => {}
+        Ok((status, _)) => eprintln!("Deleting an attachment failed (HTTP {})", status),
+        Err(e) => eprintln!("Deleting an attachment failed: {}", e),
+    }
+}
+
+/// Send several images in one message (shown as an album, in order), each as (file name, bytes).
+pub fn send_images(
+    host: &str,
+    port: u16,
+    phone: &str,
+    recipient: &str,
+    caption: &str,
+    images: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    use base64::prelude::*;
+    let attachments: Vec<String> = images
+        .iter()
+        .map(|(name, data)| {
+            let safe: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .collect();
+            format!(
+                "data:image/png;filename={};base64,{}",
+                safe,
+                BASE64_STANDARD.encode(data)
+            )
+        })
+        .collect();
+    let body = serde_json::json!({
+        "message": caption,
+        "number": phone,
+        "recipients": [recipient],
+        "base64_attachments": attachments,
+        "text_mode": "styled",
+    });
+    post_send(host, port, &body.to_string())
+}
+
+/// The message's own mentions (the first "mentions" array), sorted by position.
+fn extract_mentions(envelope_json: &str) -> Vec<Mention> {
+    let Some(idx) = envelope_json.find("\"mentions\"") else {
+        return Vec::new();
+    };
+    let after = &envelope_json[idx..];
+    let Some(end) = after.find(']') else {
+        return Vec::new();
+    };
+    let mut found: Vec<(i64, Mention)> = json::extract_array_objects(&after[..=end])
+        .iter()
+        .filter_map(|obj| {
+            let uuid = json::extract_string(obj, "uuid")?;
+            let name = json::extract_string(obj, "name").unwrap_or_else(|| uuid.clone());
+            let start = json::extract_number(obj, "start").unwrap_or(0);
+            Some((start, Mention { name, uuid }))
+        })
+        .collect();
+    found.sort_by_key(|(start, _)| *start);
+    found.into_iter().map(|(_, m)| m).collect()
+}
+
+/// The text signal-cli-rest-api is left with after its styled-mode parser removes the markdown
+/// markers. Mention offsets must point into this text, not the raw message.
+fn styled_plain(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut prev = '\0';
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        let escaped = prev == '\\';
+        match c {
+            '*' => {
+                let mut run = 1;
+                while run < 3 && chars.get(i + run) == Some(&'*') {
+                    run += 1;
+                }
+                if escaped {
+                    out.extend(std::iter::repeat_n('*', run));
+                }
+                i += run;
+            }
+            '|' if next == Some('|') => {
+                if escaped {
+                    out.push_str("||");
+                }
+                i += 2;
+            }
+            '~' | '`' => {
+                if escaped {
+                    out.push(c);
+                }
+                i += 1;
+            }
+            '\\' if matches!(next, Some('*' | '`' | '|' | '~')) => {
+                prev = c;
+                i += 1;
+                continue;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+        prev = c;
+    }
+    out
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Finds "@Name" tags for known people in an outgoing message.
+/// `people` is (display name, uuid). A tag matches the full name or its first word,
+/// case-insensitively. Returns (start, length, uuid) in UTF-16 units of the styled text.
+pub fn find_mentions(text: &str, people: &[(String, String)]) -> Vec<(usize, usize, String)> {
+    // Longest names first, so "@Bob Smith" wins over "@Bob"
+    let mut names: Vec<(String, &str)> = Vec::new();
+    for (name, uuid) in people {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        names.push((name.to_lowercase(), uuid.as_str()));
+        if let Some(first) = name.split_whitespace().next() {
+            if first.len() < name.len() {
+                names.push((first.to_lowercase(), uuid.as_str()));
+            }
+        }
+    }
+    names.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
+
+    let lower = text.to_lowercase();
+    // to_lowercase can change byte lengths; only match when it didn't
+    if lower.len() != text.len() {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    let mut pos = 0;
+    while let Some(off) = text[pos..].find('@') {
+        let at = pos + off;
+        let rest = &lower[at + 1..];
+        let hit = names.iter().find(|(n, _)| {
+            rest.starts_with(n.as_str())
+                && !rest[n.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric())
+        });
+        if let Some((n, uuid)) = hit {
+            let end = at + 1 + n.len();
+            let start = utf16_len(&styled_plain(&text[..at]));
+            let length = utf16_len(&styled_plain(&text[at..end]));
+            result.push((start, length, uuid.to_string()));
+            pos = end;
+        } else {
+            pos = at + 1;
+        }
+    }
+    result
+}
+
 /// Send a message with a base64 image attachment to a group.
 pub fn send_image(
     host: &str,
@@ -241,8 +494,8 @@ pub fn send_image(
     caption: &str,
     image_data: &[u8],
 ) -> Result<(), String> {
-    use crate::base64;
-    let b64 = base64::encode(image_data);
+    use base64::prelude::*;
+    let b64 = BASE64_STANDARD.encode(image_data);
     let json_body = format!(
         r#"{{"message":"{}","number":"{}","recipients":["{}"],"base64_attachments":["data:image/png;base64,{}"]}}"#,
         json::escape(caption),
@@ -266,12 +519,53 @@ pub fn send_image(
 
 /// Build the JSON body for a send request.
 pub fn build_send_body(phone: &str, group_id: &str, message: &str) -> String {
+    build_send_body_with_mentions(phone, group_id, message, &[])
+}
+
+/// Like `build_send_body`, with `mentions` as (start, length, uuid) from `find_mentions`.
+pub fn build_send_body_with_mentions(
+    phone: &str,
+    group_id: &str,
+    message: &str,
+    mentions: &[(usize, usize, String)],
+) -> String {
+    let mentions_json = if mentions.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = mentions
+            .iter()
+            .map(|(start, length, uuid)| {
+                format!(
+                    r#"{{"start":{},"length":{},"author":"{}"}}"#,
+                    start,
+                    length,
+                    json::escape(uuid)
+                )
+            })
+            .collect();
+        format!(r#","mentions":[{}]"#, items.join(","))
+    };
     format!(
-        r#"{{"message":"{}","number":"{}","recipients":["{}"],"text_mode":"styled"}}"#,
+        r#"{{"message":"{}","number":"{}","recipients":["{}"],"text_mode":"styled"{}}}"#,
         json::escape(message),
         json::escape(phone),
         json::escape(group_id),
+        mentions_json,
     )
+}
+
+/// Send a group message, turning "@Name" for anyone in `people` (name, uuid) into a real tag.
+pub fn send_message_tagging(
+    host: &str,
+    port: u16,
+    phone: &str,
+    group_id: &str,
+    message: &str,
+    people: &[(String, String)],
+) -> Result<(), String> {
+    let mentions = find_mentions(message, people);
+    let json_body = build_send_body_with_mentions(phone, group_id, message, &mentions);
+    post_send(host, port, &json_body)
 }
 
 /// Send a message to a specific group.
@@ -283,7 +577,11 @@ pub fn send_message(
     message: &str,
 ) -> Result<(), String> {
     let json_body = build_send_body(phone, group_id, message);
-    let (status, body) = http::http_post(host, port, "/v2/send", &json_body)?;
+    post_send(host, port, &json_body)
+}
+
+fn post_send(host: &str, port: u16, json_body: &str) -> Result<(), String> {
+    let (status, body) = http::http_post(host, port, "/v2/send", json_body)?;
 
     // 200/201 = full success, 400 with "Unregistered user" = partial success (some members left Signal)
     if status != 201 && status != 200 {
@@ -320,6 +618,86 @@ pub fn send_typing_indicator(
 
 #[cfg(test)]
 mod tests {
+    fn people() -> Vec<(String, String)> {
+        vec![
+            ("Carol".to_string(), "uuid-c".to_string()),
+            ("Bob Smith".to_string(), "uuid-j".to_string()),
+        ]
+    }
+
+    #[test]
+    fn test_find_mentions_plain() {
+        let m = find_mentions("hi @Carol and @bob!", &people());
+        assert_eq!(
+            m,
+            vec![(3, 6, "uuid-c".to_string()), (14, 4, "uuid-j".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_find_mentions_ignores_unknown_and_partial() {
+        assert!(find_mentions("@everyone @Carols mail@x", &people()).is_empty());
+    }
+
+    #[test]
+    fn test_find_mentions_offsets_skip_markdown_and_utf16() {
+        // "**Ahoj** 😀 " becomes "Ahoj 😀 " (emoji is 2 UTF-16 units) -> start 8
+        let m = find_mentions("**Ahoj** 😀 @Bob Smith", &people());
+        assert_eq!(m, vec![(8, 10, "uuid-j".to_string())]);
+    }
+
+    #[test]
+    fn test_styled_plain_matches_parser() {
+        assert_eq!(styled_plain("**b** *i* ~s~ `m` ||x||"), "b i s m x");
+        assert_eq!(styled_plain("\\*not\\*"), "*not*");
+    }
+
+    #[test]
+    fn test_send_body_with_mentions() {
+        let body =
+            build_send_body_with_mentions("+1", "group.a", "@Bob", &[(0, 6, "u".to_string())]);
+        assert!(body.ends_with(
+            r#""text_mode":"styled","mentions":[{"start":0,"length":6,"author":"u"}]}"#
+        ));
+    }
+
+    #[test]
+    fn test_parse_attachment_only_message() {
+        let body = r#"[{"envelope":{"source":"+1","sourceUuid":"su","timestamp":5,
+            "dataMessage":{"message":null,"attachments":[{"contentType":"image/png","filename":"iris.png","id":"Ab12_x.png","size":2048}]}}}]"#;
+        let msgs = parse_messages(body, "bot");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "");
+        assert_eq!(
+            msgs[0].attachments,
+            vec![Attachment {
+                id: "Ab12_x.png".into(),
+                content_type: "image/png".into(),
+                filename: Some("iris.png".into()),
+                size: 2048
+            }]
+        );
+    }
+
+    #[test]
+    fn test_attachment_ids_cannot_escape_the_path() {
+        assert!(is_safe_attachment_id("Ab12_x.png"));
+        assert!(!is_safe_attachment_id("../state.enc"));
+        assert!(!is_safe_attachment_id("a/b"));
+        assert!(!is_safe_attachment_id(""));
+    }
+
+    #[test]
+    fn test_parse_mentions_in_order() {
+        let body = r#"[{"envelope":{"source":"+1","sourceUuid":"su","sourceName":"Al","timestamp":1,
+            "dataMessage":{"message":"\uFFFC hi \uFFFC","groupInfo":{"groupId":"g"},
+            "mentions":[{"name":"Bo","uuid":"ub","start":5,"length":1},{"name":"Cy","uuid":"uc","start":0,"length":1}]}}}]"#;
+        let msgs = parse_messages(body, "bot");
+        assert_eq!(msgs[0].sender_uuid.as_deref(), Some("su"));
+        let names: Vec<&str> = msgs[0].mentions.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["Cy", "Bo"]);
+    }
+
     use super::*;
 
     #[test]

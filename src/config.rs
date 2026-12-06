@@ -6,6 +6,10 @@ pub struct Config {
     pub webui_host: String,
     pub webui_port: u16,
     pub webui_api_key: String,
+    /// Encrypts the state store and character cards (BOT_STATE_KEY; the API key if unset)
+    pub state_key: String,
+    /// Ask the provider router for zero data retention on every request (REQUIRE_ZDR, default on)
+    pub require_zdr: bool,
     pub model: String,
     pub signal_phone: String,
     pub bot_name: String,
@@ -39,6 +43,21 @@ impl Config {
 
         let webui_api_key = env::var("OPEN_WEBUI_API_KEY")
             .map_err(|_| "OPEN_WEBUI_API_KEY environment variable is required".to_string())?;
+
+        // A dedicated key, so rotating the Open WebUI API key doesn't make stored cards unreadable
+        let state_key = env::var("BOT_STATE_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or_else(|| webui_api_key.clone());
+
+        let require_zdr = !matches!(
+            env::var("REQUIRE_ZDR")
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase()
+                .as_str(),
+            "false" | "0" | "no" | "off"
+        );
 
         let signal_phone = env::var("SIGNAL_PHONE_NUMBER")
             .map_err(|_| "SIGNAL_PHONE_NUMBER environment variable is required".to_string())?;
@@ -178,7 +197,8 @@ impl Config {
                 .to_string()
         });
 
-        let model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "gurubot/jackrong-qwen3.5-claude-reasoning:latest".to_string());
+        let model = env::var("OLLAMA_MODEL")
+            .unwrap_or_else(|_| "gurubot/jackrong-qwen3.5-claude-reasoning:latest".to_string());
 
         let poll_interval = match env::var("POLL_INTERVAL") {
             Ok(val) => val
@@ -214,6 +234,8 @@ impl Config {
             webui_host,
             webui_port,
             webui_api_key,
+            state_key,
+            require_zdr,
             model,
             signal_phone,
             bot_name,

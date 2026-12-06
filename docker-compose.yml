@@ -4,8 +4,10 @@ services:
     restart: unless-stopped
     environment:
       - MODE=normal
+    # Localhost only: whoever reaches this port can read and send messages as the bot's account.
+    # The bot talks to it over the compose network and doesn't need the port at all.
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./signal-cli-config:/home/.local/share/signal-cli
     healthcheck:
@@ -25,8 +27,17 @@ services:
       - OLLAMA_MODEL=gpt-oss:20b
       - SIGNAL_PHONE_NUMBER=+1234567890  # Replace with your Signal phone number
       - SCHEDULE=weekly
+      # Encrypts settings and character cards. Generate once: openssl rand -hex 32
+      - BOT_STATE_KEY=  # Set a long random secret
+      - BOT_STORE_PATH=/data/state.enc
+    volumes:
+      # Settings, character cards and the picked personas survive container rebuilds
+      - bot-data:/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
       signal-api:
         condition: service_healthy
+
+volumes:
+  bot-data:

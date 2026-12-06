@@ -1,10 +1,10 @@
 <p align="center">
   <h1 align="center">Signal Bot Crawly</h1>
   <p align="center">
-    A zero-dependency Rust bot that brings AI capabilities to Signal group chats — powered by Open WebUI.
+    A small Rust bot that brings AI capabilities to Signal group chats — powered by Open WebUI.
   </p>
   <p align="center">
-    <strong>Chat Summaries</strong> &bull; <strong>Web Search</strong> &bull; <strong>Image Generation</strong> &bull; <strong>Multi-Model Support</strong>
+    <strong>Chat Summaries</strong> &bull; <strong>Web Search</strong> &bull; <strong>Image Generation</strong> &bull; <strong>Multi-Model Support</strong> &bull; <strong>Character Personas</strong>
   </p>
 </p>
 
@@ -16,17 +16,18 @@ Running in a private group since March 2026. Deployed via the included `Dockerfi
 
 ## Overview
 
-Signal Bot Crawly is a self-hosted Signal messenger bot written in pure Rust with **zero external crate dependencies**. It acts as middleware between Signal and [Open WebUI](https://github.com/open-webui/open-webui), giving your group chats access to LLM summarization, web search (via SearXNG), and image generation (via ComfyUI) — all running locally on your own hardware.
+Signal Bot Crawly is a self-hosted Signal messenger bot written in Rust with a handful of well-known crates (serde_json, RustCrypto, regex, base64). It acts as middleware between Signal and [Open WebUI](https://github.com/open-webui/open-webui), giving your group chats access to LLM summarization, web search (via SearXNG), and image generation (via ComfyUI) — all running locally on your own hardware.
 
 ### Key Features
 
-- **Zero dependencies** — Pure Rust using only `std`. Hand-written HTTP client, JSON parser, base64 encoder, and scheduler.
+- **Few, standard dependencies** — `serde_json`, RustCrypto (`chacha20poly1305`, `hkdf`, `sha2`), `regex`, `base64`. HTTP to the local services and the scheduler are hand-written.
+- **Character personas** — Upload Tavern character cards (V1/V2/V3 PNGs, as from Character Tavern or SillyTavern) per chat and have the bot speak as one of them; lorebooks, macros and prompt order follow SillyTavern.
 - **Chat summaries** — On-demand or scheduled (daily/weekly/monthly) summaries of group conversations, attributed by speaker name.
 - **Web search** — Query the web through SearXNG with AI-summarized results.
 - **Image generation** — Generate images from text prompts via ComfyUI, sent as Signal attachments.
 - **Per-group model selection** — Each group can use a different LLM model.
 - **Auto-discovery** — Automatically monitors all groups the bot is a member of, with dynamic refresh.
-- **Privacy-first** — All data stays on your machine. No cloud APIs, no telemetry.
+- **Privacy-first** — Every LLM request asks the provider router for zero data retention (`"provider": {"zdr": true, "data_collection": "deny"}`). Conversations live only in memory; settings and character cards are encrypted at rest with XChaCha20-Poly1305; received files are deleted from signal-cli right after use; logs carry no message content.
 
 ## Architecture
 
@@ -56,26 +57,16 @@ The bot polls Signal for messages every 30 seconds, detects `@mention` commands,
 
 ## Boundaries and trade-offs
 
-The "zero dependencies" choice is the project's defining property. It also draws a sharp line around what this codebase is and isn't suited for. Read this before deploying somewhere it doesn't fit.
+- **HTTP is plaintext-only.** `src/http.rs` speaks HTTP/1.1 over a raw `TcpStream`, with no TLS. It is meant for services on `localhost` or a trusted private network (Open WebUI and signal-cli-rest-api). Do not point it at a public endpoint.
+- **The old JSON scanner is still used for Signal envelopes.** `src/json.rs` pulls specific keys from the shapes signal-cli-rest-api emits on localhost. Character cards, attachments and LLM responses are parsed with `serde_json`.
+- **Polling, not push.** Replies arrive on the next poll tick (`POLL_INTERVAL`, default 10 s).
 
-- **HTTP is plaintext-only.** `src/http.rs` speaks HTTP/1.1 over a raw `TcpStream`. There is no TLS, no certificate validation, no proxy support. This is designed for talking to services on `localhost` or a trusted private network (e.g. a Docker network shared with Open WebUI and signal-cli-rest-api). Do not point it at a public endpoint.
-- **The JSON reader is a key-extractor scanner, not a full parser.** `src/json.rs` walks the byte stream to pull out specific keys; it does not build an AST or validate structure. It is correct for the well-formed responses Open WebUI and signal-cli-rest-api emit on a trusted localhost connection. It is not hardened against an adversarial counterparty crafting malicious payloads. If you ever expose the bot to an untrusted server, this is the first thing that would need replacing.
-- **At-rest encryption is unauthenticated.** `src/crypto.rs` is ChaCha20 only — no Poly1305, no MAC, no AEAD. The state file (group→model mappings) is encrypted for confidentiality against casual disk access, but a bit-flip in the ciphertext is undetectable and will silently corrupt decrypted output. This is a known limitation, not a bug to fix in a patch release; treat the state file's integrity as a property of filesystem permissions, not of the cipher.
-- **Polling cadence is 30 seconds.** Not real-time. Replies arrive on the next tick. This is set by `POLL_INTERVAL` (default `10`s in current builds; the loop coalesces with the scheduler so user-perceived latency is up to one cycle).
+## Security and privacy
 
-These are deliberate. Removing any of them would mean adding a dependency, which would defeat the project's defining property. If your deployment can't tolerate one of them, this isn't the right project to fork — pick a bot built on `reqwest` + `serde_json` + `ring` instead.
-
-## What's interesting here
-
-Most of the value of reading this codebase is in the hand-rolled protocol layer. Concrete entry points:
-
-- **`src/http.rs`** (~421 lines) — HTTP/1.1 client over `TcpStream`. Handles `Content-Length` and chunked transfer encoding, including the awkward case of a multi-byte UTF-8 codepoint split across a chunk boundary. Bearer auth, basic retry on transient errors. No keep-alive — one request, one connection.
-- **`src/json.rs`** (~437 lines) — Key-extractor JSON reader. Pulls strings, numbers, arrays, and nested objects by key path. Handles escape sequences and nested structures correctly enough for the shapes Open WebUI and signal-cli-rest-api return. See "Boundaries" above for what it isn't.
-- **`src/crypto.rs`** (~265 lines) — ChaCha20 stream cipher per RFC 8439, used for encrypting the at-rest state file. Pure Rust, no `unsafe`. Does not include Poly1305.
-- **`src/scheduler.rs`** (~313 lines) — Cron-like scheduler with calendar math (UTC, leap years, month lengths). Drives the daily/weekly/monthly summary cadence.
-- **`src/base64.rs`** (~49 lines) — Base64 encoder for image attachment payloads.
-
-Everything else (`signal.rs`, `webui.rs`, `main.rs`) is application logic on top of those primitives.
+- **At-rest encryption** (`src/crypto.rs`, `src/store.rs`): XChaCha20-Poly1305 with a random 24-byte nonce per write and the key derived from `BOT_STATE_KEY` via HKDF-SHA256. Tampering or a wrong key is detected and refused. Files are written atomically with mode 0600. Files from older versions (unauthenticated ChaCha20) are read once and rewritten in the new format.
+- **Character cards** (`src/cards.rs`): one sealed file per card, named by a keyed hash, so file names reveal nothing without the key; the per-chat card list and the picked persona sit in a sealed index.
+- **Zero data retention**: OpenRouter and allmodels.io honor the `provider.zdr` field and fail instead of falling back to a retaining provider. OpenUncensored has no such option yet and ignores it.
+- **No server-side chat history**: sessions are kept in the bot's memory and sent in full with each request; no chats are created in Open WebUI. Generated images are deleted from Open WebUI after download.
 
 ## Commands
 
@@ -89,8 +80,28 @@ Tag the bot using Signal's native @mention in any group chat:
 | `@bot imagine <prompt>` | Generate an image from a text prompt |
 | `@bot models` | List available LLM models |
 | `@bot use <model>` | Switch the LLM for this group |
+| `@bot stay` / `@bot shut` | Join the conversation and listen / leave and forget it |
+| Reply + `@bot is this true?` | Fact-check the replied-to thread |
+| `@bot list characters` | Send this chat's character cards, numbered (0 = no persona) |
+| `@bot persona <n>` | Speak as character *n* (by number or name); `0` turns it off. Survives restarts |
+| `@bot persona` | Show the current persona |
+| `@bot remove character <n>` | Delete a character card |
+
+**Adding a character:** send the card's PNG with `@bot` in the caption (in a DM, just send it). Send it as a file: Signal may re-compress photos and drop the card data. Each group and each DM has its own list. With a persona picked, everything the model writes (replies, stay mode, summaries, search answers, fact-checks) is in the character's voice.
+
+In DMs, commands work without the `@bot` tag, and any other message gets a chat reply.
 
 Scheduled summaries also run automatically at 09:00 UTC (configurable as daily, weekly, or monthly).
+
+## Upgrading from earlier versions
+
+Nothing to do by hand, but read this once:
+
+- **Set `BOT_STATE_KEY`** to a long random secret (`openssl rand -hex 32`). On first start the bot reads the old state file (encrypted with the API key) and rewrites it with the new key. If you upgrade first and set the key later, that also works: whatever is still under the API key is re-encrypted. Without it, the bot keeps using the API key and warns at startup.
+- **Old Open WebUI chats are deleted.** Earlier versions created a chat in Open WebUI per DM (`DM-<phone number>`) and per stay session (`Stay-<group id>`), and left them behind on every restart. The bot now deletes chats with exactly those titles from its Open WebUI account at startup. Images generated by earlier versions stay in Open WebUI's files; delete them in the admin UI if you care.
+- **Zero data retention is on by default.** If your backend rejects the extra `provider` request field (e.g. the OpenAI API directly), set `REQUIRE_ZDR=false`. If a model has no ZDR provider, its requests now fail instead of going to a provider that keeps data.
+- **Docker:** `docker-compose.yml` now publishes the Signal API on `127.0.0.1` only (before: every interface, so anyone who could reach port 8080 could use your bot's Signal account), and keeps the bot's state in the `bot-data` volume.
+- **Received files are deleted** from signal-cli's storage once the bot has handled them. Don't share the bot's signal-cli-rest-api with anything else that needs attachments.
 
 ## Prerequisites
 
@@ -222,12 +233,15 @@ All configuration is via environment variables:
 | `OLLAMA_MODEL` | No | `gpt-oss:20b` | Default LLM model |
 | `SCHEDULE` | No | `weekly` | `daily`, `weekly`, or `monthly` |
 | `SUMMARY_PROMPT` | No | *(built-in)* | Custom system prompt for summarization |
+| `BOT_STORE_PATH` | No | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; character cards go in `cards/` next to it |
+| `BOT_STATE_KEY` | No | the API key | Secret that encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |
+| `REQUIRE_ZDR` | No | `true` | Ask the provider router (OpenRouter, allmodels.io) for zero-data-retention providers only. `false` for backends that reject the field |
 
 ## Project Structure
 
 ```
 signal-bot-crawly/
-├── Cargo.toml              # Zero dependencies, optimized release profile
+├── Cargo.toml              # Few standard dependencies, optimized release profile
 ├── Dockerfile              # Multi-stage Alpine build (~3MB final image)
 ├── docker-compose.yml      # signal-api + bot services
 ├── src/
@@ -238,10 +252,11 @@ signal-bot-crawly/
 │   ├── signal.rs           # Signal API client (groups, messages, mentions, attachments)
 │   ├── webui.rs            # Open WebUI client (chat, search, image gen, model listing)
 │   ├── scheduler.rs        # Cron-like scheduling with UTC date math
-│   ├── crypto.rs           # ChaCha20 (RFC 8439) for at-rest state encryption
-│   ├── store.rs            # Encrypted key-value store (group → model mappings)
-│   ├── memory.rs           # Ephemeral conversation sessions (DM chat, stay mode)
-│   └── base64.rs           # Base64 encoder for image attachments
+│   ├── crypto.rs           # XChaCha20-Poly1305 sealing (+ legacy ChaCha20 reader)
+│   ├── store.rs            # Encrypted key-value store and sealed files
+│   ├── memory.rs           # In-memory conversation sessions (DM chat, stay mode)
+│   ├── tavern.rs           # Character cards: PNG reading, macros, lorebook, prompt building
+│   └── cards.rs            # Per-chat encrypted character card storage and persona choice
 └── tests/
     └── integration.rs      # Integration tests (requires running Ollama)
 ```

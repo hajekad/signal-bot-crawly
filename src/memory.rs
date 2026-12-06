@@ -1,31 +1,54 @@
-//! Ephemeral conversation sessions backed by Open WebUI chat API.
+//! Ephemeral conversation sessions, held only in the bot's memory.
 //!
-//! - `stay` mode: creates an Open WebUI chat session for a group
-//! - DMs: creates a chat session per sender
-//! - All sessions deleted on `shut`, bot restart, or session end
-//! - No local storage of conversation data — Open WebUI manages it
+//! - `stay` mode: one session per group
+//! - DMs: one session per sender
+//! - Sessions end on `shut`, idle timeout or bot restart; nothing is written anywhere, and no
+//!   chat is created in Open WebUI (the full history is sent with every request instead)
 
+use serde::Serialize;
 use std::collections::HashMap;
 
 /// A message in the conversation history (OpenAI format).
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
 }
 
-const STAY_IDLE_TIMEOUT_SECS: u64 = 180; // 3 minutes
+impl ChatMessage {
+    pub fn new(role: &str, content: &str) -> Self {
+        ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+        }
+    }
+}
 
-/// An active conversation session tied to an Open WebUI chat.
+const STAY_IDLE_TIMEOUT_SECS: u64 = 180; // 3 minutes
+/// Older turns are dropped beyond this, so a long session can't grow without bound
+const MAX_SESSION_MESSAGES: usize = 60;
+
+/// An active conversation session.
 pub struct Session {
-    /// Open WebUI chat ID
-    pub chat_id: String,
-    /// Message history (sent to API on each request)
+    /// Message history (sent to the API on each request)
     pub messages: Vec<ChatMessage>,
     /// Model to use for this session
     pub model: String,
     /// Last time new messages were seen (UNIX seconds)
     pub last_activity: u64,
+    /// Stay mode: how many of the group's stored messages have already been shown to the model
+    pub processed: usize,
+}
+
+impl Session {
+    fn new(model: &str, processed: usize) -> Self {
+        Session {
+            messages: Vec::new(),
+            model: model.to_string(),
+            last_activity: now_secs(),
+            processed,
+        }
+    }
 }
 
 fn now_secs() -> u64 {
@@ -51,65 +74,42 @@ impl SessionManager {
         }
     }
 
-    /// Get or create a DM session. Returns None if chat creation fails.
-    pub fn get_or_create_dm(
-        &mut self,
-        sender: &str,
-        model: &str,
-        host: &str,
-        port: u16,
-        api_key: &str,
-    ) -> Option<&mut Session> {
-        if !self.dm_sessions.contains_key(sender) {
-            let chat_id = create_chat(host, port, api_key, &format!("DM-{}", sender))?;
-            self.dm_sessions.insert(
-                sender.to_string(),
-                Session {
-                    chat_id,
-                    messages: Vec::new(),
-                    model: model.to_string(),
-                    last_activity: now_secs(),
-                },
-            );
-        }
-        self.dm_sessions.get_mut(sender)
+    /// Get or create a DM session.
+    pub fn get_or_create_dm(&mut self, sender: &str, model: &str) -> &mut Session {
+        let session = self
+            .dm_sessions
+            .entry(sender.to_string())
+            .or_insert_with(|| Session::new(model, 0));
+        session.model = model.to_string();
+        session
     }
 
-    /// Create a stay session for a group.
-    pub fn start_stay(
-        &mut self,
-        group_id: &str,
-        model: &str,
-        host: &str,
-        port: u16,
-        api_key: &str,
-    ) -> Option<String> {
-        // Delete existing session if any
-        self.end_stay(group_id, host, port, api_key);
-
-        let chat_id = create_chat(host, port, api_key, &format!("Stay-{}", group_id))?;
-        self.stay_sessions.insert(
-            group_id.to_string(),
-            Session {
-                chat_id: chat_id.clone(),
-                messages: Vec::new(),
-                model: model.to_string(),
-                last_activity: now_secs(),
-            },
-        );
-        Some(chat_id)
+    /// Forget a DM conversation (e.g. after a persona switch).
+    pub fn end_dm(&mut self, sender: &str) {
+        self.dm_sessions.remove(sender);
     }
 
-    /// End a stay session and delete the Open WebUI chat.
-    pub fn end_stay(&mut self, group_id: &str, host: &str, port: u16, api_key: &str) {
-        if let Some(session) = self.stay_sessions.remove(group_id) {
-            delete_chat(host, port, api_key, &session.chat_id);
-        }
+    /// Create a stay session for a group. `already_seen` stored messages predate the session.
+    pub fn start_stay(&mut self, group_id: &str, model: &str, already_seen: usize) {
+        self.stay_sessions
+            .insert(group_id.to_string(), Session::new(model, already_seen));
+    }
+
+    /// End a stay session and forget its history.
+    pub fn end_stay(&mut self, group_id: &str) {
+        self.stay_sessions.remove(group_id);
     }
 
     /// Check if stay is active for a group.
     pub fn is_stay_active(&self, group_id: &str) -> bool {
         self.stay_sessions.contains_key(group_id)
+    }
+
+    /// Forget the stay conversation but keep listening (e.g. after a persona switch).
+    pub fn reset_stay_history(&mut self, group_id: &str) {
+        if let Some(session) = self.stay_sessions.get_mut(group_id) {
+            session.messages.clear();
+        }
     }
 
     /// Update last_activity for a stay session (call when new messages arrive).
@@ -120,33 +120,18 @@ impl SessionManager {
     }
 
     /// End any stay sessions idle for more than 3 minutes. Returns list of expired group IDs.
-    pub fn expire_idle_stays(&mut self, host: &str, port: u16, api_key: &str) -> Vec<String> {
+    pub fn expire_idle_stays(&mut self) -> Vec<String> {
         let now = now_secs();
         let expired: Vec<String> = self
             .stay_sessions
             .iter()
-            .filter(|(_, s)| now - s.last_activity > STAY_IDLE_TIMEOUT_SECS)
+            .filter(|(_, s)| now.saturating_sub(s.last_activity) > STAY_IDLE_TIMEOUT_SECS)
             .map(|(id, _)| id.clone())
             .collect();
         for id in &expired {
-            self.end_stay(id, host, port, api_key);
+            self.end_stay(id);
         }
         expired
-    }
-
-    /// Delete ALL sessions (stay + DM). Called on bot shutdown.
-    #[allow(dead_code)]
-    pub fn destroy_all(&mut self, host: &str, port: u16, api_key: &str) {
-        let stay_ids: Vec<String> = self.stay_sessions.keys().cloned().collect();
-        for id in stay_ids {
-            self.end_stay(&id, host, port, api_key);
-        }
-        let dm_keys: Vec<String> = self.dm_sessions.keys().cloned().collect();
-        for key in dm_keys {
-            if let Some(session) = self.dm_sessions.remove(&key) {
-                delete_chat(host, port, api_key, &session.chat_id);
-            }
-        }
     }
 }
 
@@ -159,69 +144,75 @@ pub fn chat_in_session(
     port: u16,
     api_key: &str,
 ) -> Result<String, String> {
-    // Add user message to history
-    session.messages.push(ChatMessage {
-        role: "user".to_string(),
-        content: user_message.to_string(),
-    });
+    session
+        .messages
+        .push(ChatMessage::new("user", user_message));
 
-    // Build the full messages array with system prompt
-    let mut api_messages = String::new();
-    api_messages.push_str(&format!(
-        r#"{{"role":"system","content":"{}"}}"#,
-        crate::json::escape(system_prompt)
-    ));
-    for msg in &session.messages {
-        api_messages.push_str(&format!(
-            r#",{{"role":"{}","content":"{}"}}"#,
-            crate::json::escape(&msg.role),
-            crate::json::escape(&msg.content)
-        ));
+    let mut messages = Vec::with_capacity(session.messages.len() + 1);
+    messages.push(ChatMessage::new("system", system_prompt));
+    messages.extend(session.messages.iter().cloned());
+
+    let result = crate::webui::complete(host, port, api_key, &session.model, &messages, None);
+    match &result {
+        Ok(content) => session
+            .messages
+            .push(ChatMessage::new("assistant", content)),
+        // Keep history consistent: drop the unanswered user turn
+        Err(_) => {
+            session.messages.pop();
+        }
     }
-
-    let json_body = format!(
-        r#"{{"model":"{}","messages":[{}],"stream":false,"chat_id":"{}"}}"#,
-        crate::json::escape(&session.model),
-        api_messages,
-        crate::json::escape(&session.chat_id),
-    );
-
-    let (status, body) = crate::http::http_post_with_auth(
-        host,
-        port,
-        "/api/chat/completions",
-        &json_body,
-        Some(api_key),
-    )?;
-
-    if status != 200 {
-        return Err(format!(
-            "Chat completions failed (HTTP {}): {}",
-            status, body
-        ));
-    }
-
-    // OpenAI format: {"choices":[{"message":{"content":"..."}}]}
-    let content = extract_openai_content(&body)?;
-
-    // Add assistant response to history
-    session.messages.push(ChatMessage {
-        role: "assistant".to_string(),
-        content: content.clone(),
-    });
-
-    Ok(content)
+    trim_history(&mut session.messages);
+    result
 }
+
+/// Drop the oldest turns beyond `MAX_SESSION_MESSAGES`.
+pub fn trim_history(messages: &mut Vec<ChatMessage>) {
+    if messages.len() > MAX_SESSION_MESSAGES {
+        let excess = messages.len() - MAX_SESSION_MESSAGES;
+        messages.drain(..excess);
+    }
+}
+
+pub const STAY_SYSTEM_PROMPT: &str =
+    "You are a knowledgeable participant in a group chat. You have been asked to stay and listen. \
+     Only speak when you have something genuinely useful to add. \
+     Most messages don't need your input. Stay silent unless you can clearly help. \
+     Never respond with greetings, acknowledgments, or filler. \
+     Exception: when someone speaks to you directly, always answer them. \
+     If you respond, be concise and natural — like a real person, not an assistant.";
+
+/// Stay-mode rules appended to a character's definition when a persona is active.
+pub const STAY_PERSONA_RULES: &str = "You have been asked to stay in this group chat and listen. \
+     Speak only when you, in character, would genuinely want to join in, or when someone \
+     speaks to you directly; then always answer.";
 
 /// Ask the LLM if it should respond to the current conversation.
 /// Returns Some(response) if it decides to speak, None if it stays silent.
 pub fn should_respond(
     session: &mut Session,
     recent_messages: &str,
+    addressed: bool,
+    system_prompt: &str,
     host: &str,
     port: u16,
     api_key: &str,
 ) -> Result<Option<String>, String> {
+    if addressed {
+        let prompt = format!(
+            "New messages in the group:\n{}\n\n\
+             Someone in these messages spoke to you directly. Reply to them now: \
+             start your message with RESPOND: followed by your reply.",
+            recent_messages
+        );
+        let response = chat_in_session(session, &prompt, system_prompt, host, port, api_key)?;
+        let reply = response
+            .strip_prefix("RESPOND:")
+            .unwrap_or(&response)
+            .trim();
+        return Ok(Some(reply.to_string()));
+    }
+
     let prompt = format!(
         "New messages in the group:\n{}\n\n\
          Based on the conversation, should you add something? \
@@ -233,84 +224,20 @@ pub fn should_respond(
         recent_messages
     );
 
-    let response = chat_in_session(
-        session,
-        &prompt,
-        "You are a knowledgeable participant in a group chat. You have been asked to stay and listen. \
-         Only speak when you have something genuinely useful to add. \
-         Most messages don't need your input. Stay silent unless you can clearly help. \
-         Never respond with greetings, acknowledgments, or filler. \
-         If you respond, be concise and natural — like a real person, not an assistant.",
-        host,
-        port,
-        api_key,
-    )?;
+    let response = chat_in_session(session, &prompt, system_prompt, host, port, api_key)?;
+    Ok(parse_stay_decision(&response))
+}
 
+/// Interpret a stay-mode answer: "RESPOND: ..." speaks, "SILENT" doesn't.
+fn parse_stay_decision(response: &str) -> Option<String> {
     if let Some(stripped) = response.strip_prefix("RESPOND:") {
-        Ok(Some(stripped.trim().to_string()))
-    } else if response.starts_with("SILENT") {
-        Ok(None)
+        Some(stripped.trim().to_string())
+    } else if response.to_uppercase().contains("SILENT") {
+        None
     } else {
-        // LLM didn't follow format — treat non-SILENT as a response
-        if response.to_uppercase().contains("SILENT") {
-            Ok(None)
-        } else {
-            Ok(Some(response))
-        }
+        // LLM didn't follow the format; treat it as a response
+        Some(response.to_string())
     }
-}
-
-/// Create an Open WebUI chat session. Returns the chat ID.
-fn create_chat(host: &str, port: u16, api_key: &str, title: &str) -> Option<String> {
-    let json_body = format!(
-        r#"{{"chat":{{"title":"{}","messages":[]}}}}"#,
-        crate::json::escape(title)
-    );
-    let (status, body) = crate::http::http_post_with_auth(
-        host,
-        port,
-        "/api/v1/chats/new",
-        &json_body,
-        Some(api_key),
-    )
-    .ok()?;
-
-    if status != 200 {
-        eprintln!("Failed to create chat (HTTP {}): {}", status, body);
-        return None;
-    }
-
-    crate::json::extract_string(&body, "id")
-}
-
-/// Delete an Open WebUI chat session.
-fn delete_chat(host: &str, port: u16, api_key: &str, chat_id: &str) {
-    let path = format!("/api/v1/chats/{}", chat_id);
-    // DELETE with empty body
-    let addr = format!("{}:{}", host, port);
-    let request = format!(
-        "DELETE {} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-        path, host, port, api_key
-    );
-
-    use std::io::Write;
-    use std::net::TcpStream;
-    if let Ok(mut stream) = TcpStream::connect(&addr) {
-        let _ = stream.write_all(request.as_bytes());
-        // Fire and forget — we don't care about the response
-    }
-}
-
-/// Extract content from OpenAI-format response.
-fn extract_openai_content(body: &str) -> Result<String, String> {
-    // Try OpenAI format first: {"choices":[{"message":{"content":"..."}}]}
-    if let Some(content) = crate::json::extract_string(body, "content") {
-        return Ok(content);
-    }
-    Err(format!(
-        "Failed to extract content from response: {}",
-        &body[..body.len().min(200)]
-    ))
 }
 
 #[cfg(test)]
@@ -325,66 +252,57 @@ mod tests {
     }
 
     #[test]
-    fn test_is_stay_active() {
+    fn test_stay_lifecycle() {
         let mut mgr = SessionManager::new();
         assert!(!mgr.is_stay_active("group1"));
-        mgr.stay_sessions.insert(
-            "group1".to_string(),
-            Session {
-                chat_id: "test".to_string(),
-                messages: Vec::new(),
-                model: "test".to_string(),
-                last_activity: 0,
-            },
-        );
+        mgr.start_stay("group1", "m", 3);
         assert!(mgr.is_stay_active("group1"));
+        assert_eq!(mgr.stay_sessions["group1"].processed, 3);
+        mgr.end_stay("group1");
+        assert!(!mgr.is_stay_active("group1"));
     }
 
     #[test]
-    fn test_chat_message_history() {
-        let mut session = Session {
-            chat_id: "test".to_string(),
-            messages: Vec::new(),
-            model: "test".to_string(),
-            last_activity: 0,
-        };
-        session.messages.push(ChatMessage {
-            role: "user".to_string(),
-            content: "Hello".to_string(),
-        });
-        session.messages.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: "Hi there!".to_string(),
-        });
-        assert_eq!(session.messages.len(), 2);
-        assert_eq!(session.messages[0].role, "user");
-        assert_eq!(session.messages[1].content, "Hi there!");
+    fn test_expire_idle_stays() {
+        let mut mgr = SessionManager::new();
+        mgr.start_stay("old", "m", 0);
+        mgr.start_stay("fresh", "m", 0);
+        mgr.stay_sessions.get_mut("old").unwrap().last_activity = 0;
+        assert_eq!(mgr.expire_idle_stays(), vec!["old".to_string()]);
+        assert!(mgr.is_stay_active("fresh"));
     }
 
     #[test]
-    fn test_extract_openai_content() {
-        let body = r#"{"id":"chatcmpl-123","choices":[{"message":{"role":"assistant","content":"Hello world"}}]}"#;
-        assert_eq!(extract_openai_content(body).unwrap(), "Hello world");
+    fn test_dm_session_follows_model_change() {
+        let mut mgr = SessionManager::new();
+        mgr.get_or_create_dm("alice", "a")
+            .messages
+            .push(ChatMessage::new("user", "hi"));
+        let session = mgr.get_or_create_dm("alice", "b");
+        assert_eq!(session.model, "b");
+        assert_eq!(session.messages.len(), 1);
+        mgr.end_dm("alice");
+        assert!(mgr.dm_sessions.is_empty());
     }
 
     #[test]
-    fn test_extract_openai_content_missing() {
-        assert!(extract_openai_content("{}").is_err());
+    fn test_trim_history_keeps_newest() {
+        let mut msgs: Vec<ChatMessage> = (0..70)
+            .map(|i| ChatMessage::new("user", &i.to_string()))
+            .collect();
+        trim_history(&mut msgs);
+        assert_eq!(msgs.len(), MAX_SESSION_MESSAGES);
+        assert_eq!(msgs[0].content, "10");
     }
 
     #[test]
-    fn test_should_respond_parses_respond() {
-        // Can't test against real API, but test the parsing logic
-        let response = "RESPOND: Actually, that's not quite right. The capital of Australia is Canberra, not Sydney.";
-        if response.starts_with("RESPOND:") {
-            let msg = response[8..].trim();
-            assert!(msg.contains("Canberra"));
-        }
-    }
-
-    #[test]
-    fn test_should_respond_parses_silent() {
-        let response = "SILENT";
-        assert!(response.starts_with("SILENT"));
+    fn test_parse_stay_decision() {
+        assert_eq!(
+            parse_stay_decision("RESPOND: Canberra, not Sydney."),
+            Some("Canberra, not Sydney.".to_string())
+        );
+        assert_eq!(parse_stay_decision("SILENT"), None);
+        assert_eq!(parse_stay_decision("I'll stay silent."), None);
+        assert_eq!(parse_stay_decision("Hello"), Some("Hello".to_string()));
     }
 }
