@@ -30,6 +30,8 @@ pub struct Config {
     pub image_api_url: String,
     pub image_api_key: String,
     pub image_model: String,
+    /// Image models the agent may pick from (all the API offers when empty)
+    pub image_models: Vec<String>,
     /// Local MCP servers in the standard `mcpServers` JSON format
     pub mcp_config: String,
     pub scheduled_summary_prompt: String,
@@ -107,6 +109,12 @@ impl Config {
             .ok()
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| "z-image-turbo".to_string());
+        let image_models: Vec<String> = env::var("IMAGE_MODELS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
         let mcp_config = env::var("MCP_CONFIG").unwrap_or_else(|_| {
             let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
             format!("{}/.config/signal-bot-crawly/mcp.json", home)
@@ -296,6 +304,7 @@ impl Config {
             image_api_url,
             image_api_key,
             image_model,
+            image_models,
             mcp_config,
             scheduled_summary_prompt,
             dm_prompt,

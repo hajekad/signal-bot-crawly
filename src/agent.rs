@@ -32,6 +32,8 @@ pub struct Settings {
     pub image_api_key: String,
     /// Model when the agent doesn't pick one
     pub image_model: String,
+    /// The only image models offered to the model, if any
+    pub image_models: Vec<String>,
     /// Local MCP config in the standard `mcpServers` format
     pub mcp_config: String,
 }
@@ -291,6 +293,12 @@ fn fetch_image_models(s: &Settings) -> Vec<ImageModel> {
         .unwrap_or_default();
     list.iter()
         .filter(|m| {
+            s.image_models.is_empty()
+                || m["id"]
+                    .as_str()
+                    .is_some_and(|id| s.image_models.iter().any(|w| w == id))
+        })
+        .filter(|m| {
             m["operations"]
                 .as_array()
                 .is_none_or(|ops| ops.iter().any(|o| o == "generate"))
@@ -493,6 +501,7 @@ fn generate_image(s: &Settings, args: &Value) -> Result<(String, Vec<u8>), Strin
     let model = args["model"]
         .as_str()
         .filter(|m| !m.is_empty())
+        .filter(|m| s.image_models.is_empty() || s.image_models.iter().any(|w| w == m))
         .unwrap_or(&s.image_model)
         .to_string();
     let mut body = json!({"model": model, "prompt": prompt, "n": 1, "response_format": "b64_json"});

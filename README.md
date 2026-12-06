@@ -57,7 +57,7 @@ signal-cli pushes each message to the bot over JSON-RPC (a unix socket, or TCP o
 
 ## Boundaries and trade-offs
 
-- **HTTP is plaintext-only.** `src/http.rs` speaks HTTP/1.1 over a raw `TcpStream`. There is no TLS, no certificate validation, no proxy support. This is designed for talking to services on `localhost` or a trusted private network (e.g. a Docker network shared with Open WebUI and signal-cli). Do not point it at a public endpoint.
+- **Local HTTP is plaintext.** `src/http.rs` speaks HTTP/1.1 over a raw `TcpStream` to Open WebUI on `localhost` or a trusted private network. Remote MCP servers and image APIs go over HTTPS with `ureq` and `rustls`.
 - **The signal-cli daemon is unauthenticated.** Whoever reaches its socket or TCP port can read and send messages as the bot's account. Keep it on a unix socket or the compose network; never publish the port.
 - **One request at a time.** Messages are pushed as they arrive, but commands run in order on the event loop, so a slow LLM call delays the next reply. Only `imagine` runs on a worker thread, one image at a time.
 - **Pending messages live in memory.** Messages waiting for the next summary are not written to disk, so a restart drops them.
@@ -70,6 +70,40 @@ signal-cli pushes each message to the bot over JSON-RPC (a unix socket, or TCP o
 - **No server-side chat history**: sessions are kept in the bot's memory and sent in full with each request; no chats are created in Open WebUI. Generated images are deleted from Open WebUI after download.
 - **No identifiers to the model**: phone numbers and UUIDs are replaced by display names (or "Someone"), and any number left in a prompt is redacted before it is sent.
 - **Received files**: signal-cli stores every received file; the bot deletes each one after the round that received it and sweeps the directory for older leftovers. With Docker the directory is a tmpfs volume, so files never reach the disk.
+
+## Tools, MCP and skills
+
+In conversation (DMs, tagging the bot, stay mode, personas) the model has tools and decides
+when to use them: ask "what's the weather in Prague" or "send me a picture of…" and it searches
+or draws by itself.
+
+- **Web search** through Open WebUI's SearXNG.
+- **Images**: the model acts as art director. It picks the image model, writes a positive and a
+  negative prompt in that model's style, picks portrait or landscape, and the picture arrives in
+  the chat. `imagine <prompt>` still sends your exact prompt straight to txt2img.
+- **Any MCP server.** Add it in Open WebUI under *Admin Settings → External Tools* (type MCP,
+  Streamable HTTP, bearer key or none), or set `TOOL_SERVER_CONNECTIONS` in Open WebUI's
+  environment. The bot reads the list from Open WebUI every few minutes; its tools appear as
+  `<server id>_<tool>`, and Open WebUI's tool filter list limits which ones. OAuth servers need a
+  person to sign in and are skipped. For servers Open WebUI can't run (local commands), put the
+  standard `mcpServers` JSON that MCP READMEs give you in `~/.config/signal-bot-crawly/mcp.json`:
+
+  ```json
+  {"mcpServers": {
+    "open-uncensored": {"url": "https://openuncensored.com/mcp",
+                        "headers": {"Authorization": "Bearer ${OU_API_KEY}"}},
+    "filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/srv/share"]}
+  }}
+  ```
+
+  `${VAR}` is read from the bot's environment, so keys can stay out of the file.
+- **Skills** from Open WebUI's *Workspace → Skills*: the model sees each skill's name and
+  description and loads the full instructions (and the skill's files) when a task calls for it.
+
+Tool calls go through Open WebUI's completions endpoint like every other request, so zero data
+retention and phone-number redaction apply to each turn. MCP servers receive whatever arguments
+the model writes, which can include message content: add only servers you trust with that.
+Logs name the tool, never its arguments or results.
 
 ## Commands
 
@@ -246,6 +280,11 @@ All configuration is via environment variables:
 | `SUMMARY_PROMPT` | No | *(built-in)* | Custom system prompt for summarization |
 | `BOT_STORE_PATH` | No | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; character cards go in `cards/` next to it |
 | `BOT_STATE_KEY` | No | the API key | Secret that encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |
+| `IMAGE_API_URL` | No | *(Open WebUI's engine)* | OpenAI-compatible image API for the agent, e.g. `https://api.openuncensored.com/v1` (needed for negative prompts and model choice) |
+| `IMAGE_API_KEY` | No | | Its key |
+| `IMAGE_MODEL` | No | `z-image-turbo` | Image model when the agent doesn't pick one |
+| `IMAGE_MODELS` | No | *(all)* | Comma-separated image models the agent may choose from |
+| `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
 | `REQUIRE_ZDR` | No | `true` | Ask the provider router (OpenRouter, allmodels.io) for zero-data-retention providers only. `false` for backends that reject the field |
 
 ## Project Structure
@@ -263,6 +302,8 @@ signal-bot-crawly/
 │   ├── http.rs             # Pure TcpStream HTTP/1.1 client (GET/POST, chunked, auth)
 │   ├── json.rs             # Key-extractor reader for some Open WebUI responses
 │   ├── signal.rs           # Envelope parsing, sends, text styles, groups
+│   ├── agent.rs            # Tools for the model (search, images, skills, MCP) and the tool loop
+│   ├── mcp.rs              # MCP client: Streamable HTTP and stdio
 │   ├── webui.rs            # Open WebUI client (chat, search, image gen, model listing)
 │   ├── scheduler.rs        # Cron-like scheduling with UTC date math
 │   ├── crypto.rs           # XChaCha20-Poly1305 sealing (+ legacy ChaCha20 reader)

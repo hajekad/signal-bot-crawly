@@ -73,6 +73,7 @@ fn main() {
         image_api_url: config.image_api_url.clone(),
         image_api_key: config.image_api_key.clone(),
         image_model: config.image_model.clone(),
+        image_models: config.image_models.clone(),
         mcp_config: config.mcp_config.clone(),
     });
 
@@ -2470,6 +2471,7 @@ mod tests {
             image_api_url: String::new(),
             image_api_key: String::new(),
             image_model: "z-image-turbo".to_string(),
+            image_models: Vec::new(),
             mcp_config: "/nonexistent/mcp.json".to_string(),
             summary_prompt: "summary".to_string(),
             scheduled_summary_prompt: "scheduled".to_string(),

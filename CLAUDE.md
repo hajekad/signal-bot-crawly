@@ -37,6 +37,9 @@ cargo clippy
 | `SIGNAL_CLI_ATTACHMENTS` | No | `~/.local/share/signal-cli/attachments` | Where received files are deleted |
 | `BOT_UUID` | No | asked from signal-cli | Bot account UUID for mention matching |
 | `READ_RECEIPTS` | No | `true` | Send read receipts |
+| `IMAGE_API_URL` / `IMAGE_API_KEY` | No | Open WebUI's engine | OpenAI-compatible image API for the agent's generate_image |
+| `IMAGE_MODEL` / `IMAGE_MODELS` | No | `z-image-turbo` / all | Default image model / allow-list the agent picks from |
+| `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
 | `OPEN_WEBUI_URL` | No | `http://open-webui:8080` | Open WebUI endpoint |
 | `OLLAMA_MODEL` | No | `gpt-oss:20b` | Default LLM model |
 | `SCHEDULE` | No | `weekly` | Summary frequency: daily/weekly/monthly |
@@ -71,6 +74,8 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 | `signal.rs` | Envelope parsing, mention detection, send/typing/receipt calls, markdown to Signal text styles |
 | `webui.rs` | Open WebUI client: LLM chat, web search, image generation, model listing |
 | `http.rs` | Hand-written HTTP/1.1 client with chunked transfer encoding, Bearer auth, retry logic |
+| `agent.rs` | Tools for the model (web search, art-directed images, Open WebUI skills, MCP tools) and the tool loop |
+| `mcp.rs` | MCP client: Streamable HTTP (HTTPS via ureq/rustls) and stdio; parses Open WebUI connections and `mcpServers` JSON |
 | `json.rs` | Key-extractor scanner still used for some Open WebUI responses (everything else uses `serde_json`) |
 | `scheduler.rs` | Cron-like scheduling with calendar math (leap years, month lengths, UTC) |
 | `crypto.rs` | XChaCha20-Poly1305 sealing with HKDF-SHA256 keys; legacy ChaCha20 reader for migration |
@@ -81,11 +86,12 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 
 ### Key Design Decisions
 
-- **Dependencies**: only well-trusted, standard crates (serde/serde_json, RustCrypto, regex, base64). Don't hand-roll crypto or parsers that a standard crate covers, and don't add crates beyond that kind.
+- **Dependencies**: only well-trusted, standard crates (serde/serde_json, RustCrypto, regex, base64, ureq + rustls with ring for HTTPS). Don't hand-roll crypto or parsers that a standard crate covers, and don't add crates beyond that kind.
 - **Privacy**: every LLM request goes through `webui::completion_body`, which adds `provider.zdr`/`data_collection: deny`. Never log message content, prompts, phone numbers or group names. Delete received attachments after use. Keep conversations in memory only.
 - **Blocking I/O**: No async runtime. The socket read timeout (1 s) is the loop tick; each round handles the messages that arrived, then stay mode and schedules. Only `imagine` runs on a worker thread; all threads share the one signal-cli connection in `signal.rs`, which queues notifications that arrive during a call.
 - **In-memory state only**: Messages stored in `HashMap<group_id, Vec<Message>>`, archive in `HashMap<timestamp, Message>`. Only settings (models, personas) and uploaded character cards persist, encrypted. Archive caps at ~10k entries (evicts oldest at 12k).
 - **Manual receive mode**: the daemon runs with `--receive-mode=manual` and the bot calls `subscribeReceive`, so messages stay on Signal's servers while the bot is down. With on-start mode they would be consumed with nobody listening.
+- **Agent configuration lives in Open WebUI**: MCP servers (tool server connections) and skills are read from its API and refreshed every few minutes; the bot runs the tool loop itself because Open WebUI only loops tools for browser sessions. Conversation paths pass the chat id to `agent::complete`; summaries and fact-checks stay tool-free.
 - **Release profile optimized for size**: `-Oz`, LTO, single codegen unit, panic=abort, stripped binary.
 
 ### Bot Commands
