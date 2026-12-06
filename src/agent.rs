@@ -219,9 +219,9 @@ fn build() -> Registry {
     if !s.vision_model.is_empty() {
         reg.add(
             "view_image",
-            "Look at the last image you made in this chat, e.g. when someone says something is \
-             wrong with it. Returns a precise description; then fix the prompt and generate again \
-             if needed.",
+            "Look again at the last image in this chat (one you made or one they sent), e.g. when \
+             someone says something is wrong with it or asks about a detail. Returns a precise \
+             description; for your own image, fix the prompt and generate again if needed.",
             json!({"type": "object", "properties": {"question": {"type": "string",
                    "description": "What to check, e.g. how many legs, is the face right"}}}),
             Route::ViewImage,
@@ -229,8 +229,8 @@ fn build() -> Registry {
     }
     reg.add(
         "set_profile_picture",
-        "Make the last image you made in this chat your Signal profile picture, when someone asks \
-         for it (or asks you to pick a new one: generate it first).",
+        "Make the last image in this chat (one you made or one they sent) your Signal profile \
+         picture, when someone wants that (to get a new one, generate it first).",
         json!({"type": "object", "properties": {}}),
         Route::SetProfilePicture,
     );
@@ -470,11 +470,11 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                 look(s, &png, &request, args["question"].as_str().unwrap_or(""))
                     .unwrap_or_else(|| "Looking at the image failed.".to_string())
             }
-            None => "You haven't made an image in this chat since the last restart.".to_string(),
+            None => "There's no image in this chat since the last restart.".to_string(),
         },
         Route::SetProfilePicture => match last_image(to) {
             Some((png, _)) => set_profile_picture(s, &png),
-            None => "There's no image of yours in this chat yet: generate one first.".to_string(),
+            None => "There's no image in this chat yet: generate one first.".to_string(),
         },
         Route::LoadSkill => {
             let wanted = args["name"].as_str().unwrap_or("");
@@ -521,27 +521,31 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
     text.chars().take(MAX_RESULT_CHARS).collect()
 }
 
-/// What the vision model sees in an image, judged against the `request` it was made for.
-fn look(s: &Settings, png: &[u8], request: &str, question: &str) -> Option<String> {
+/// An image's MIME type and file extension, from its first bytes.
+fn image_kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"\x89PNG") {
+        Some(("image/png", "png"))
+    } else if bytes.starts_with(b"\xFF\xD8\xFF") {
+        Some(("image/jpeg", "jpg"))
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(("image/webp", "webp"))
+    } else if bytes.starts_with(b"GIF8") {
+        Some(("image/gif", "gif"))
+    } else {
+        None
+    }
+}
+
+/// One question about an image to the vision model.
+fn ask_vision(s: &Settings, image: &[u8], ask: &str) -> Option<String> {
     use base64::prelude::*;
     if s.vision_model.is_empty() {
         return None;
     }
-    let mut ask = String::from(
-        "Describe this generated image precisely and critically. Count body parts and limbs \
-         exactly (arms, legs, hands, fingers, eyes), and point out anatomy errors, deformed or \
-         merged parts, artifacts, garbled text, and anything that doesn't match the request. \
-         Be concise: a short paragraph.",
-    );
-    if !request.is_empty() {
-        ask.push_str(&format!("\n\nThe request was: {}", request));
-    }
-    if !question.trim().is_empty() {
-        ask.push_str(&format!("\n\nAlso answer: {}", question.trim()));
-    }
+    let (mime, _) = image_kind(image)?;
     let message = json!({"role": "user", "content": [
         {"type": "text", "text": ask},
-        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", BASE64_STANDARD.encode(png))}}
+        {"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", mime, BASE64_STANDARD.encode(image))}}
     ]});
     match webui::complete_message(
         &s.webui_host,
@@ -561,6 +565,63 @@ fn look(s: &Settings, png: &[u8], request: &str, question: &str) -> Option<Strin
             None
         }
     }
+}
+
+/// An image someone sent: remembered for this chat (for view_image and set_profile_picture)
+/// and described, so any conversation model can take it in. Returns a note for the message.
+pub fn view_sent_image(chat: &str, image: &[u8], file_name: &str, caption: &str) -> String {
+    let s = settings();
+    let label = if file_name.is_empty() {
+        "an image".to_string()
+    } else {
+        format!("an image named \"{}\"", file_name)
+    };
+    if image_kind(image).is_none() {
+        return format!("[They sent {}, in a format you can't open.]", label);
+    }
+    remember_image(chat, image, &format!("{} they sent", label));
+    let mut ask = String::from(
+        "Someone sent this image in a chat. Describe it in detail: what and who is in it, any \
+         text (quote it exactly), style, setting and anything notable. If it is a screenshot, \
+         a document or a chart, give its full content.",
+    );
+    if !file_name.is_empty() {
+        ask.push_str(&format!(
+            "\n\nThe file is named \"{}\"; the name may hint at what it is or what they want.",
+            file_name
+        ));
+    }
+    if !caption.trim().is_empty() {
+        ask.push_str(&format!("\n\nThey wrote with it: {}", caption.trim()));
+    }
+    match ask_vision(s, image, &ask) {
+        Some(seen) => format!(
+            "[They sent {}. You can see it; it shows: {}]\n(Use the file name and their words to \
+             work out what they want with it.)",
+            label, seen
+        ),
+        None => format!(
+            "[They sent {}, but you can't see images on this host right now.]",
+            label
+        ),
+    }
+}
+
+/// What the vision model sees in an image, judged against the `request` it was made for.
+fn look(s: &Settings, png: &[u8], request: &str, question: &str) -> Option<String> {
+    let mut ask = String::from(
+        "Describe this image precisely and critically. Count body parts and limbs \
+         exactly (arms, legs, hands, fingers, eyes), and point out anatomy errors, deformed or \
+         merged parts, artifacts, garbled text, and anything that doesn't match the request. \
+         Be concise: a short paragraph.",
+    );
+    if !request.is_empty() {
+        ask.push_str(&format!("\n\nThe request was: {}", request));
+    }
+    if !question.trim().is_empty() {
+        ask.push_str(&format!("\n\nAlso answer: {}", question.trim()));
+    }
+    ask_vision(s, png, &ask)
 }
 
 /// The bot's Signal avatar from `png`. The file goes where signal-cli can read it, and is
@@ -807,6 +868,13 @@ pub fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_image_kind() {
+        assert_eq!(image_kind(b"\x89PNG\r\n"), Some(("image/png", "png")));
+        assert_eq!(image_kind(b"\xFF\xD8\xFF\xE0"), Some(("image/jpeg", "jpg")));
+        assert_eq!(image_kind(b"%PDF-1.7"), None);
+    }
 
     #[test]
     fn test_capabilities_list_every_tool_and_say_act_alone() {

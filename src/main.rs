@@ -214,10 +214,8 @@ fn main() {
         let mut dm_chats: Vec<(String, String, signal::Message)> = Vec::new();
         // Group messages that tag the bot but aren't a command: they get a chat reply
         let mut mention_chats: Vec<(String, signal::Message)> = Vec::new();
-        // Character card uploads: (chat id, images sent)
-        let mut uploads: Vec<(String, Vec<signal::Attachment>)> = Vec::new();
 
-        for msg in messages {
+        for mut msg in messages {
             // Skip bot's own messages
             if msg.sender == config.signal_phone
                 || msg.sender_uuid.as_deref() == Some(bot_uuid.as_str())
@@ -243,13 +241,16 @@ fn main() {
                 if msg.mentions_bot {
                     acknowledge(&config, &msg);
                     let cmd = extract_command(&msg.text, &msg.quote);
-                    let has_images = !images.is_empty();
-                    if has_images {
-                        uploads.push((group_id.clone(), images));
+                    let has_files = !images.is_empty();
+                    // Cards are imported here, before commands, so "persona N" can follow
+                    let viewed = handle_files(&config, &mut cards, &group_id, &images, true, &msg);
+                    for note in &viewed {
+                        msg.text.push_str("\n\n");
+                        msg.text.push_str(note);
                     }
                     match cmd {
                         // A card upload's caption isn't a chat message
-                        Command::Unknown if has_images => {}
+                        Command::Unknown if has_files && viewed.is_empty() => {}
                         Command::Unknown => {
                             if cards.persona(&group_id) != 0 {
                                 let line = format!("{}: {}", user_name, display_text(&msg));
@@ -284,10 +285,16 @@ fn main() {
                 }
                 acknowledge(&config, &msg);
                 if !images.is_empty() {
-                    uploads.push((sender.clone(), images));
-                    // The caption of an upload only counts if it's a command
-                    if matches!(extract_command(&msg.text, &msg.quote), Command::Unknown) {
+                    let viewed = handle_files(&config, &mut cards, &sender, &images, false, &msg);
+                    // The caption of a card upload only counts if it's a command
+                    if viewed.is_empty()
+                        && matches!(extract_command(&msg.text, &msg.quote), Command::Unknown)
+                    {
                         continue;
+                    }
+                    for note in &viewed {
+                        msg.text.push_str("\n\n");
+                        msg.text.push_str(note);
                     }
                 }
                 if msg.text.is_empty() {
@@ -308,19 +315,6 @@ fn main() {
             }
         }
 
-        // Character card uploads (before commands, so "persona N" can follow in the same round)
-        for (chat_id, images) in &uploads {
-            let group = find_group(&groups, chat_id);
-            let send_id = group.map(|g| g.id.as_str()).unwrap_or(chat_id.as_str());
-            import_cards(
-                &config,
-                &mut cards,
-                chat_id,
-                send_id,
-                images,
-                group.is_some(),
-            );
-        }
         for id in &received_files {
             signal::delete_attachment(&config.attachments_dir, id);
         }
@@ -1197,46 +1191,83 @@ fn resolve_card(cards: &mut cards::CardStore, chat: &str, arg: &str) -> Result<u
     ))
 }
 
-/// Save uploaded card PNGs and confirm each one.
-fn import_cards(
+/// Largest picture the bot looks at.
+const MAX_VIEW_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Whether a file is meant as a character card: its name or the message says so.
+fn wants_card(a: &signal::Attachment, caption: &str) -> bool {
+    let name = a.filename.as_deref().unwrap_or("").to_lowercase();
+    let caption = caption.to_lowercase();
+    name.ends_with(".card")
+        || name.ends_with(".json")
+        || ["card", "character", "persona", "karta", "postav"]
+            .iter()
+            .any(|w| name.contains(w) || caption.contains(w))
+}
+
+/// Files someone sent the bot. Character cards are saved (and confirmed); other pictures are
+/// looked at, and come back as notes for the conversation.
+fn handle_files(
     config: &config::Config,
     cards: &mut cards::CardStore,
     chat: &str,
-    send_id: &str,
-    images: &[signal::Attachment],
+    files: &[signal::Attachment],
     is_group: bool,
-) {
+    msg: &signal::Message,
+) -> Vec<String> {
     let prefix = command_prefix(config, is_group);
-    for image in images {
-        if image.size as usize > cards::MAX_CARD_BYTES {
-            let _ = signal::send_message(send_id, "That file is too big for a character card.");
+    let caption = display_text(msg);
+    let mut notes = Vec::new();
+    for file in files {
+        let card_intent = wants_card(file, &caption);
+        let limit = if card_intent {
+            cards::MAX_CARD_BYTES as u64
+        } else {
+            MAX_VIEW_BYTES
+        };
+        if file.size > limit {
+            let _ = signal::send_message(chat, "That file is too big for me to open.");
             continue;
         }
-        let reply = match signal::download_attachment(&image.id, chat) {
+        let bytes = match signal::download_attachment(&file.id, chat) {
+            Ok(b) => b,
             Err(e) => {
-                eprintln!("Card download failed: {}", e);
-                "I couldn't download that file. Please send it again.".to_string()
+                eprintln!("Attachment download failed: {}", e);
+                let _ = signal::send_message(
+                    chat,
+                    "I couldn't download that file. Please send it again.",
+                );
+                continue;
             }
-            Ok(bytes) => match tavern::read_card_file(&bytes) {
-                Err(e) => card_upload_error(&e),
-                Ok(_) => match cards.add(chat, &bytes) {
-                    Ok(added) if added.duplicate => format!(
-                        "*{}* is already character {}. Pick it with *{}persona {}*.",
-                        added.card.name, added.number, prefix, added.number
-                    ),
-                    Ok(added) => {
-                        println!("Character card added");
-                        format!(
-                            "Added *{}* as character {}. Pick it with *{}persona {}*.",
-                            added.card.name, added.number, prefix, added.number
-                        )
-                    }
-                    Err(e) => e,
-                },
-            },
         };
-        let _ = signal::send_message(send_id, &reply);
+        let reply = match tavern::read_card_file(&bytes) {
+            Ok(_) => match cards.add(chat, &bytes) {
+                Ok(added) if added.duplicate => format!(
+                    "*{}* is already character {}. Pick it with *{}persona {}*.",
+                    added.card.name, added.number, prefix, added.number
+                ),
+                Ok(added) => {
+                    println!("Character card added");
+                    format!(
+                        "Added *{}* as character {}. Pick it with *{}persona {}*.",
+                        added.card.name, added.number, prefix, added.number
+                    )
+                }
+                Err(e) => e,
+            },
+            // A plain picture: look at it, unless it was clearly meant as a card
+            Err(tavern::CardFileError::PictureOnly(_)) if !card_intent => {
+                println!("Image received for viewing");
+                let name = file.filename.as_deref().unwrap_or("");
+                notes.push(agent::view_sent_image(chat, &bytes, name, &caption));
+                continue;
+            }
+            Err(tavern::CardFileError::NotACard) if !card_intent => continue,
+            Err(e) => card_upload_error(&e),
+        };
+        let _ = signal::send_message(chat, &reply);
     }
+    notes
 }
 
 /// Send this chat's character cards as images, numbered in order (0 = no persona).
@@ -2497,6 +2528,22 @@ mod tests {
             search_prompt: "search".to_string(),
             fact_check_prompt: "fact_check".to_string(),
         }
+    }
+
+    #[test]
+    fn test_card_intent_from_file_name_or_words() {
+        let a = |name: &str| signal::Attachment {
+            id: "x".into(),
+            content_type: "image/png".into(),
+            filename: Some(name.into()),
+            size: 1,
+        };
+        assert!(wants_card(&a("World_RP.card"), ""));
+        assert!(wants_card(&a("iris.json"), ""));
+        assert!(wants_card(&a("2b_character.png"), ""));
+        assert!(wants_card(&a("IMG_2041.png"), "add this character"));
+        assert!(!wants_card(&a("IMG_2041.jpg"), "what's in this photo?"));
+        assert!(!wants_card(&a("screenshot.png"), ""));
     }
 
     #[test]
