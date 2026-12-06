@@ -452,7 +452,8 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                                     "The image ({}) has been sent to the chat. A careful look at it: \
                                      {}\n\nIf it clearly misses what was asked (wrong anatomy or \
                                      count, missing details), say so in one line, improve the prompt \
-                                     and generate again. Otherwise just reply briefly.",
+                                     and generate again. Otherwise finish the rest of the request \
+                                     (e.g. set it as your profile picture if asked) and reply briefly.",
                                     model, seen
                                 ),
                                 None => format!("The image ({}) has been sent to the chat.", model),
@@ -705,6 +706,29 @@ fn generate_image(s: &Settings, args: &Value) -> Result<(String, Vec<u8>), Strin
     Ok((model, png))
 }
 
+/// What the model can do on this host, so it acts on its own instead of waiting for commands.
+fn capabilities(tools: &[Value]) -> String {
+    let lines: Vec<String> = tools
+        .iter()
+        .filter_map(|t| {
+            let f = &t["function"];
+            let name = f["name"].as_str()?;
+            let desc = f["description"].as_str().unwrap_or("");
+            let first = desc.split(['.', '\n']).next().unwrap_or("").trim();
+            Some(format!("- {}: {}", name, first))
+        })
+        .collect();
+    format!(
+        "Your abilities on this host (as tools):\n{}\n\n\
+         Act on your own. People don't know these tools exist and shouldn't have to: never tell \
+         them to use a command or ask them to confirm each step. Work out what they want and do \
+         the whole task, chaining tools as needed: for example, make an image, check it, fix and \
+         remake it if it's wrong, then set it as your profile picture if that was part of the \
+         request. If they ask what you can do, describe these abilities in plain words.",
+        lines.join("\n")
+    )
+}
+
 /// A chat completion where the model may call tools first. `to` is the chat that receives
 /// any images. Only the final text comes back.
 pub fn complete(
@@ -728,18 +752,20 @@ pub fn complete(
         .iter()
         .map(|m| json!({"role": m.role, "content": m.content}))
         .collect();
-    if !instructions.is_empty() {
-        match convo.first_mut() {
-            Some(first) if first["role"] == "system" => {
-                let text = format!(
-                    "{}\n\n{}",
-                    first["content"].as_str().unwrap_or(""),
-                    instructions
-                );
-                first["content"] = json!(text);
-            }
-            _ => convo.insert(0, json!({"role": "system", "content": instructions})),
+    let instructions = format!("{}\n\n{}", capabilities(&tools), instructions);
+    match convo.first_mut() {
+        Some(first) if first["role"] == "system" => {
+            let text = format!(
+                "{}\n\n{}",
+                first["content"].as_str().unwrap_or(""),
+                instructions.trim_end()
+            );
+            first["content"] = json!(text);
         }
+        _ => convo.insert(
+            0,
+            json!({"role": "system", "content": instructions.trim_end()}),
+        ),
     }
     IMAGES_THIS_ANSWER.with(|n| n.set(0));
     for round in 0..MAX_ROUNDS {
@@ -781,6 +807,17 @@ pub fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_capabilities_list_every_tool_and_say_act_alone() {
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "web_search",
+            "description": "Search the web for current information. Returns snippets."}}),
+        ];
+        let c = capabilities(&tools);
+        assert!(c.contains("- web_search: Search the web for current information"));
+        assert!(c.contains("never tell them to use a command"));
+    }
 
     #[test]
     fn test_tool_names_are_valid_for_providers() {
