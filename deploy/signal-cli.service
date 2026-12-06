@@ -1,0 +1,19 @@
+[Unit]
+Description=signal-cli daemon for signal-bot-crawly (JSON-RPC on a unix socket)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/signal-bot-crawly/env
+# manual receive mode: messages stay on Signal's servers until the bot
+# subscribes, so a bot restart loses nothing.
+ExecStart=/usr/bin/env signal-cli -a ${SIGNAL_PHONE_NUMBER} daemon \
+    --socket %t/signal-cli/socket \
+    --receive-mode=manual \
+    --ignore-attachments
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

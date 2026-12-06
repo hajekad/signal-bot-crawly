@@ -1,32 +1,27 @@
 services:
-  signal-api:
-    image: bbernhard/signal-cli-rest-api:latest
+  signal-cli:
+    build:
+      context: deploy
+      dockerfile: signal-cli.Dockerfile
     restart: unless-stopped
-    environment:
-      - MODE=normal
-    ports:
-      - "8080:8080"
+    # JSON-RPC on the compose network only. It is unauthenticated: never publish this port.
+    command: ["-a", "${SIGNAL_PHONE_NUMBER}", "daemon", "--tcp", "0.0.0.0:7583",
+              "--receive-mode=manual", "--ignore-attachments"]
     volumes:
-      - ./signal-cli-config:/home/.local/share/signal-cli
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/v1/health || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
+      - ./signal-cli-config:/data
 
   signal-bot:
     build: .
     restart: unless-stopped
     environment:
-      - SIGNAL_API_URL=http://signal-api:8080
+      - SIGNAL_CLI_TCP=signal-cli:7583
+      - SIGNAL_PHONE_NUMBER=${SIGNAL_PHONE_NUMBER}
       - OPEN_WEBUI_URL=http://host.docker.internal:3000
       - OPEN_WEBUI_API_KEY=  # Set your Open WebUI API key
       - OLLAMA_MODEL=gpt-oss:20b
-      - SIGNAL_PHONE_NUMBER=+1234567890  # Replace with your Signal phone number
       - SCHEDULE=weekly
+      - DM_ALLOW=  # Numbers or UUIDs allowed to DM the bot, or * for anyone
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      signal-api:
-        condition: service_healthy
+      - signal-cli
