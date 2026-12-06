@@ -72,6 +72,7 @@ struct Registry {
     routes: HashMap<String, Route>,
     /// MCP server instructions, added to the system prompt
     instructions: String,
+    webui_reachable: bool,
 }
 
 pub fn init(settings: Settings) {
@@ -85,7 +86,15 @@ pub fn refresh_in_background() {
         return;
     }
     std::thread::spawn(|| {
-        let registry = build();
+        // Open WebUI may still be starting (they restart together on a deploy): retry soon
+        let mut registry = build();
+        for _ in 0..12 {
+            if registry.webui_reachable {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(10));
+            registry = build();
+        }
         let summary = format!(
             "Agent tools: {} ({} MCP server(s), {} skill(s))",
             registry.tools.len(),
@@ -120,6 +129,7 @@ fn build() -> Registry {
         &s.webui_api_key,
     ) {
         Ok((200, body)) => {
+            reg.webui_reachable = true;
             let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let (found, skipped) = mcp::parse_openwebui_connections(&v);
             configs.extend(found);
@@ -127,10 +137,16 @@ fn build() -> Registry {
                 eprintln!("MCP server skipped: {}", s);
             }
         }
-        Ok((401 | 403, _)) => eprintln!(
-            "Open WebUI's MCP servers need an admin API key; only the local MCP config is used"
-        ),
-        Ok((status, _)) => eprintln!("Reading Open WebUI's MCP servers failed (HTTP {})", status),
+        Ok((401 | 403, _)) => {
+            reg.webui_reachable = true;
+            eprintln!(
+                "Open WebUI's MCP servers need an admin API key; only the local MCP config is used"
+            )
+        }
+        Ok((status, _)) => {
+            reg.webui_reachable = true;
+            eprintln!("Reading Open WebUI's MCP servers failed (HTTP {})", status)
+        }
         Err(e) => eprintln!("Reading Open WebUI's MCP servers failed: {}", e),
     }
     if let Ok(text) = std::fs::read_to_string(&s.mcp_config) {
