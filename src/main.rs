@@ -77,6 +77,7 @@ fn main() {
         mcp_config: config.mcp_config.clone(),
         vision_model: config.vision_model.clone(),
         attachments_dir: config.attachments_dir.clone(),
+        session_key: config.state_key.clone(),
     });
 
     // A missing socket on a cold boot exits here; the service manager restarts us.

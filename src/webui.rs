@@ -67,6 +67,7 @@ pub fn complete(
 /// One model turn with `tools` offered: the assistant message, which may hold `tool_calls`.
 /// `messages` are OpenAI-format JSON (tool calls and results included); every text in them is
 /// redacted like in `completion_body`.
+#[allow(clippy::too_many_arguments)]
 pub fn complete_message(
     host: &str,
     port: u16,
@@ -75,6 +76,7 @@ pub fn complete_message(
     messages: &[serde_json::Value],
     temperature: Option<f64>,
     tools: Option<&[serde_json::Value]>,
+    session: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let messages: Vec<serde_json::Value> = messages
         .iter()
@@ -97,9 +99,21 @@ pub fn complete_message(
         body["tools"] = serde_json::json!(tools);
         body["tool_choice"] = serde_json::json!("auto");
     }
+    if let Some(session) = session {
+        // Open WebUI's ZDR filter turns this into OpenRouter's `session_id`: turns of one chat
+        // stay on the provider that holds its prompt cache
+        body["sticky_session_id"] = serde_json::json!(session);
+    }
     let raw = post_completion(host, port, api_key, &body.to_string())?;
     let value: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| format!("Invalid chat response ({}): {}", e, truncate(&raw, 200)))?;
+    let usage = &value["usage"];
+    if let Some(prompt) = usage["prompt_tokens"].as_u64() {
+        let cached = usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        println!("Tokens: {} in ({} cached)", prompt, cached);
+    }
     let message = value["choices"][0]["message"].clone();
     if message.is_null() {
         return Err(format!(

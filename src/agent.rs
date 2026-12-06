@@ -43,6 +43,8 @@ pub struct Settings {
     pub vision_model: String,
     /// signal-cli's attachment directory: readable by signal-cli, for the profile picture
     pub attachments_dir: String,
+    /// Keys the per-chat session ids, so they reveal nothing about the chat
+    pub session_key: String,
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
@@ -555,6 +557,7 @@ fn ask_vision(s: &Settings, image: &[u8], ask: &str) -> Option<String> {
         &[message],
         Some(0.2),
         None,
+        None,
     ) {
         Ok(m) => m["content"]
             .as_str()
@@ -767,6 +770,24 @@ fn generate_image(s: &Settings, args: &Value) -> Result<(String, Vec<u8>), Strin
     Ok((model, png))
 }
 
+/// A stable, opaque id per chat for the provider's sticky routing: a keyed hash, never the
+/// group id or phone number itself.
+fn session_id(key: &str, chat: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"crawly-session\0")
+        .chain_update(key.as_bytes())
+        .chain_update(b"\0")
+        .chain_update(chat.as_bytes())
+        .finalize();
+    let hex: String = digest
+        .iter()
+        .take(16)
+        .map(|b| format!("{:02x}", b))
+        .collect();
+    format!("crawly-{}", hex)
+}
+
 /// What the model can do on this host, so it acts on its own instead of waiting for commands.
 fn capabilities(tools: &[Value]) -> String {
     let lines: Vec<String> = tools
@@ -829,6 +850,7 @@ pub fn complete(
         ),
     }
     IMAGES_THIS_ANSWER.with(|n| n.set(0));
+    let session = session_id(&s.session_key, to);
     for round in 0..MAX_ROUNDS {
         let offer = round + 1 < MAX_ROUNDS;
         let message = webui::complete_message(
@@ -839,6 +861,7 @@ pub fn complete(
             &convo,
             temperature,
             offer.then_some(tools.as_slice()),
+            Some(&session),
         )?;
         let calls = message["tool_calls"]
             .as_array()
@@ -868,6 +891,15 @@ pub fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_session_ids_are_stable_opaque_and_keyed() {
+        let a = session_id("k1", "+15550001111");
+        assert_eq!(a, session_id("k1", "+15550001111"));
+        assert_ne!(a, session_id("k2", "+15550001111"));
+        assert_ne!(a, session_id("k1", "Z3JvdXA="));
+        assert!(!a.contains("1555") && a.len() < 64);
+    }
 
     #[test]
     fn test_image_kind() {
