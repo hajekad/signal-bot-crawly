@@ -1,14 +1,14 @@
 /// Encrypted persistent key-value store.
 ///
-/// Stores minimal bot settings (group model selections) encrypted at rest
-/// using ChaCha20 with a key derived from the API key.
+/// Stores minimal bot settings (model and persona selections, character card lists) encrypted
+/// at rest with `crypto::seal` (XChaCha20-Poly1305).
 ///
-/// File format: 12-byte nonce + ChaCha20-encrypted UTF-8 lines of "key=value".
-/// The file is rewritten atomically on every save.
+/// File format: sealed UTF-8 lines of "key<TAB>value". Rewritten atomically on every save.
+/// Files in the old unauthenticated format are read once and rewritten sealed.
 use crate::crypto;
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct EncryptedStore {
     path: PathBuf,
@@ -19,15 +19,33 @@ pub struct EncryptedStore {
 impl EncryptedStore {
     /// Create or load a store. If the file exists, decrypt and load it.
     /// If it doesn't exist or can't be decrypted, start empty.
+    #[cfg(test)]
     pub fn open(path: &str, secret: &str) -> Self {
+        Self::open_migrating(path, secret, secret)
+    }
+
+    /// Like `open`, but also accepts a file encrypted with `fallback_secret` (an older key, or
+    /// the old unauthenticated format) and rewrites it sealed with `secret`.
+    pub fn open_migrating(path: &str, secret: &str, fallback_secret: &str) -> Self {
+        Self::open_rekeying(path, secret, fallback_secret).0
+    }
+
+    /// `open_migrating`, also telling whether the file was rewritten from the fallback key.
+    pub fn open_rekeying(path: &str, secret: &str, fallback_secret: &str) -> (Self, bool) {
         let path = PathBuf::from(path);
         let mut store = EncryptedStore {
             path,
             secret: secret.to_string(),
             data: HashMap::new(),
         };
-        store.load();
-        store
+        let migrated = store.load(fallback_secret);
+        if migrated {
+            println!("Re-encrypted {} with the current key", store.path.display());
+            if let Err(e) = store.save() {
+                eprintln!("Failed to rewrite migrated store: {}", e);
+            }
+        }
+        (store, migrated)
     }
 
     /// Get a value by key.
@@ -44,7 +62,6 @@ impl EncryptedStore {
     }
 
     /// Remove a key and persist.
-    #[allow(dead_code)]
     pub fn remove(&mut self, key: &str) {
         self.data.remove(key);
         if let Err(e) = self.save() {
@@ -52,18 +69,33 @@ impl EncryptedStore {
         }
     }
 
-    /// Load and decrypt the store from disk.
-    fn load(&mut self) {
+    /// Load and decrypt the store from disk. Returns true if it needs rewriting with the
+    /// current secret (old format, or sealed with `fallback_secret`).
+    fn load(&mut self, fallback_secret: &str) -> bool {
         let raw = match fs::read(&self.path) {
             Ok(data) => data,
-            Err(_) => return, // File doesn't exist yet — start empty
+            Err(_) => return false, // File doesn't exist yet — start empty
         };
 
-        let plaintext = match crypto::decrypt(&self.secret, &raw) {
+        let (plaintext, legacy) = if !crypto::is_sealed(&raw) {
+            (crypto::decrypt_legacy(fallback_secret, &raw), true)
+        } else {
+            match crypto::open(&self.secret, &raw) {
+                Ok(pt) => (Ok(pt), false),
+                Err(e) if fallback_secret != self.secret => {
+                    match crypto::open(fallback_secret, &raw) {
+                        Ok(pt) => (Ok(pt), true),
+                        Err(_) => (Err(e), false),
+                    }
+                }
+                Err(e) => (Err(e), false),
+            }
+        };
+        let plaintext = match plaintext {
             Ok(pt) => pt,
             Err(e) => {
                 eprintln!("Warning: could not decrypt store ({}), starting fresh", e);
-                return;
+                return false;
             }
         };
 
@@ -71,7 +103,7 @@ impl EncryptedStore {
             Ok(t) => t,
             Err(_) => {
                 eprintln!("Warning: store contains invalid UTF-8 after decryption, starting fresh");
-                return;
+                return false;
             }
         };
 
@@ -85,6 +117,7 @@ impl EncryptedStore {
                 }
             }
         }
+        legacy
     }
 
     /// Encrypt and write the store to disk atomically.
@@ -98,34 +131,37 @@ impl EncryptedStore {
             content.push('\n');
         }
 
-        // Encrypt
-        let encrypted = crypto::encrypt(&self.secret, content.as_bytes());
-
-        // Write atomically: write to temp file, then rename
-        let tmp_path = self.path.with_extension("tmp");
-
-        // Ensure parent directory exists with restricted permissions
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create store directory: {}", e))?;
-        }
-
-        fs::write(&tmp_path, &encrypted)
-            .map_err(|e| format!("Failed to write temp store: {}", e))?;
-
-        // Set restrictive permissions before rename
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&tmp_path, perms)
-                .map_err(|e| format!("Failed to set permissions: {}", e))?;
-        }
-
-        fs::rename(&tmp_path, &self.path).map_err(|e| format!("Failed to rename store: {}", e))?;
-
-        Ok(())
+        write_sealed(&self.path, &self.secret, content.as_bytes())
     }
+}
+
+/// Encrypt `data` and write it to `path` atomically, readable by the owner only.
+pub fn write_sealed(path: &Path, secret: &str, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {}", e))?;
+    }
+    let tmp_path = path.with_extension("tmp");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed to write temp file: {}", e))?;
+    file.write_all(&crypto::seal(secret, data))
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("Failed to write temp file: {}", e))?;
+    fs::rename(&tmp_path, path).map_err(|e| format!("Failed to rename file: {}", e))
+}
+
+/// Read and decrypt a file written by `write_sealed`.
+pub fn read_sealed(path: &Path, secret: &str) -> Result<Vec<u8>, String> {
+    let raw = fs::read(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    crypto::open(secret, &raw)
 }
 
 #[cfg(test)]
@@ -201,20 +237,48 @@ mod tests {
     }
 
     #[test]
-    fn test_store_debug_load() {
-        // Test loading the actual state file if it exists
-        let path = format!(
-            "{}/.config/signal-bot-crawly/state.enc",
-            std::env::var("HOME").unwrap_or_default()
+    fn test_store_migrates_legacy_file() {
+        let path = temp_path("legacy");
+        // A legacy file: 12-byte nonce + plaintext XOR keystream; build it via decrypt_legacy symmetry
+        let nonce = [3u8; 12];
+        let mut legacy = nonce.to_vec();
+        legacy.extend_from_slice(b"group.a\tqwen");
+        let keystream_applied = crypto::decrypt_legacy("old", &legacy).unwrap();
+        let mut file = nonce.to_vec();
+        file.extend(keystream_applied);
+        fs::write(&path, &file).unwrap();
+
+        let store = EncryptedStore::open_migrating(&path, "new", "old");
+        assert_eq!(store.get("group.a"), Some("qwen"));
+        assert!(crypto::is_sealed(&fs::read(&path).unwrap()));
+        let reopened = EncryptedStore::open(&path, "new");
+        assert_eq!(reopened.get("group.a"), Some("qwen"));
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_store_rekeys_from_fallback_secret() {
+        let path = temp_path("rekey");
+        EncryptedStore::open(&path, "api-key").set("persona:g", "2");
+        let (store, rekeyed) = EncryptedStore::open_rekeying(&path, "state-key", "api-key");
+        assert!(rekeyed);
+        assert_eq!(store.get("persona:g"), Some("2"));
+        assert_eq!(
+            EncryptedStore::open(&path, "state-key").get("persona:g"),
+            Some("2")
         );
-        let secret = std::env::var("OPEN_WEBUI_API_KEY").unwrap_or_else(|_| "no-key".to_string());
-        if std::fs::metadata(&path).is_ok() && secret != "no-key" {
-            let store = EncryptedStore::open(&path, &secret);
-            eprintln!("Store entries:");
-            for (k, v) in &store.data {
-                eprintln!("  '{}' = '{}'", k, v);
-            }
-        }
+        let (_, again) = EncryptedStore::open_rekeying(&path, "state-key", "api-key");
+        assert!(!again);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_sealed_file_roundtrip() {
+        let path = PathBuf::from(temp_path("sealed"));
+        write_sealed(&path, "k", b"\x89PNG bytes").unwrap();
+        assert_eq!(read_sealed(&path, "k").unwrap(), b"\x89PNG bytes");
+        assert!(read_sealed(&path, "other").is_err());
+        fs::remove_file(&path).ok();
     }
 
     #[test]

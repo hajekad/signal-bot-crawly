@@ -1,7 +1,9 @@
 //! Signal over a signal-cli daemon: envelope parsing and the calls the bot makes.
 
-use crate::json::{self, Value};
-use crate::rpc::Rpc;
+use crate::rpc::{Endpoint, Event, Rpc};
+use serde_json::{json, Value};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 /// A Signal group the account belongs to.
 #[derive(Debug, Clone)]
@@ -20,7 +22,7 @@ pub struct Quote {
     pub author: String,
 }
 
-/// A text message someone sent.
+/// A message someone sent: text, files, or both.
 #[derive(Debug, Clone)]
 pub struct Message {
     /// Phone number when Signal shares it, otherwise the sender's UUID.
@@ -31,6 +33,28 @@ pub struct Message {
     pub group_id: Option<String>,
     pub mentions_bot: bool,
     pub quote: Option<Quote>,
+    pub sender_uuid: Option<String>,
+    /// People tagged in the message, in text order (one per U+FFFC placeholder)
+    pub mentions: Vec<Mention>,
+    /// Files sent with the message (stored by signal-cli until deleted)
+    pub attachments: Vec<Attachment>,
+}
+
+/// A file received with a message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attachment {
+    /// signal-cli's attachment id (also its file name on disk)
+    pub id: String,
+    pub content_type: String,
+    pub filename: Option<String>,
+    pub size: u64,
+}
+
+/// Someone tagged in a received message.
+#[derive(Debug, Clone)]
+pub struct Mention {
+    pub name: String,
+    pub uuid: String,
 }
 
 /// Where a reply goes.
@@ -40,87 +64,201 @@ pub enum Thread {
     Dm(String),
 }
 
-impl Message {
-    pub fn thread(&self) -> Thread {
-        match &self.group_id {
-            Some(id) => Thread::Group(id.clone()),
-            None => Thread::Dm(self.sender.clone()),
+impl Thread {
+    /// A chat id as the bot keys its state: a phone number or UUID is a DM, anything else
+    /// a base64 group id.
+    pub fn of(id: &str) -> Thread {
+        let phone =
+            id.len() > 1 && id.starts_with('+') && id[1..].chars().all(|c| c.is_ascii_digit());
+        let uuid = id.len() == 36
+            && id.matches('-').count() == 4
+            && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        if phone || uuid {
+            Thread::Dm(id.to_string())
+        } else {
+            Thread::Group(id.to_string())
         }
     }
+}
+
+/// The one connection to the daemon, shared by the event loop and worker threads. Calls
+/// queue any notifications that arrive meanwhile, so nothing is lost whoever makes them.
+static CLIENT: OnceLock<Mutex<Rpc>> = OnceLock::new();
+
+/// Connect to the daemon. `tick` is how long `next_event` waits before returning `Idle`.
+pub fn connect(endpoint: &Endpoint, tick: Duration) -> Result<(), String> {
+    let rpc = Rpc::connect(endpoint, tick)?;
+    CLIENT
+        .set(Mutex::new(rpc))
+        .map_err(|_| "already connected to signal-cli".to_string())
+}
+
+fn call(method: &str, params: Value) -> Result<Value, String> {
+    let client = CLIENT.get().ok_or("not connected to signal-cli")?;
+    let mut rpc = client.lock().unwrap_or_else(|e| e.into_inner());
+    rpc.call(method, params).map_err(|e| redact_ids(&e))
+}
+
+/// signal-cli's errors can name recipients; they end up in logs, so numbers and UUIDs go.
+fn redact_ids(text: &str) -> String {
+    static IDS: OnceLock<regex::Regex> = OnceLock::new();
+    let re = IDS.get_or_init(|| {
+        regex::Regex::new(
+            r"\+\d{6,15}|(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        )
+        .expect("valid regex")
+    });
+    re.replace_all(text, "[id]").into_owned()
+}
+
+/// The next pushed notification, or `Idle` after one tick without any.
+pub fn next_event() -> Result<Event, String> {
+    let client = CLIENT.get().ok_or("not connected to signal-cli")?;
+    let mut rpc = client.lock().unwrap_or_else(|e| e.into_inner());
+    rpc.next_event()
+}
+
+/// The first of `keys` holding a non-empty string.
+fn first_str(v: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .filter_map(|k| v[*k].as_str())
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// The envelope inside a `receive` notification. Manual receive mode
 /// (`subscribeReceive`) wraps it one level deeper than on-start mode.
 pub fn envelope(notification: &Value) -> Option<&Value> {
-    if notification.get("method").as_str() != Some("receive") {
+    if notification["method"].as_str() != Some("receive") {
         return None;
     }
-    let params = notification.get("params");
-    let env = params.get("envelope");
+    let params = &notification["params"];
+    let env = &params["envelope"];
     let env = if env.is_null() {
-        params.get("result").get("envelope")
+        &params["result"]["envelope"]
     } else {
         env
     };
     (!env.is_null()).then_some(env)
 }
 
-/// A text message somebody else sent, or None for receipts, typing, reactions,
-/// sync transcripts of our own sends, and empty bodies.
+/// A message somebody else sent, or None for receipts, typing, reactions,
+/// sync transcripts of our own sends, and messages with neither text nor files.
 ///
 /// `own_ids` are the account's number and UUID: messages from them are ignored,
 /// and a mention of either addresses the bot.
 pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
-    let dm = env.get("dataMessage");
-    let text = dm.get("message").as_str()?.trim().to_string();
-    if text.is_empty() {
+    let dm = &env["dataMessage"];
+    if !dm.is_object() {
+        return None;
+    }
+    let text = dm["message"].as_str().unwrap_or("").trim().to_string();
+    let attachments = parse_attachments(&dm["attachments"]);
+    if text.is_empty() && attachments.is_empty() {
         return None;
     }
     // With phone number privacy, sourceNumber is null and the UUID is all there is.
-    let sender = env.first_str(&["sourceNumber", "source", "sourceUuid"])?;
+    let sender = first_str(env, &["sourceNumber", "source", "sourceUuid"])?;
     let is_own = |id: &str| {
         own_ids
             .iter()
             .any(|o| !o.is_empty() && o.eq_ignore_ascii_case(id))
     };
-    if is_own(&sender) || env.first_str(&["sourceUuid"]).is_some_and(|u| is_own(&u)) {
+    let sender_uuid = first_str(env, &["sourceUuid"]);
+    if is_own(&sender) || sender_uuid.as_deref().is_some_and(is_own) {
         return None;
     }
     // Only the message's own mentions: a quoted message carries its own array,
     // and quoting someone who mentioned the bot is not addressing it.
-    let mentions_bot = dm.get("mentions").as_array().iter().any(|m| {
+    let tagged = dm["mentions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mentions_bot = tagged.iter().any(|m| {
         ["number", "uuid"]
             .iter()
-            .filter_map(|k| m.get(k).as_str())
+            .filter_map(|k| m[*k].as_str())
             .any(is_own)
     });
+    let mut mentions: Vec<(i64, Mention)> = tagged
+        .iter()
+        .filter_map(|m| {
+            let uuid = first_str(m, &["uuid", "number"])?;
+            let name = first_str(m, &["name", "number"]).unwrap_or_else(|| uuid.clone());
+            Some((m["start"].as_i64().unwrap_or(0), Mention { name, uuid }))
+        })
+        .collect();
+    mentions.sort_by_key(|(start, _)| *start);
     Some(Message {
         sender,
-        sender_name: env.first_str(&["sourceName"]),
+        sender_name: first_str(env, &["sourceName"]),
         text,
-        timestamp: dm
-            .get("timestamp")
+        timestamp: dm["timestamp"]
             .as_i64()
-            .or_else(|| env.get("timestamp").as_i64())
+            .or_else(|| env["timestamp"].as_i64())
             .unwrap_or(0),
-        group_id: dm.get("groupInfo").first_str(&["groupId"]),
+        group_id: first_str(&dm["groupInfo"], &["groupId"]),
         mentions_bot,
-        quote: parse_quote(dm.get("quote")),
+        quote: parse_quote(&dm["quote"]),
+        sender_uuid,
+        mentions: mentions.into_iter().map(|(_, m)| m).collect(),
+        attachments,
     })
 }
 
 fn parse_quote(q: &Value) -> Option<Quote> {
-    let text = q.get("text").as_str()?.trim();
+    let text = q["text"].as_str()?.trim();
     if text.is_empty() {
         return None;
     }
     Some(Quote {
-        id: q.get("id").as_i64().unwrap_or(0),
+        id: q["id"].as_i64().unwrap_or(0),
         text: text.to_string(),
-        author: q
-            .first_str(&["authorNumber", "author", "authorUuid"])
+        author: first_str(q, &["authorNumber", "author", "authorUuid"])
             .unwrap_or_else(|| "unknown".to_string()),
     })
+}
+
+/// Files attached to the message itself (not those inside a quoted message).
+fn parse_attachments(list: &Value) -> Vec<Attachment> {
+    list.as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|a| {
+            let id = a["id"].as_str()?;
+            if !is_safe_attachment_id(id) {
+                return None;
+            }
+            Some(Attachment {
+                id: id.to_string(),
+                content_type: a["contentType"].as_str().unwrap_or("").to_string(),
+                filename: a["filename"].as_str().map(str::to_string),
+                size: a["size"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// Attachment ids are file names in signal-cli's storage; allow only its file-name characters.
+fn is_safe_attachment_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Every attachment id in an envelope, including ones the bot otherwise ignores (edits,
+/// sync copies), so each received file can be deleted.
+pub fn attachment_ids(env: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    for list in [
+        &env["dataMessage"]["attachments"],
+        &env["editMessage"]["dataMessage"]["attachments"],
+        &env["syncMessage"]["sentMessage"]["attachments"],
+    ] {
+        ids.extend(parse_attachments(list).into_iter().map(|a| a.id));
+    }
+    ids
 }
 
 /// Groups from a `listGroups` result, skipping groups the account is not
@@ -128,26 +266,27 @@ fn parse_quote(q: &Value) -> Option<Quote> {
 pub fn parse_groups(result: &Value) -> Vec<Group> {
     result
         .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
         .iter()
-        .filter(|g| g.get("isMember").as_bool() != Some(false))
+        .filter(|g| g["isMember"].as_bool() != Some(false))
         .filter_map(|g| {
-            let id = g.first_str(&["id"])?;
+            let id = first_str(g, &["id"])?;
             Some(Group {
-                name: g
-                    .first_str(&["name"])
-                    .unwrap_or_else(|| "(unnamed)".to_string()),
+                name: first_str(g, &["name"]).unwrap_or_else(|| "(unnamed)".to_string()),
                 id,
             })
         })
         .collect()
 }
 
-/// `"groupId":"…"` or `"recipient":["…"]`, the addressing every send-like call takes.
-fn target(thread: &Thread) -> String {
-    match thread {
-        Thread::Group(id) => format!(r#""groupId":"{}""#, json::escape(id)),
-        Thread::Dm(who) => format!(r#""recipient":["{}"]"#, json::escape(who)),
+/// The `groupId` or `recipient` field every send-like call takes, merged into `params`.
+fn target(to: &str, mut params: Value) -> Value {
+    match Thread::of(to) {
+        Thread::Group(id) => params["groupId"] = json!(id),
+        Thread::Dm(who) => params["recipient"] = json!([who]),
     }
+    params
 }
 
 /// Signal's text styles for a message, with the markdown markers removed.
@@ -247,68 +386,215 @@ fn find_close(s: &str, open: usize, d: &str) -> Option<usize> {
     None
 }
 
-/// Send text, with markdown rendered as Signal text styles. Returns the sent timestamp.
-pub fn send(rpc: &mut Rpc, thread: &Thread, markdown: &str) -> Result<i64, String> {
+/// Finds "@Name" tags for known people in an outgoing message's plain text.
+/// `people` is (display name, uuid). A tag matches the full name or its first word,
+/// case-insensitively. Returns (start, length, uuid) in UTF-16 units.
+pub fn find_mentions(text: &str, people: &[(String, String)]) -> Vec<(usize, usize, String)> {
+    // Longest names first, so "@Bob Smith" wins over "@Bob"
+    let mut names: Vec<(String, &str)> = Vec::new();
+    for (name, uuid) in people {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        names.push((name.to_lowercase(), uuid.as_str()));
+        if let Some(first) = name.split_whitespace().next() {
+            if first.len() < name.len() {
+                names.push((first.to_lowercase(), uuid.as_str()));
+            }
+        }
+    }
+    names.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
+
+    let lower = text.to_lowercase();
+    // to_lowercase can change byte lengths; only match when it didn't
+    if lower.len() != text.len() {
+        return Vec::new();
+    }
+    let utf16_len = |s: &str| s.encode_utf16().count();
+    let mut result = Vec::new();
+    let mut pos = 0;
+    while let Some(off) = text[pos..].find('@') {
+        let at = pos + off;
+        let rest = &lower[at + 1..];
+        let hit = names.iter().find(|(n, _)| {
+            rest.starts_with(n.as_str())
+                && !rest[n.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric())
+        });
+        if let Some((n, uuid)) = hit {
+            let end = at + 1 + n.len();
+            result.push((
+                utf16_len(&text[..at]),
+                utf16_len(&text[at..end]),
+                uuid.to_string(),
+            ));
+            pos = end;
+        } else {
+            pos = at + 1;
+        }
+    }
+    result
+}
+
+/// The `send` parameters for a markdown message: text styles, and real tags for anyone in
+/// `people` (name, uuid) written as "@Name".
+pub fn send_params(to: &str, markdown: &str, people: &[(String, String)]) -> Value {
     let (text, styles) = markdown_to_styles(markdown);
-    let styles = if styles.is_empty() {
-        String::new()
-    } else {
-        let quoted: Vec<String> = styles
-            .iter()
-            .map(|s| format!("\"{}\"", json::escape(s)))
-            .collect();
-        format!(r#","textStyle":[{}]"#, quoted.join(","))
-    };
-    let params = format!(
-        r#"{{{},"message":"{}"{}}}"#,
-        target(thread),
-        json::escape(&text),
-        styles
-    );
-    let res = rpc.call("send", &params)?;
-    Ok(res.get("timestamp").as_i64().unwrap_or(0))
+    let mut params = target(to, json!({ "message": text }));
+    if !styles.is_empty() {
+        params["textStyle"] = json!(styles);
+    }
+    let mentions: Vec<String> = find_mentions(&text, people)
+        .into_iter()
+        .map(|(start, len, uuid)| format!("{}:{}:{}", start, len, uuid))
+        .collect();
+    if !mentions.is_empty() {
+        params["mention"] = json!(mentions);
+    }
+    params
+}
+
+/// Send text, with markdown rendered as Signal text styles.
+pub fn send_message(to: &str, markdown: &str) -> Result<(), String> {
+    send_message_tagging(to, markdown, &[])
+}
+
+/// Send a message, turning "@Name" for anyone in `people` (name, uuid) into a real tag.
+pub fn send_message_tagging(
+    to: &str,
+    markdown: &str,
+    people: &[(String, String)],
+) -> Result<(), String> {
+    call("send", send_params(to, markdown, people)).map(|_| ())
 }
 
 /// Send a PNG as an attachment, with a caption.
-pub fn send_image(rpc: &mut Rpc, thread: &Thread, caption: &str, png: &[u8]) -> Result<(), String> {
-    let params = format!(
-        r#"{{{},"message":"{}","attachments":["data:image/png;filename=image.png;base64,{}"]}}"#,
-        target(thread),
-        json::escape(caption),
-        crate::base64::encode(png)
-    );
-    rpc.call("send", &params).map(|_| ())
+pub fn send_image(to: &str, caption: &str, png: &[u8]) -> Result<(), String> {
+    send_images(to, caption, &[("image.png".to_string(), png.to_vec())])
+}
+
+/// Send several images in one message (shown as an album, in order), each as (file name, bytes).
+pub fn send_images(to: &str, caption: &str, images: &[(String, Vec<u8>)]) -> Result<(), String> {
+    use base64::prelude::*;
+    let attachments: Vec<String> = images
+        .iter()
+        .map(|(name, data)| {
+            let safe: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .collect();
+            format!(
+                "data:image/png;filename={};base64,{}",
+                safe,
+                BASE64_STANDARD.encode(data)
+            )
+        })
+        .collect();
+    let mut params = send_params(to, caption, &[]);
+    params["attachments"] = json!(attachments);
+    call("send", params).map(|_| ())
 }
 
 /// Best effort: Signal clears the indicator after about 15 seconds on its own.
-pub fn typing(rpc: &mut Rpc, thread: &Thread, stop: bool) {
-    let params = format!(r#"{{{},"stop":{}}}"#, target(thread), stop);
-    if let Err(e) = rpc.call("sendTyping", &params) {
+pub fn typing(to: &str, stop: bool) {
+    if let Err(e) = call("sendTyping", target(to, json!({ "stop": stop }))) {
         eprintln!("Typing indicator failed: {}", e);
     }
 }
 
 /// Best effort: tells the sender the bot picked their message up.
-pub fn read_receipt(rpc: &mut Rpc, sender: &str, timestamp: i64) {
-    let params = format!(
-        r#"{{"recipient":"{}","targetTimestamp":{},"type":"read"}}"#,
-        json::escape(sender),
-        timestamp
-    );
-    if let Err(e) = rpc.call("sendReceipt", &params) {
+pub fn read_receipt(sender: &str, timestamp: i64) {
+    let params = json!({"recipient": sender, "targetTimestamp": timestamp, "type": "read"});
+    if let Err(e) = call("sendReceipt", params) {
         eprintln!("Read receipt failed: {}", e);
     }
 }
 
-pub fn list_groups(rpc: &mut Rpc) -> Result<Vec<Group>, String> {
-    rpc.call("listGroups", "").map(|r| parse_groups(&r))
+/// A received attachment's bytes. `from` is the group or sender it came with.
+pub fn download_attachment(id: &str, from: &str) -> Result<Vec<u8>, String> {
+    use base64::prelude::*;
+    if !is_safe_attachment_id(id) {
+        return Err("Invalid attachment id".to_string());
+    }
+    let mut params = json!({ "id": id });
+    match Thread::of(from) {
+        Thread::Group(g) => params["groupId"] = json!(g),
+        Thread::Dm(who) => params["recipient"] = json!(who),
+    }
+    let res = call("getAttachment", params)?;
+    let data = res["data"]
+        .as_str()
+        .or(res.as_str())
+        .ok_or("no attachment data")?;
+    BASE64_STANDARD
+        .decode(data)
+        .map_err(|e| format!("attachment data: {}", e))
+}
+
+/// Delete a received file from signal-cli's storage, where it otherwise stays unencrypted.
+pub fn delete_attachment(dir: &str, id: &str) {
+    if !is_safe_attachment_id(id) {
+        return;
+    }
+    match std::fs::remove_file(std::path::Path::new(dir).join(id)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("Deleting an attachment failed: {}", e.kind()),
+    }
+}
+
+/// Delete every file in signal-cli's attachment directory older than `max_age`: files from
+/// messages the bot never saw (it was down, or they were edits or stories) are not kept either.
+pub fn purge_attachments(dir: &str, max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if old && entry.path().is_file() && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+pub fn list_groups() -> Result<Vec<Group>, String> {
+    call("listGroups", Value::Null).map(|r| parse_groups(&r))
 }
 
 /// Starts delivery when the daemon runs with `--receive-mode=manual`. Messages
 /// stay queued on Signal's servers until a client subscribes, so a bot restart
 /// loses nothing. On an on-start daemon the call fails harmlessly.
-pub fn subscribe(rpc: &mut Rpc) -> Result<(), String> {
-    rpc.call("subscribeReceive", "").map(|_| ())
+pub fn subscribe() -> Result<(), String> {
+    call("subscribeReceive", Value::Null).map(|_| ())
+}
+
+/// The account's UUID: from `listAccounts` where the daemon offers it, else `getUserStatus`.
+pub fn account_uuid(phone: &str) -> Option<String> {
+    if let Ok(accounts) = call("listAccounts", Value::Null) {
+        let found = accounts.as_array().and_then(|list| {
+            list.iter()
+                .find(|a| a["number"].as_str() == Some(phone))
+                .and_then(|a| first_str(a, &["uuid", "aci"]))
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    let status = call("getUserStatus", json!({ "recipient": [phone] })).ok()?;
+    status
+        .as_array()?
+        .iter()
+        .find_map(|s| first_str(s, &["uuid"]))
 }
 
 #[cfg(test)]
@@ -320,7 +606,7 @@ mod tests {
     const OWN: [&str; 2] = [ME, MY_UUID];
 
     fn env(s: &str) -> Value {
-        json::parse(s).unwrap()
+        serde_json::from_str(s).unwrap()
     }
 
     #[test]
@@ -342,7 +628,6 @@ mod tests {
             "dataMessage timestamp is the one quotes refer to"
         );
         assert_eq!(m.group_id.as_deref(), Some("Z3JvdXA="));
-        assert_eq!(m.thread(), Thread::Group("Z3JvdXA=".into()));
         assert!(!m.mentions_bot);
     }
 
@@ -356,7 +641,7 @@ mod tests {
         )
         .expect("a null sourceNumber must not drop the message");
         assert_eq!(m.sender, "f33b-uuid");
-        assert_eq!(m.thread(), Thread::Dm("f33b-uuid".into()));
+        assert!(m.group_id.is_none());
     }
 
     #[test]
@@ -453,14 +738,8 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"receive","params":{"subscription":0,"result":{"envelope":{"source":"+2"}}}}"#,
         );
         let other = env(r#"{"jsonrpc":"2.0","method":"receiveError","params":{}}"#);
-        assert_eq!(
-            envelope(&on_start).unwrap().get("source").as_str(),
-            Some("+1")
-        );
-        assert_eq!(
-            envelope(&manual).unwrap().get("source").as_str(),
-            Some("+2")
-        );
+        assert_eq!(envelope(&on_start).unwrap()["source"].as_str(), Some("+1"));
+        assert_eq!(envelope(&manual).unwrap()["source"].as_str(), Some("+2"));
         assert!(envelope(&other).is_none());
     }
 
@@ -479,12 +758,105 @@ mod tests {
     }
 
     #[test]
-    fn test_target_addressing() {
+    fn test_errors_never_name_anyone() {
         assert_eq!(
-            target(&Thread::Group("a+b/=".into())),
-            r#""groupId":"a+b/=""#
+            redact_ids("Unregistered user +15550001111 / 00000000-0000-0000-0000-00000000ABCD"),
+            "Unregistered user [id] / [id]"
         );
-        assert_eq!(target(&Thread::Dm("+1".into())), r#""recipient":["+1"]"#);
+    }
+
+    #[test]
+    fn test_target_addressing() {
+        let uuid = "00000000-0000-0000-0000-000000000099";
+        assert_eq!(target("+a/b=", json!({})), json!({"groupId": "+a/b="}));
+        assert_eq!(target("+1555", json!({})), json!({"recipient": ["+1555"]}));
+        assert_eq!(target(uuid, json!({})), json!({"recipient": [uuid]}));
+    }
+
+    #[test]
+    fn test_attachment_only_message() {
+        let m = parse_envelope(
+            &env(r#"{"source":"+1","sourceUuid":"su","timestamp":5,"dataMessage":{"message":null,
+                "attachments":[{"contentType":"image/png","filename":"iris.png","id":"Ab12_x.png","size":2048},
+                               {"contentType":"image/png","id":"../state.enc","size":1}]}}"#),
+            &OWN,
+        )
+        .unwrap();
+        assert_eq!(m.text, "");
+        assert_eq!(
+            m.attachments,
+            vec![Attachment {
+                id: "Ab12_x.png".into(),
+                content_type: "image/png".into(),
+                filename: Some("iris.png".into()),
+                size: 2048
+            }],
+            "ids that could leave the attachment directory are dropped"
+        );
+    }
+
+    #[test]
+    fn test_attachment_ids_of_ignored_envelopes() {
+        let e = env(
+            r#"{"source":"+1","syncMessage":{"sentMessage":{"attachments":[{"id":"a1"}]}},
+            "editMessage":{"dataMessage":{"attachments":[{"id":"a2"}]}}}"#,
+        );
+        assert_eq!(attachment_ids(&e), vec!["a2", "a1"]);
+    }
+
+    #[test]
+    fn test_mentions_in_text_order() {
+        let m = parse_envelope(
+            &env(
+                r#"{"source":"+1","sourceUuid":"su","sourceName":"Al","dataMessage":{
+                "message":"\uFFFC hi \uFFFC","groupInfo":{"groupId":"g"},
+                "mentions":[{"name":"Bo","uuid":"ub","start":5,"length":1},
+                            {"name":"+1555","number":"+1555","uuid":"uc","start":0,"length":1}]}}"#,
+            ),
+            &OWN,
+        )
+        .unwrap();
+        assert_eq!(m.sender_uuid.as_deref(), Some("su"));
+        let names: Vec<&str> = m.mentions.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["+1555", "Bo"]);
+    }
+
+    fn people() -> Vec<(String, String)> {
+        vec![
+            ("Carol".to_string(), "uuid-c".to_string()),
+            ("Bob Smith".to_string(), "uuid-j".to_string()),
+        ]
+    }
+
+    #[test]
+    fn test_find_mentions_plain() {
+        let m = find_mentions("hi @Carol and @bob!", &people());
+        assert_eq!(
+            m,
+            vec![(3, 6, "uuid-c".to_string()), (14, 4, "uuid-j".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_find_mentions_ignores_unknown_and_partial() {
+        assert!(find_mentions("@everyone @Carols mail@x", &people()).is_empty());
+    }
+
+    #[test]
+    fn test_send_params_style_and_tag_the_rendered_text() {
+        // "**Ahoj** 😀 " renders as "Ahoj 😀 " (the emoji is 2 UTF-16 units), so the tag starts at 8
+        let p = send_params("Z3JvdXA=", "**Ahoj** 😀 @Bob Smith", &people());
+        assert_eq!(
+            p,
+            json!({
+                "groupId": "Z3JvdXA=",
+                "message": "Ahoj 😀 @Bob Smith",
+                "textStyle": ["0:4:BOLD"],
+                "mention": ["8:10:uuid-j"],
+            })
+        );
+        let plain = send_params("+1555", "hi", &[]);
+        assert_eq!(plain, json!({"recipient": ["+1555"], "message": "hi"}));
     }
 
     // ── markdown → text styles ──

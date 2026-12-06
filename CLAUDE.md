@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Signal Bot Crawly is a self-hosted Signal messenger bot written in **pure Rust with zero external crate dependencies** (only std library). It bridges Signal group chats with Open WebUI to provide LLM-powered chat summaries, web search, image generation, and fact-checking. All HTTP, JSON, Base64, and cron scheduling are hand-implemented.
+Signal Bot Crawly is a self-hosted Signal messenger bot written in **Rust with a few well-trusted, standard crates** (serde_json, RustCrypto, regex, base64). It bridges Signal group chats with Open WebUI to provide LLM-powered chat summaries, web search, image generation, fact-checking and character personas (Tavern cards). HTTP to the local services and cron scheduling are hand-implemented.
 
 ## Build & Run Commands
 
@@ -33,8 +33,9 @@ cargo clippy
 | `OPEN_WEBUI_API_KEY` | Yes | — | API key from Open WebUI |
 | `SIGNAL_CLI_SOCKET` | No | `$XDG_RUNTIME_DIR/signal-cli/socket` | signal-cli daemon unix socket |
 | `SIGNAL_CLI_TCP` | No | | signal-cli daemon `host:port`, overrides the socket |
-| `DM_ALLOW` | No | none | DM senders (numbers/UUIDs, comma separated) or `*` |
-| `BOT_UUID` | No | from `listAccounts` | Bot account UUID for mention matching |
+| `DM_ALLOW` | No | `*` | DM senders (numbers/UUIDs, comma separated) or `*` |
+| `SIGNAL_CLI_ATTACHMENTS` | No | `~/.local/share/signal-cli/attachments` | Where received files are deleted |
+| `BOT_UUID` | No | asked from signal-cli | Bot account UUID for mention matching |
 | `READ_RECEIPTS` | No | `true` | Send read receipts |
 | `OPEN_WEBUI_URL` | No | `http://open-webui:8080` | Open WebUI endpoint |
 | `OLLAMA_MODEL` | No | `gpt-oss:20b` | Default LLM model |
@@ -64,22 +65,26 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 
 | File | Purpose |
 |------|---------|
-| `main.rs` | Arguments, config, connect, hand over to `Bot` |
-| `bot.rs` | Event loop, command routing, all handler functions (summarize, search, imagine, fact-check) |
+| `main.rs` | Event loop, command routing, all handler functions (summarize, search, imagine, fact-check) |
 | `rpc.rs` | JSON-RPC 2.0 client for the signal-cli daemon (unix socket or TCP), queues interleaved notifications |
 | `config.rs` | Environment variable parsing into `Config` struct |
 | `signal.rs` | Envelope parsing, mention detection, send/typing/receipt calls, markdown to Signal text styles |
 | `webui.rs` | Open WebUI client: LLM chat, web search, image generation, model listing |
 | `http.rs` | Hand-written HTTP/1.1 client with chunked transfer encoding, Bearer auth, retry logic |
-| `json.rs` | Structured parser (`Value`) for Signal; key-extractor scanner still used for Open WebUI |
+| `json.rs` | Key-extractor scanner still used for some Open WebUI responses (everything else uses `serde_json`) |
 | `scheduler.rs` | Cron-like scheduling with calendar math (leap years, month lengths, UTC) |
-| `base64.rs` | Base64 encoder for image attachment payloads |
+| `crypto.rs` | XChaCha20-Poly1305 sealing with HKDF-SHA256 keys; legacy ChaCha20 reader for migration |
+| `store.rs` | Encrypted key-value store and sealed-file helpers |
+| `memory.rs` | In-memory conversation sessions (DMs, stay mode) |
+| `tavern.rs` | Character cards (V1/V2/V3 PNG), macros, lorebook, SillyTavern-order prompts |
+| `cards.rs` | Per-chat encrypted card storage and the picked persona (persists across restarts) |
 
 ### Key Design Decisions
 
-- **Zero dependencies**: All protocol handling (HTTP, JSON, Base64) is hand-implemented using only std. This is intentional — do not add external crates.
-- **Blocking I/O**: No async runtime. The socket read timeout (1 s) is the loop tick; commands run serially, only `imagine` runs on a worker thread and hands its replies back over a channel, because the event loop owns the signal-cli connection.
-- **In-memory state only**: Messages stored in `HashMap<group_id, Vec<Message>>`, archive in `HashMap<timestamp, Message>`. No database or persistence: messages must never be written to disk. Archive caps at ~10k entries (evicts oldest at 12k).
+- **Dependencies**: only well-trusted, standard crates (serde/serde_json, RustCrypto, regex, base64). Don't hand-roll crypto or parsers that a standard crate covers, and don't add crates beyond that kind.
+- **Privacy**: every LLM request goes through `webui::completion_body`, which adds `provider.zdr`/`data_collection: deny`. Never log message content, prompts, phone numbers or group names. Delete received attachments after use. Keep conversations in memory only.
+- **Blocking I/O**: No async runtime. The socket read timeout (1 s) is the loop tick; each round handles the messages that arrived, then stay mode and schedules. Only `imagine` runs on a worker thread; all threads share the one signal-cli connection in `signal.rs`, which queues notifications that arrive during a call.
+- **In-memory state only**: Messages stored in `HashMap<group_id, Vec<Message>>`, archive in `HashMap<timestamp, Message>`. Only settings (models, personas) and uploaded character cards persist, encrypted. Archive caps at ~10k entries (evicts oldest at 12k).
 - **Manual receive mode**: the daemon runs with `--receive-mode=manual` and the bot calls `subscribeReceive`, so messages stay on Signal's servers while the bot is down. With on-start mode they would be consumed with nobody listening.
 - **Release profile optimized for size**: `-Oz`, LTO, single codegen unit, panic=abort, stripped binary.
 
@@ -88,7 +93,7 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 Commands are triggered by `@bot` mentions in groups or plain text in DMs:
 `summarize`, `search <query>`, `imagine <prompt>`, `models`, `use <model>`, `help`, `is this true?` (reply-chain fact-check).
 
-DMs from senders in `DM_ALLOW` that are not a command trigger an LLM chat response; other DMs are ignored.
+DMs that are not a command trigger an LLM chat response (only from senders in `DM_ALLOW`, which defaults to everyone).
 
 ## Docker
 

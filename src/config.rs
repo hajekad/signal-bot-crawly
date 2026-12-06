@@ -9,13 +9,19 @@ pub struct Config {
     pub webui_host: String,
     pub webui_port: u16,
     pub webui_api_key: String,
+    /// Encrypts the state store and character cards (BOT_STATE_KEY; the API key if unset)
+    pub state_key: String,
+    /// Ask the provider router for zero data retention on every request (REQUIRE_ZDR, default on)
+    pub require_zdr: bool,
     pub model: String,
     pub signal_phone: String,
     pub bot_name: String,
     pub schedule: Schedule,
     pub summary_prompt: String,
-    /// Who may DM the bot: numbers or UUIDs, or "*" for anyone.
+    /// Who may DM the bot: numbers or UUIDs, or "*" for anyone (the default).
     pub dm_allow: Vec<String>,
+    /// signal-cli's attachment directory, where received files are deleted after use.
+    pub attachments_dir: String,
     pub read_receipts: bool,
     /// Encrypted state file (per-group model choices).
     pub store_path: String,
@@ -56,12 +62,24 @@ impl Config {
             }
         };
         let bot_uuid = env::var("BOT_UUID").unwrap_or_default();
-        let dm_allow: Vec<String> = env::var("DM_ALLOW")
+        let mut dm_allow: Vec<String> = env::var("DM_ALLOW")
             .unwrap_or_default()
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        if dm_allow.is_empty() {
+            dm_allow.push("*".to_string());
+        }
+        let attachments_dir = env::var("SIGNAL_CLI_ATTACHMENTS")
+            .ok()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| {
+                let data = env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
+                    format!("{}/.local/share", env::var("HOME").unwrap_or_default())
+                });
+                format!("{}/signal-cli/attachments", data)
+            });
         let read_receipts = match env::var("READ_RECEIPTS").as_deref() {
             Ok("false") | Ok("0") | Ok("no") => false,
             Ok("true") | Ok("1") | Ok("yes") | Err(_) => true,
@@ -78,6 +96,21 @@ impl Config {
 
         let webui_api_key = env::var("OPEN_WEBUI_API_KEY")
             .map_err(|_| "OPEN_WEBUI_API_KEY environment variable is required".to_string())?;
+
+        // A dedicated key, so rotating the Open WebUI API key doesn't make stored cards unreadable
+        let state_key = env::var("BOT_STATE_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or_else(|| webui_api_key.clone());
+
+        let require_zdr = !matches!(
+            env::var("REQUIRE_ZDR")
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase()
+                .as_str(),
+            "false" | "0" | "no" | "off"
+        );
 
         let signal_phone = env::var("SIGNAL_PHONE_NUMBER")
             .map_err(|_| "SIGNAL_PHONE_NUMBER environment variable is required".to_string())?;
@@ -226,12 +259,15 @@ impl Config {
             webui_host,
             webui_port,
             webui_api_key,
+            state_key,
+            require_zdr,
             model,
             signal_phone,
             bot_name,
             schedule,
             summary_prompt,
             dm_allow,
+            attachments_dir,
             read_receipts,
             store_path,
             group_refresh_interval,

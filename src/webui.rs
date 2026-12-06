@@ -1,7 +1,109 @@
 use crate::http;
 use crate::json;
+use crate::memory::ChatMessage;
 
-/// Send a chat request through Open WebUI's Ollama proxy.
+static REQUIRE_ZDR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turn the zero-data-retention routing field off (`REQUIRE_ZDR=false`), for backends that reject
+/// unknown request fields (e.g. OpenAI directly). On by default.
+pub fn set_require_zdr(on: bool) {
+    REQUIRE_ZDR.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Sent with every LLM request. OpenRouter and allmodels.io then route only to providers with
+/// zero data retention (`zdr`) that don't collect data for training (`data_collection`), and fail
+/// rather than fall back to one that does. Open WebUI passes the field through unchanged.
+/// OpenUncensored has no such option yet and ignores it.
+fn privacy_routing() -> serde_json::Value {
+    serde_json::json!({ "zdr": true, "data_collection": "deny" })
+}
+
+/// International phone numbers ("+1 202 555 0143") replaced by a placeholder. Last line of
+/// defence: no phone number, the bot's or anyone's, ever reaches a model.
+pub fn redact_phone_numbers(text: &str) -> std::borrow::Cow<'_, str> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\+\d(?:[ .()-]{0,2}\d){6,14}").unwrap())
+        .replace_all(text, "[phone number]")
+}
+
+/// The JSON body of a chat completion request.
+pub fn completion_body(model: &str, messages: &[ChatMessage], temperature: Option<f64>) -> String {
+    let messages: Vec<ChatMessage> = messages
+        .iter()
+        .map(|m| ChatMessage {
+            role: m.role.clone(),
+            content: redact_phone_numbers(&m.content).into_owned(),
+        })
+        .collect();
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "stream": false,
+    });
+    if REQUIRE_ZDR.load(std::sync::atomic::Ordering::Relaxed) {
+        body["provider"] = privacy_routing();
+    }
+    if let Some(t) = temperature {
+        body["temperature"] = serde_json::json!(t);
+    }
+    body.to_string()
+}
+
+/// Run a chat completion through Open WebUI's OpenAI-compatible endpoint, which routes to
+/// whichever connection (OpenRouter, allmodels.io, ...) serves the model.
+pub fn complete(
+    host: &str,
+    port: u16,
+    api_key: &str,
+    model: &str,
+    messages: &[ChatMessage],
+    temperature: Option<f64>,
+) -> Result<String, String> {
+    let json_body = completion_body(model, messages, temperature);
+    let (status, body) = http::http_post_with_auth(
+        host,
+        port,
+        "/api/chat/completions",
+        &json_body,
+        Some(api_key),
+    )?;
+    if status != 200 {
+        let hint = if body.contains("provider")
+            && REQUIRE_ZDR.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            " (the model may have no zero-data-retention provider, or the backend rejects the \
+             `provider` field; see REQUIRE_ZDR)"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "Chat failed (HTTP {}): {}{}",
+            status,
+            truncate(&body, 300),
+            hint
+        ));
+    }
+    extract_reply(&body)
+}
+
+/// The assistant text from an OpenAI-format chat completion response.
+pub fn extract_reply(body: &str) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("Invalid chat response ({}): {}", e, truncate(body, 200)))?;
+    value["choices"][0]["message"]["content"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| format!("No content in chat response: {}", truncate(body, 200)))
+}
+
+fn truncate(s: &str, max: usize) -> &str {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// One-shot chat: a system prompt and a single user message.
 pub fn chat(
     host: &str,
     port: u16,
@@ -10,22 +112,11 @@ pub fn chat(
     system_prompt: &str,
     user_message: &str,
 ) -> Result<String, String> {
-    let json_body = format!(
-        r#"{{"model":"{}","messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"{}"}}],"stream":false,"options":{{"temperature":0.3,"num_ctx":8192}}}}"#,
-        json::escape(model),
-        json::escape(system_prompt),
-        json::escape(user_message),
-    );
-
-    let (status, body) =
-        http::http_post_with_auth(host, port, "/ollama/api/chat", &json_body, Some(api_key))?;
-
-    if status != 200 {
-        return Err(format!("Chat failed (HTTP {}): {}", status, body));
-    }
-
-    json::extract_string(&body, "content")
-        .ok_or_else(|| format!("Failed to extract content from chat response: {}", body))
+    let messages = [
+        ChatMessage::new("system", system_prompt),
+        ChatMessage::new("user", user_message),
+    ];
+    complete(host, port, api_key, model, &messages, Some(0.3))
 }
 
 /// Search the web via Open WebUI's SearXNG integration.
@@ -85,82 +176,92 @@ pub fn generate_image(
 }
 
 /// Download image data from a URL path on the Open WebUI server.
-/// Returns raw bytes as a base64 string for sending via Signal.
 pub fn download_image(
     host: &str,
     port: u16,
     api_key: &str,
     url_path: &str,
 ) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-    use std::time::Duration;
-
-    let addr = format!("{}:{}", host, port);
-    let mut stream =
-        TcpStream::connect(&addr).map_err(|e| format!("Failed to connect to {}: {}", addr, e))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(|e| e.to_string())?;
-
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-        url_path, host, port, api_key
-    );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("Failed to write request: {}", e))?;
-
-    let mut response = Vec::new();
-    let mut buf = [0u8; 8192];
-    let start = std::time::SystemTime::now();
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => response.extend_from_slice(&buf[..n]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                if start.elapsed().unwrap_or_default().as_secs() >= 120 {
-                    return Err("Image download timed out".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-            Err(e) => return Err(format!("Failed to read response: {}", e)),
-        }
-    }
-
-    // Find the header/body separator
-    let separator = b"\r\n\r\n";
-    let sep_pos = response
-        .windows(4)
-        .position(|w| w == separator)
-        .ok_or("Invalid HTTP response: no header/body separator")?;
-
-    let headers = String::from_utf8_lossy(&response[..sep_pos]);
-    let status: u16 = headers
-        .lines()
-        .next()
-        .and_then(|l| l.split(' ').nth(1))
-        .and_then(|s| s.parse().ok())
-        .ok_or("Bad status line in image download")?;
-
+    let (status, body) = http::request("GET", host, port, url_path, None, Some(api_key), 120)?;
     if status != 200 {
         return Err(format!("Image download failed (HTTP {})", status));
     }
+    Ok(body)
+}
 
-    let body = &response[sep_pos + 4..];
-    let is_chunked = headers.lines().any(|l| {
-        l.to_lowercase().starts_with("transfer-encoding:") && l.to_lowercase().contains("chunked")
-    });
+/// The Open WebUI file id in an image URL like `/api/v1/files/<id>/content`.
+pub fn file_id_from_url(url_path: &str) -> Option<&str> {
+    let id = url_path.strip_prefix("/api/v1/files/")?.split('/').next()?;
+    let valid = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    valid.then_some(id)
+}
 
-    if is_chunked {
-        http::decode_chunked(body)
-    } else {
-        Ok(body.to_vec())
+/// Delete a generated image from Open WebUI, so no copy stays on the server.
+pub fn delete_generated_image(host: &str, port: u16, api_key: &str, url_path: &str) {
+    let Some(id) = file_id_from_url(url_path) else {
+        eprintln!("Generated image URL has no file id; it stays in Open WebUI");
+        return;
+    };
+    let path = format!("/api/v1/files/{}", id);
+    match http::request("DELETE", host, port, &path, None, Some(api_key), 30) {
+        Ok((200, _)) => {}
+        Ok((status, _)) => eprintln!("Deleting generated image failed (HTTP {})", status),
+        Err(e) => eprintln!("Deleting generated image failed: {}", e),
     }
+}
+
+/// Whether a chat title is one older bot versions created per DM ("DM-<phone or uuid>") or
+/// stay session ("Stay-<group id>"). Those chats were left behind on every restart.
+pub fn is_legacy_bot_chat_title(title: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r"^(DM-(\+\d{6,15}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|Stay-[A-Za-z0-9+/]{40,}={0,2})$",
+        )
+        .unwrap()
+    })
+    .is_match(title)
+}
+
+/// Delete the chats older bot versions left in Open WebUI. Their titles hold phone numbers and
+/// group ids. Returns how many were deleted.
+pub fn delete_legacy_bot_chats(host: &str, port: u16, api_key: &str) -> usize {
+    let mut doomed: Vec<String> = Vec::new();
+    for page in 1..=200 {
+        let path = format!(
+            "/api/v1/chats/list?page={}&status=all&include_pinned=true&include_folders=true",
+            page
+        );
+        let Ok((200, body)) = http::request("GET", host, port, &path, None, Some(api_key), 60)
+        else {
+            break;
+        };
+        let Ok(serde_json::Value::Array(chats)) =
+            serde_json::from_slice::<serde_json::Value>(&body)
+        else {
+            break;
+        };
+        if chats.is_empty() {
+            break;
+        }
+        for chat in &chats {
+            if let (Some(id), Some(title)) = (chat["id"].as_str(), chat["title"].as_str()) {
+                if is_legacy_bot_chat_title(title)
+                    && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    doomed.push(id.to_string());
+                }
+            }
+        }
+    }
+    let mut deleted = 0;
+    for id in doomed {
+        let path = format!("/api/v1/chats/{}", id);
+        if let Ok((200, _)) = http::request("DELETE", host, port, &path, None, Some(api_key), 30) {
+            deleted += 1;
+        }
+    }
+    deleted
 }
 
 /// List available models from Open WebUI.
@@ -246,6 +347,63 @@ pub fn format_search_results_for_test(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_legacy_bot_chat_titles() {
+        assert!(is_legacy_bot_chat_title("DM-+15555550123"));
+        assert!(is_legacy_bot_chat_title(
+            "DM-00000000-1111-4222-8333-444444444444"
+        ));
+        assert!(is_legacy_bot_chat_title(
+            "Stay-QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ));
+        assert!(!is_legacy_bot_chat_title("DM-notes for Monday"));
+        assert!(!is_legacy_bot_chat_title("Stay-cation plans"));
+        assert!(!is_legacy_bot_chat_title("New Chat"));
+    }
+
+    #[test]
+    fn test_completions_never_carry_phone_numbers() {
+        let msg = ChatMessage::new(
+            "user",
+            "@+15550001111 call +1 (555) 000-2222, room 101, 2026-12-06",
+        );
+        let body = completion_body("m", &[msg], None);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["messages"][0]["content"],
+            "@[phone number] call [phone number], room 101, 2026-12-06"
+        );
+    }
+
+    #[test]
+    fn test_every_completion_requests_zero_data_retention() {
+        let body = completion_body("m", &[ChatMessage::new("user", "hi")], Some(0.3));
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["provider"]["zdr"], true);
+        assert_eq!(v["provider"]["data_collection"], "deny");
+        assert_eq!(v["messages"][0]["content"], "hi");
+        assert_eq!(v["temperature"], 0.3);
+        assert!(v.get("chat_id").is_none());
+    }
+
+    #[test]
+    fn test_extract_reply() {
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":" Hello "}}]}"#;
+        assert_eq!(extract_reply(body).unwrap(), "Hello");
+        assert!(extract_reply("{}").is_err());
+        assert!(extract_reply("not json").is_err());
+    }
+
+    #[test]
+    fn test_file_id_from_url() {
+        assert_eq!(
+            file_id_from_url("/api/v1/files/47fde80d-1676/content"),
+            Some("47fde80d-1676")
+        );
+        assert_eq!(file_id_from_url("/api/v1/files/../x"), None);
+        assert_eq!(file_id_from_url("https://elsewhere/img.png"), None);
+    }
+
     use super::*;
 
     #[test]

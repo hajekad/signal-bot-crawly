@@ -16,8 +16,13 @@ target
 # Contains mutation testing data
 **/mutants.out*/
 
-# Crypto
-.enc
+# Bot state: encrypted settings, character cards, keys and local env files. Never commit these.
+*.enc
+*.card
+cards/
+.env
+.env.*
+*.key
 
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can

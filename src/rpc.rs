@@ -3,7 +3,7 @@
 //! queues any notifications that arrive before its response instead of
 //! dropping them.
 
-use crate::json::{self, Value};
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -106,21 +106,15 @@ impl Rpc {
         })
     }
 
-    /// Call `method` with `params`, a JSON object literal (or "" for none).
-    pub fn call(&mut self, method: &str, params: &str) -> Result<Value, String> {
+    /// Call `method` with `params`, a JSON object (or `Value::Null` for none).
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
-        let params = if params.is_empty() {
-            String::new()
-        } else {
-            format!(r#","params":{}"#, params)
-        };
-        let line = format!(
-            r#"{{"jsonrpc":"2.0","method":"{}"{},"id":{}}}"#,
-            json::escape(method),
-            params,
-            id
-        ) + "\n";
+        let mut request = json!({"jsonrpc": "2.0", "method": method, "id": id});
+        if !params.is_null() {
+            request["params"] = params;
+        }
+        let line = request.to_string() + "\n";
         self.conn
             .write_all(line.as_bytes())
             .and_then(|_| self.conn.flush())
@@ -134,15 +128,15 @@ impl Rpc {
                 }
                 continue;
             };
-            if msg.get("id").as_i64() == Some(id as i64) {
-                let err = msg.get("error");
+            if msg["id"].as_u64() == Some(id) {
+                let err = &msg["error"];
                 if !err.is_null() {
-                    let text = err.get("message").as_str().unwrap_or("unknown error");
+                    let text = err["message"].as_str().unwrap_or("unknown error");
                     return Err(format!("{}: {}", method, text));
                 }
-                return Ok(msg.get("result").clone());
+                return Ok(msg["result"].clone());
             }
-            if !msg.get("method").is_null() {
+            if !msg["method"].is_null() {
                 self.pending.push_back(msg);
             }
             // Anything else is a stale response to a call that already timed out.
@@ -157,7 +151,7 @@ impl Rpc {
         loop {
             match self.read_message()? {
                 None => return Ok(Event::Idle),
-                Some(msg) if !msg.get("method").is_null() => {
+                Some(msg) if !msg["method"].is_null() => {
                     return Ok(Event::Notification(msg));
                 }
                 Some(_) => continue, // stale response
@@ -175,11 +169,11 @@ impl Rpc {
                 if text.is_empty() {
                     continue;
                 }
-                match json::parse(text) {
+                match serde_json::from_str(text) {
                     Ok(v) => return Ok(Some(v)),
+                    // Never log the line itself: it may be a message
                     Err(e) => {
-                        let head: String = text.chars().take(120).collect();
-                        eprintln!("Ignoring malformed line from signal-cli ({}): {}", e, head);
+                        eprintln!("Ignoring malformed line from signal-cli ({})", e);
                         continue;
                     }
                 }
@@ -222,10 +216,10 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             let mut w = stream.try_clone().unwrap();
             let mut lines = BufReader::new(stream).lines();
-            let req = json::parse(&lines.next().unwrap().unwrap()).unwrap();
-            assert_eq!(req.get("method").as_str(), Some("send"));
-            assert_eq!(req.get("params").get("groupId").as_str(), Some("g=="));
-            let id = req.get("id").as_i64().unwrap();
+            let req: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(req["method"].as_str(), Some("send"));
+            assert_eq!(req["params"]["groupId"].as_str(), Some("g=="));
+            let id = req["id"].as_i64().unwrap();
             // A notification, then the response split across two writes.
             w.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"receive\",\"params\":{\"n\":1}}\n")
                 .unwrap();
@@ -245,11 +239,11 @@ mod tests {
         let mut rpc =
             Rpc::connect(&Endpoint::Unix(path.clone()), Duration::from_millis(20)).unwrap();
         let res = rpc
-            .call("send", r#"{"groupId":"g==","message":"hi"}"#)
+            .call("send", json!({"groupId": "g==", "message": "hi"}))
             .unwrap();
-        assert_eq!(res.get("timestamp").as_i64(), Some(42));
+        assert_eq!(res["timestamp"].as_i64(), Some(42));
         match rpc.next_event().unwrap() {
-            Event::Notification(n) => assert_eq!(n.get("params").get("n").as_i64(), Some(1)),
+            Event::Notification(n) => assert_eq!(n["params"]["n"].as_i64(), Some(1)),
             Event::Idle => panic!("queued notification was lost"),
         }
         assert!(matches!(rpc.next_event().unwrap(), Event::Idle));
@@ -266,8 +260,8 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             let mut w = stream.try_clone().unwrap();
             let mut lines = BufReader::new(stream).lines();
-            let req = json::parse(&lines.next().unwrap().unwrap()).unwrap();
-            let id = req.get("id").as_i64().unwrap();
+            let req: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            let id = req["id"].as_i64().unwrap();
             let res = format!(
                 r#"{{"jsonrpc":"2.0","error":{{"code":-1,"message":"Invalid group id"}},"id":{}}}"#,
                 id
@@ -276,7 +270,7 @@ mod tests {
         });
         let mut rpc =
             Rpc::connect(&Endpoint::Unix(path.clone()), Duration::from_millis(20)).unwrap();
-        let err = rpc.call("send", r#"{"groupId":"x"}"#).unwrap_err();
+        let err = rpc.call("send", json!({"groupId": "x"})).unwrap_err();
         assert!(err.contains("Invalid group id"), "{}", err);
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
