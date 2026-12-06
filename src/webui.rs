@@ -18,8 +18,23 @@ fn privacy_routing() -> serde_json::Value {
     serde_json::json!({ "zdr": true, "data_collection": "deny" })
 }
 
+/// International phone numbers ("+1 202 555 0143") replaced by a placeholder. Last line of
+/// defence: no phone number, the bot's or anyone's, ever reaches a model.
+pub fn redact_phone_numbers(text: &str) -> std::borrow::Cow<'_, str> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\+\d(?:[ .()-]{0,2}\d){6,14}").unwrap())
+        .replace_all(text, "[phone number]")
+}
+
 /// The JSON body of a chat completion request.
 pub fn completion_body(model: &str, messages: &[ChatMessage], temperature: Option<f64>) -> String {
+    let messages: Vec<ChatMessage> = messages
+        .iter()
+        .map(|m| ChatMessage {
+            role: m.role.clone(),
+            content: redact_phone_numbers(&m.content).into_owned(),
+        })
+        .collect();
     let mut body = serde_json::json!({
         "model": model,
         "messages": messages,
@@ -344,6 +359,20 @@ mod tests {
         assert!(!is_legacy_bot_chat_title("DM-notes for Monday"));
         assert!(!is_legacy_bot_chat_title("Stay-cation plans"));
         assert!(!is_legacy_bot_chat_title("New Chat"));
+    }
+
+    #[test]
+    fn test_completions_never_carry_phone_numbers() {
+        let msg = ChatMessage::new(
+            "user",
+            "@+15550001111 call +1 (555) 000-2222, room 101, 2026-12-06",
+        );
+        let body = completion_body("m", &[msg], None);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["messages"][0]["content"],
+            "@[phone number] call [phone number], room 101, 2026-12-06"
+        );
     }
 
     #[test]

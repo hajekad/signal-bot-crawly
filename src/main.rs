@@ -93,6 +93,7 @@ fn main() {
             config.signal_phone.clone()
         }
     };
+    let _ = BOT_IDENTITY.set((bot_uuid.clone(), config.bot_name.clone()));
 
     // Fetch all groups the bot is a member of
     let groups = fetch_groups_with_retry(&config);
@@ -221,10 +222,7 @@ fn main() {
             if !msg.text.is_empty() {
                 archive.insert(msg.timestamp, msg.clone());
             }
-            let user_name = msg
-                .sender_name
-                .clone()
-                .unwrap_or_else(|| "User".to_string());
+            let user_name = sender_label(&msg).to_string();
             let images: Vec<signal::Attachment> = msg
                 .attachments
                 .iter()
@@ -584,8 +582,7 @@ fn main() {
                                 .take(100)
                                 .rev()
                                 .map(|m| {
-                                    let name =
-                                        m.sender_name.as_deref().unwrap_or(m.sender.as_str());
+                                    let name = sender_label(m);
                                     format!("{}: {}", name, m.text)
                                 })
                                 .collect::<Vec<_>>()
@@ -775,7 +772,7 @@ fn main() {
                 send_typing(&config, &send_id);
                 let model = group_models.get(&group_id).unwrap_or(config.model.as_str());
                 let context = recent_context(store.get(&group_id), 20);
-                let name = msg.sender_name.as_deref().unwrap_or(msg.sender.as_str());
+                let name = sender_label(&msg);
                 let user_message = format!(
                     "Recent messages in the group:\n{}\n\n{} says to you: {}",
                     context,
@@ -845,7 +842,7 @@ fn main() {
                 let recent = fresh
                     .iter()
                     .map(|m| {
-                        let name = m.sender_name.as_deref().unwrap_or(m.sender.as_str());
+                        let name = sender_label(m);
                         format!("{}: {}", name, display_text(m))
                     })
                     .collect::<Vec<_>>()
@@ -857,8 +854,8 @@ fn main() {
                     Some(card) => {
                         let speaker = fresh
                             .last()
-                            .and_then(|m| m.sender_name.clone())
-                            .unwrap_or_else(|| "User".to_string());
+                            .map(|m| sender_label(m).to_string())
+                            .unwrap_or_else(|| "Someone".to_string());
                         let lines: Vec<String> = fresh.iter().map(display_text).collect();
                         let notes = persona_notes(card, true, known);
                         let setting = tavern::Setting {
@@ -1033,7 +1030,42 @@ impl ReplyBudget {
     }
 }
 
-/// Message text with Signal's mention placeholders (U+FFFC) replaced by "@Name".
+static BOT_IDENTITY: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
+/// The bot's (UUID, display name), set once at startup.
+fn bot_identity() -> &'static (String, String) {
+    BOT_IDENTITY.get_or_init(|| (String::new(), "Crawly".to_string()))
+}
+
+/// Whether a "name" is really an identifier: a phone number or a Signal UUID. signal-cli fills
+/// in the number when it knows no profile name (always the case for the bot itself).
+fn is_identifier(name: &str) -> bool {
+    let digits = name.chars().filter(|c| c.is_ascii_digit()).count();
+    let phone = digits >= 6
+        && name
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '(' | ')'));
+    let uuid = name.len() == 36
+        && name.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && name.matches('-').count() == 4;
+    phone || uuid
+}
+
+/// A display name that is safe to show the model: never a phone number or UUID.
+fn person_name(name: Option<&str>) -> &str {
+    match name.map(str::trim) {
+        Some(n) if !n.is_empty() && !is_identifier(n) => n,
+        _ => "Someone",
+    }
+}
+
+/// The sender's display name, never their number.
+fn sender_label(msg: &signal::Message) -> &str {
+    person_name(msg.sender_name.as_deref())
+}
+
+/// Message text with Signal's mention placeholders (U+FFFC) replaced by "@Name". A tag of the
+/// bot reads as its name and a tag without a real name as "@someone", so numbers never leak.
 fn display_text(msg: &signal::Message) -> String {
     let mut names = msg.mentions.iter();
     let mut out = String::new();
@@ -1041,7 +1073,13 @@ fn display_text(msg: &signal::Message) -> String {
         if c == '\u{FFFC}' {
             if let Some(m) = names.next() {
                 out.push('@');
-                out.push_str(&m.name);
+                if m.uuid == bot_identity().0 {
+                    out.push_str(&bot_identity().1);
+                } else if is_identifier(&m.name) {
+                    out.push_str("someone");
+                } else {
+                    out.push_str(&m.name);
+                }
             }
         } else {
             out.push(c);
@@ -1061,7 +1099,7 @@ fn learn_people(known: &mut Vec<(String, String)>, msg: &signal::Message, bot_uu
         seen.push((name.clone(), uuid.clone()));
     }
     for (name, uuid) in seen {
-        if uuid == bot_uuid || name.is_empty() || name == uuid {
+        if uuid == bot_uuid || name.trim().is_empty() || is_identifier(&name) {
             continue;
         }
         match known.iter_mut().find(|(_, u)| *u == uuid) {
@@ -1094,7 +1132,7 @@ fn recent_context(stored: Option<&Vec<signal::Message>>, n: usize) -> String {
     let lines: Vec<String> = msgs[start..]
         .iter()
         .map(|m| {
-            let name = m.sender_name.as_deref().unwrap_or(m.sender.as_str());
+            let name = sender_label(m);
             format!("{}: {}", name, display_text(m))
         })
         .collect();
@@ -1517,16 +1555,18 @@ fn build_reply_chain(
     let mut current_id = start_quote.id;
     if current_id != 0 {
         if let Some(msg) = archive.get(&current_id) {
-            let name = msg.sender_name.as_deref().unwrap_or(msg.sender.as_str());
+            let name = sender_label(msg);
             chain.push(format!("{}: {}", name, msg.text));
             current_id = msg.quote.as_ref().map(|q| q.id).unwrap_or(0);
         } else {
             // Not in archive — use quote's embedded data
-            chain.push(format!("{}: {}", start_quote.author, start_quote.text));
+            let name = person_name(Some(&start_quote.author));
+            chain.push(format!("{}: {}", name, start_quote.text));
             current_id = 0;
         }
     } else {
-        chain.push(format!("{}: {}", start_quote.author, start_quote.text));
+        let name = person_name(Some(&start_quote.author));
+        chain.push(format!("{}: {}", name, start_quote.text));
     }
 
     // Follow the chain backwards through the archive
@@ -1535,10 +1575,7 @@ fn build_reply_chain(
             break;
         }
         if let Some(parent_msg) = archive.get(&current_id) {
-            let name = parent_msg
-                .sender_name
-                .as_deref()
-                .unwrap_or(parent_msg.sender.as_str());
+            let name = sender_label(parent_msg);
             chain.push(format!("{}: {}", name, parent_msg.text));
             current_id = parent_msg.quote.as_ref().map(|q| q.id).unwrap_or(0);
         } else {
@@ -1901,18 +1938,18 @@ fn format_transcript(
     let mut lines = Vec::with_capacity(messages.len());
     for msg in messages {
         let time = scheduler::format_timestamp(msg.timestamp);
-        let name = msg.sender_name.as_deref().unwrap_or(msg.sender.as_str());
+        let name = sender_label(msg);
 
         // If this message is a reply, show what it's replying to
         if let Some(quote) = &msg.quote {
             // Try to get the quoted author's display name from archive
             let quoted_name = if quote.id != 0 {
-                archive
-                    .get(&quote.id)
-                    .and_then(|m| m.sender_name.as_deref())
-                    .unwrap_or(quote.author.as_str())
+                match archive.get(&quote.id) {
+                    Some(m) => sender_label(m),
+                    None => person_name(Some(&quote.author)),
+                }
             } else {
-                quote.author.as_str()
+                person_name(Some(&quote.author))
             };
             let short_quote: String = quote.text.chars().take(80).collect();
             let ellipsis = if quote.text.len() > 80 { "..." } else { "" };
@@ -2027,6 +2064,30 @@ mod tests {
             },
         ];
         assert_eq!(display_text(&msg), "@Crawly what is @Carol like?");
+    }
+
+    #[test]
+    fn test_display_text_never_shows_numbers() {
+        let mut msg = make_msg("+15550001111", "\u{FFFC} entertain \u{FFFC}", 1);
+        msg.sender_name = Some("+15550001111".into());
+        msg.mentions = vec![
+            signal::Mention {
+                name: "+15550002222".into(),
+                uuid: "00000000-0000-0000-0000-000000000001".into(),
+            },
+            signal::Mention {
+                name: "Cat".into(),
+                uuid: "c".into(),
+            },
+        ];
+        assert_eq!(display_text(&msg), "@someone entertain @Cat");
+        assert_eq!(sender_label(&msg), "Someone");
+        assert_eq!(
+            person_name(Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")),
+            "Someone"
+        );
+        assert_eq!(person_name(Some("Adam H.")), "Adam H.");
+        assert_eq!(person_name(Some("Agent 007")), "Agent 007");
     }
 
     #[test]
