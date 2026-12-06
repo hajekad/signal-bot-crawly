@@ -10,15 +10,18 @@ use crate::mcp;
 use crate::memory::ChatMessage;
 use crate::{http, signal, webui};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// Model turns per answer; the last one gets no tools, so it has to answer.
 const MAX_ROUNDS: usize = 8;
 /// Longest tool result handed back to the model, in characters.
 const MAX_RESULT_CHARS: usize = 16000;
+/// Images per answer, retries included.
+const MAX_IMAGES_PER_ANSWER: u32 = 3;
 
 /// Where the agent's services are; set once at startup.
 #[derive(Clone)]
@@ -36,11 +39,33 @@ pub struct Settings {
     pub image_models: Vec<String>,
     /// Local MCP config in the standard `mcpServers` format
     pub mcp_config: String,
+    /// Vision model that looks at images for the conversation model (empty: none)
+    pub vision_model: String,
+    /// signal-cli's attachment directory: readable by signal-cli, for the profile picture
+    pub attachments_dir: String,
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
 static REGISTRY: RwLock<Option<Arc<Registry>>> = RwLock::new(None);
 static REFRESHING: AtomicBool = AtomicBool::new(false);
+/// The last image made in each chat, with the request it was made for. Memory only.
+type ImagesByChat = HashMap<String, (Vec<u8>, String)>;
+static LAST_IMAGE: Mutex<Option<ImagesByChat>> = Mutex::new(None);
+
+thread_local! {
+    static IMAGES_THIS_ANSWER: Cell<u32> = const { Cell::new(0) };
+}
+
+fn remember_image(chat: &str, png: &[u8], request: &str) {
+    let mut last = LAST_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    last.get_or_insert_with(HashMap::new)
+        .insert(chat.to_string(), (png.to_vec(), request.to_string()));
+}
+
+fn last_image(chat: &str) -> Option<(Vec<u8>, String)> {
+    let last = LAST_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    last.as_ref().and_then(|m| m.get(chat).cloned())
+}
 
 #[derive(Clone, Debug)]
 struct Skill {
@@ -59,6 +84,8 @@ struct ImageModel {
 enum Route {
     WebSearch,
     GenerateImage,
+    ViewImage,
+    SetProfilePicture,
     LoadSkill,
     ReadSkillFile,
     Mcp(Arc<mcp::Server>, String),
@@ -188,6 +215,24 @@ fn build() -> Registry {
         &image_tool_description(&image_models, &s.image_model),
         image_tool_schema(&image_models),
         Route::GenerateImage,
+    );
+    if !s.vision_model.is_empty() {
+        reg.add(
+            "view_image",
+            "Look at the last image you made in this chat, e.g. when someone says something is \
+             wrong with it. Returns a precise description; then fix the prompt and generate again \
+             if needed.",
+            json!({"type": "object", "properties": {"question": {"type": "string",
+                   "description": "What to check, e.g. how many legs, is the face right"}}}),
+            Route::ViewImage,
+        );
+    }
+    reg.add(
+        "set_profile_picture",
+        "Make the last image you made in this chat your Signal profile picture, when someone asks \
+         for it (or asks you to pick a new one: generate it first).",
+        json!({"type": "object", "properties": {}}),
+        Route::SetProfilePicture,
     );
     if !reg.skills.is_empty() {
         let list: Vec<String> = reg
@@ -389,14 +434,46 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
             webui::web_search(&s.webui_host, s.webui_port, &s.webui_api_key, query)
                 .unwrap_or_else(|e| format!("Search failed: {}", e))
         }
-        Route::GenerateImage => match generate_image(s, &args) {
-            Ok((model, png)) => {
-                match signal::send_images(to, "", &[("image.png".to_string(), png)]) {
-                    Ok(()) => format!("The image ({}) has been sent to the chat.", model),
-                    Err(e) => format!("The image was made but could not be sent: {}", e),
+        Route::GenerateImage => {
+            let made = IMAGES_THIS_ANSWER.with(|n| n.get());
+            if made >= MAX_IMAGES_PER_ANSWER {
+                "That's enough images for one answer. Reply now; they can ask for another."
+                    .to_string()
+            } else {
+                IMAGES_THIS_ANSWER.with(|n| n.set(made + 1));
+                match generate_image(s, &args) {
+                    Ok((model, png)) => {
+                        let request = args["prompt"].as_str().unwrap_or("").to_string();
+                        remember_image(to, &png, &request);
+                        let check = look(s, &png, &request, "");
+                        match signal::send_images(to, "", &[("image.png".to_string(), png)]) {
+                            Ok(()) => match check {
+                                Some(seen) => format!(
+                                    "The image ({}) has been sent to the chat. A careful look at it: \
+                                     {}\n\nIf it clearly misses what was asked (wrong anatomy or \
+                                     count, missing details), say so in one line, improve the prompt \
+                                     and generate again. Otherwise just reply briefly.",
+                                    model, seen
+                                ),
+                                None => format!("The image ({}) has been sent to the chat.", model),
+                            },
+                            Err(e) => format!("The image was made but could not be sent: {}", e),
+                        }
+                    }
+                    Err(e) => format!("Image generation failed: {}", e),
                 }
             }
-            Err(e) => format!("Image generation failed: {}", e),
+        }
+        Route::ViewImage => match last_image(to) {
+            Some((png, request)) => {
+                look(s, &png, &request, args["question"].as_str().unwrap_or(""))
+                    .unwrap_or_else(|| "Looking at the image failed.".to_string())
+            }
+            None => "You haven't made an image in this chat since the last restart.".to_string(),
+        },
+        Route::SetProfilePicture => match last_image(to) {
+            Some((png, _)) => set_profile_picture(s, &png),
+            None => "There's no image of yours in this chat yet: generate one first.".to_string(),
         },
         Route::LoadSkill => {
             let wanted = args["name"].as_str().unwrap_or("");
@@ -441,6 +518,67 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
         },
     };
     text.chars().take(MAX_RESULT_CHARS).collect()
+}
+
+/// What the vision model sees in an image, judged against the `request` it was made for.
+fn look(s: &Settings, png: &[u8], request: &str, question: &str) -> Option<String> {
+    use base64::prelude::*;
+    if s.vision_model.is_empty() {
+        return None;
+    }
+    let mut ask = String::from(
+        "Describe this generated image precisely and critically. Count body parts and limbs \
+         exactly (arms, legs, hands, fingers, eyes), and point out anatomy errors, deformed or \
+         merged parts, artifacts, garbled text, and anything that doesn't match the request. \
+         Be concise: a short paragraph.",
+    );
+    if !request.is_empty() {
+        ask.push_str(&format!("\n\nThe request was: {}", request));
+    }
+    if !question.trim().is_empty() {
+        ask.push_str(&format!("\n\nAlso answer: {}", question.trim()));
+    }
+    let message = json!({"role": "user", "content": [
+        {"type": "text", "text": ask},
+        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", BASE64_STANDARD.encode(png))}}
+    ]});
+    match webui::complete_message(
+        &s.webui_host,
+        s.webui_port,
+        &s.webui_api_key,
+        &s.vision_model,
+        &[message],
+        Some(0.2),
+        None,
+    ) {
+        Ok(m) => m["content"]
+            .as_str()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()),
+        Err(e) => {
+            eprintln!("Vision check failed: {}", e);
+            None
+        }
+    }
+}
+
+/// The bot's Signal avatar from `png`. The file goes where signal-cli can read it, and is
+/// deleted right after.
+fn set_profile_picture(s: &Settings, png: &[u8]) -> String {
+    let path =
+        std::path::Path::new(&s.attachments_dir).join(format!("avatar-{}.png", std::process::id()));
+    if let Err(e) = std::fs::write(&path, png) {
+        return format!("Could not prepare the picture: {}", e.kind());
+    }
+    let result = signal::set_avatar(&path.to_string_lossy());
+    let _ = std::fs::remove_file(&path);
+    match result {
+        Ok(()) => {
+            println!("Profile picture changed");
+            "Done: that image is now your Signal profile picture.".to_string()
+        }
+        Err(e) => format!("Changing the profile picture failed: {}", e),
+    }
 }
 
 fn find_skill<'a>(reg: &'a Registry, name: &str) -> Option<&'a Skill> {
@@ -603,6 +741,7 @@ pub fn complete(
             _ => convo.insert(0, json!({"role": "system", "content": instructions})),
         }
     }
+    IMAGES_THIS_ANSWER.with(|n| n.set(0));
     for round in 0..MAX_ROUNDS {
         let offer = round + 1 < MAX_ROUNDS;
         let message = webui::complete_message(

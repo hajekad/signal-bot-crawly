@@ -567,6 +567,11 @@ pub fn purge_attachments(dir: &str, max_age: Duration) -> usize {
     removed
 }
 
+/// Set the account's profile picture from an image file signal-cli can read.
+pub fn set_avatar(path: &str) -> Result<(), String> {
+    call("updateProfile", json!({ "avatar": path })).map(|_| ())
+}
+
 pub fn list_groups() -> Result<Vec<Group>, String> {
     call("listGroups", Value::Null).map(|r| parse_groups(&r))
 }

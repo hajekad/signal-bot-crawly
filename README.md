@@ -80,7 +80,11 @@ or draws by itself.
 - **Web search** through Open WebUI's SearXNG.
 - **Images**: the model acts as art director. It picks the image model, writes a positive and a
   negative prompt in that model's style, picks portrait or landscape, and the picture arrives in
-  the chat. `imagine <prompt>` still sends your exact prompt straight to txt2img.
+  the chat. A vision model (`VISION_MODEL`, Kimi K3.1 Pro by default) then looks at the result
+  and reports anatomy errors and mismatches, so the bot can fix the prompt and try again (at most
+  3 images per answer); `view_image` lets it look again when someone complains, and
+  `set_profile_picture` makes its last image the bot's Signal avatar. Images are kept in memory
+  only. `imagine <prompt>` still sends your exact prompt straight to txt2img.
 - **Any MCP server.** Add it in Open WebUI under *Admin Settings → External Tools* (type MCP,
   Streamable HTTP, bearer key or none), or set `TOOL_SERVER_CONNECTIONS` in Open WebUI's
   environment. The bot reads the list from Open WebUI every few minutes; its tools appear as
@@ -284,6 +288,7 @@ All configuration is via environment variables:
 | `IMAGE_API_KEY` | No | | Its key |
 | `IMAGE_MODEL` | No | `z-image-turbo` | Image model when the agent doesn't pick one |
 | `IMAGE_MODELS` | No | *(all)* | Comma-separated image models the agent may choose from |
+| `VISION_MODEL` | No | `moonshotai/kimi-k3.1-pro` | Model that checks generated images; `none` turns it off |
 | `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
 | `REQUIRE_ZDR` | No | `true` | Ask the provider router (OpenRouter, allmodels.io) for zero-data-retention providers only. `false` for backends that reject the field |
 

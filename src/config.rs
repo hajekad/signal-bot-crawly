@@ -34,6 +34,8 @@ pub struct Config {
     pub image_models: Vec<String>,
     /// Local MCP servers in the standard `mcpServers` JSON format
     pub mcp_config: String,
+    /// Vision model that checks generated images (VISION_MODEL; "none" turns it off)
+    pub vision_model: String,
     pub scheduled_summary_prompt: String,
     pub dm_prompt: String,
     pub search_prompt: String,
@@ -115,6 +117,11 @@ impl Config {
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
             .collect();
+        let vision_model = match env::var("VISION_MODEL") {
+            Ok(m) if m.trim().eq_ignore_ascii_case("none") => String::new(),
+            Ok(m) if !m.trim().is_empty() => m.trim().to_string(),
+            _ => "moonshotai/kimi-k3.1-pro".to_string(),
+        };
         let mcp_config = env::var("MCP_CONFIG").unwrap_or_else(|_| {
             let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
             format!("{}/.config/signal-bot-crawly/mcp.json", home)
@@ -306,6 +313,7 @@ impl Config {
             image_model,
             image_models,
             mcp_config,
+            vision_model,
             scheduled_summary_prompt,
             dm_prompt,
             search_prompt,

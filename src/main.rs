@@ -75,6 +75,8 @@ fn main() {
         image_model: config.image_model.clone(),
         image_models: config.image_models.clone(),
         mcp_config: config.mcp_config.clone(),
+        vision_model: config.vision_model.clone(),
+        attachments_dir: config.attachments_dir.clone(),
     });
 
     // A missing socket on a cold boot exits here; the service manager restarts us.
@@ -2488,6 +2490,7 @@ mod tests {
             image_model: "z-image-turbo".to_string(),
             image_models: Vec::new(),
             mcp_config: "/nonexistent/mcp.json".to_string(),
+            vision_model: String::new(),
             summary_prompt: "summary".to_string(),
             scheduled_summary_prompt: "scheduled".to_string(),
             dm_prompt: "dm".to_string(),
