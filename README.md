@@ -47,21 +47,22 @@ Signal Bot Crawly is a self-hosted Signal messenger bot written in pure Rust wit
 └──────────┘             └─────────────┬──────────────┘
                                        │ HTTP
                            ┌───────────┴───────────┐
-                           │ signal-cli-rest-api    │
+                           │ signal-cli daemon      │
                            │ (Signal gateway)       │
                            └───────────────────────┘
 ```
 
-The bot polls Signal for messages every 30 seconds, detects `@mention` commands, routes them through Open WebUI's API, and sends results back. All communication uses plain HTTP over localhost — no TLS needed.
+signal-cli pushes each message to the bot over JSON-RPC (a unix socket, or TCP on the compose network). The bot detects `@mention` commands, routes them through Open WebUI's API over plain HTTP on localhost (no TLS), and sends results back.
 
 ## Boundaries and trade-offs
 
 The "zero dependencies" choice is the project's defining property. It also draws a sharp line around what this codebase is and isn't suited for. Read this before deploying somewhere it doesn't fit.
 
-- **HTTP is plaintext-only.** `src/http.rs` speaks HTTP/1.1 over a raw `TcpStream`. There is no TLS, no certificate validation, no proxy support. This is designed for talking to services on `localhost` or a trusted private network (e.g. a Docker network shared with Open WebUI and signal-cli-rest-api). Do not point it at a public endpoint.
-- **The JSON reader is a key-extractor scanner, not a full parser.** `src/json.rs` walks the byte stream to pull out specific keys; it does not build an AST or validate structure. It is correct for the well-formed responses Open WebUI and signal-cli-rest-api emit on a trusted localhost connection. It is not hardened against an adversarial counterparty crafting malicious payloads. If you ever expose the bot to an untrusted server, this is the first thing that would need replacing.
+- **HTTP is plaintext-only.** `src/http.rs` speaks HTTP/1.1 over a raw `TcpStream`. There is no TLS, no certificate validation, no proxy support. This is designed for talking to services on `localhost` or a trusted private network (e.g. a Docker network shared with Open WebUI and signal-cli). Do not point it at a public endpoint.
+- **Open WebUI responses are read with a key-extractor scanner, not a full parser.** Signal envelopes go through the structured parser in `src/json.rs`; Open WebUI responses still go through the scanner, which walks the byte stream to pull out specific keys without validating structure. It is correct for the well-formed responses Open WebUI emits on a trusted localhost connection. It is not hardened against an adversarial counterparty crafting malicious payloads. If you ever expose the bot to an untrusted server, this is the first thing that would need replacing.
 - **At-rest encryption is unauthenticated.** `src/crypto.rs` is ChaCha20 only — no Poly1305, no MAC, no AEAD. The state file (group→model mappings) is encrypted for confidentiality against casual disk access, but a bit-flip in the ciphertext is undetectable and will silently corrupt decrypted output. This is a known limitation, not a bug to fix in a patch release; treat the state file's integrity as a property of filesystem permissions, not of the cipher.
-- **Polling cadence is 30 seconds.** Not real-time. Replies arrive on the next tick. This is set by `POLL_INTERVAL` (default `10`s in current builds; the loop coalesces with the scheduler so user-perceived latency is up to one cycle).
+- **One request at a time.** Messages are pushed as they arrive, but commands run in order on the event loop, so a slow LLM call delays the next reply. Only `imagine` runs on a worker thread, one image at a time.
+- **Pending messages live in memory.** Messages waiting for the next summary are not written to disk, so a restart drops them.
 
 These are deliberate. Removing any of them would mean adding a dependency, which would defeat the project's defining property. If your deployment can't tolerate one of them, this isn't the right project to fork — pick a bot built on `reqwest` + `serde_json` + `ring` instead.
 
@@ -69,13 +70,14 @@ These are deliberate. Removing any of them would mean adding a dependency, which
 
 Most of the value of reading this codebase is in the hand-rolled protocol layer. Concrete entry points:
 
-- **`src/http.rs`** (~421 lines) — HTTP/1.1 client over `TcpStream`. Handles `Content-Length` and chunked transfer encoding, including the awkward case of a multi-byte UTF-8 codepoint split across a chunk boundary. Bearer auth, basic retry on transient errors. No keep-alive — one request, one connection.
-- **`src/json.rs`** (~437 lines) — Key-extractor JSON reader. Pulls strings, numbers, arrays, and nested objects by key path. Handles escape sequences and nested structures correctly enough for the shapes Open WebUI and signal-cli-rest-api return. See "Boundaries" above for what it isn't.
-- **`src/crypto.rs`** (~265 lines) — ChaCha20 stream cipher per RFC 8439, used for encrypting the at-rest state file. Pure Rust, no `unsafe`. Does not include Poly1305.
-- **`src/scheduler.rs`** (~313 lines) — Cron-like scheduler with calendar math (UTC, leap years, month lengths). Drives the daily/weekly/monthly summary cadence.
-- **`src/base64.rs`** (~49 lines) — Base64 encoder for image attachment payloads.
+- **`src/http.rs`** (~369 lines): HTTP/1.1 client over `TcpStream`. Handles `Content-Length` and chunked transfer encoding, including the awkward case of a multi-byte UTF-8 codepoint split across a chunk boundary. Bearer auth, basic retry on transient errors. No keep-alive: one request, one connection.
+- **`src/json.rs`**: A structured JSON parser (depth-limited, numbers kept as text so millisecond timestamps stay exact) for Signal, and the older key-extractor reader still used for Open WebUI responses. See "Boundaries" above.
+- **`src/rpc.rs`**: Newline-delimited JSON-RPC 2.0 client for the signal-cli daemon, over a unix socket or TCP. Queues notifications that arrive while a call waits for its response.
+- **`src/crypto.rs`** (~265 lines): ChaCha20 stream cipher per RFC 8439, used for encrypting the at-rest state file. Pure Rust, no `unsafe`. Does not include Poly1305.
+- **`src/scheduler.rs`** (~313 lines): Cron-like scheduler with calendar math (UTC, leap years, month lengths). Drives the daily/weekly/monthly summary cadence.
+- **`src/base64.rs`** (~49 lines): Base64 encoder for image attachment payloads.
 
-Everything else (`signal.rs`, `webui.rs`, `main.rs`) is application logic on top of those primitives.
+Everything else (`signal.rs`, `webui.rs`, `bot.rs`) is application logic on top of those primitives.
 
 ## Commands
 
@@ -120,39 +122,30 @@ ollama pull dolphin-mistral
 
 ## Setup
 
-### 1. Start signal-cli-rest-api
+### 1. Link a Signal account
+
+You need a dedicated Signal account for the bot (a separate phone number). The bot runs as a linked device of that account through [signal-cli](https://github.com/AsamK/signal-cli) (0.14.x; older releases are unregistered by Signal).
+
+With Docker:
 
 ```bash
-docker compose up -d signal-api
+echo "SIGNAL_PHONE_NUMBER=+1234567890" > .env
+docker compose build signal-cli
+docker compose run --rm signal-cli link -n signal-bot
 ```
 
-This starts the [signal-cli-rest-api](https://github.com/bbernhard/signal-cli-rest-api) container which acts as a gateway between the bot and the Signal network.
+Without Docker, install signal-cli and run `signal-cli link -n signal-bot`.
 
-### 2. Link a Signal account
-
-You need a dedicated Signal account for the bot (a separate phone number).
-
-Open the QR code link in your browser:
-
-```
-http://localhost:8080/v1/qrcodelink?device_name=signal-bot
-```
-
-On the phone with the bot's Signal account:
+Either prints a `sgnl://linkdevice?...` URI. Turn it into a QR code (for example `qrencode -t UTF8 'sgnl://...'`), then on the phone with the bot's Signal account:
 
 1. Open Signal
 2. Go to **Settings → Linked Devices**
 3. Tap **"+"** (Link New Device)
-4. Scan the QR code from the browser
+4. Scan the QR code
 
-Verify the account is linked:
+Run the link before starting the daemon: a running daemon holds the account lock.
 
-```bash
-curl http://localhost:8080/v1/accounts
-# Should return: ["+1234567890"]
-```
-
-### 3. Generate an Open WebUI API key
+### 2. Generate an Open WebUI API key
 
 1. Open **http://localhost:3000** and log in
 2. Click your **profile avatar** (bottom-left)
@@ -160,7 +153,7 @@ curl http://localhost:8080/v1/accounts
 4. Scroll to **API Keys** and click **"+"**
 5. Copy the generated key
 
-### 4. Store credentials
+### 3. Store credentials
 
 ```bash
 mkdir -p ~/.config/signal-bot-crawly
@@ -174,12 +167,20 @@ echo -n "+1234567890" > ~/.config/signal-bot-crawly/phone_number
 chmod 600 ~/.config/signal-bot-crawly/phone_number
 ```
 
-### 5. Start the bot
+### 4. Start the bot
 
 #### Option A: Run directly
 
+Start the daemon in manual receive mode, so messages wait on Signal's servers while the bot is down:
+
 ```bash
-export SIGNAL_API_URL=http://localhost:8080
+signal-cli -a "$(cat ~/.config/signal-bot-crawly/phone_number)" daemon \
+    --socket "$XDG_RUNTIME_DIR/signal-cli/socket" --receive-mode=manual --ignore-attachments
+```
+
+Then, in another shell:
+
+```bash
 export OPEN_WEBUI_URL=http://localhost:3000
 export OPEN_WEBUI_API_KEY=$(cat ~/.config/signal-bot-crawly/api_key)
 export SIGNAL_PHONE_NUMBER=$(cat ~/.config/signal-bot-crawly/phone_number)
@@ -189,12 +190,15 @@ export SCHEDULE=weekly
 cargo run --release
 ```
 
+The bot finds the socket at `$XDG_RUNTIME_DIR/signal-cli/socket` by default. `cargo run --release -- --once` handles one message and exits, which makes a wrong socket or a dead backend obvious.
+
+`deploy/` holds systemd user units for the same setup: copy `deploy/env.example` to `~/.config/signal-bot-crawly/env`, the binary to `~/.local/bin`, and the two `.service` files to `~/.config/systemd/user/`.
+
 #### Option B: Run with Docker Compose
 
-Edit `docker-compose.yml` with your values:
+Put the phone number in `.env` (step 1) and the rest in `docker-compose.yml`:
 
 ```yaml
-- SIGNAL_PHONE_NUMBER=+1234567890
 - OPEN_WEBUI_API_KEY=your-api-key-here
 - OLLAMA_MODEL=dolphin-mistral
 ```
@@ -205,7 +209,7 @@ Then:
 docker compose up -d
 ```
 
-### 6. Add the bot to Signal groups
+### 5. Add the bot to Signal groups
 
 Add the bot's phone number to any Signal group. The bot auto-discovers all groups it's a member of and refreshes the list dynamically.
 
@@ -217,7 +221,11 @@ All configuration is via environment variables:
 |---|---|---|---|
 | `SIGNAL_PHONE_NUMBER` | Yes | — | Bot's registered Signal phone number |
 | `OPEN_WEBUI_API_KEY` | Yes | — | API key from Open WebUI |
-| `SIGNAL_API_URL` | No | `http://signal-api:8080` | signal-cli-rest-api URL |
+| `SIGNAL_CLI_SOCKET` | No | `$XDG_RUNTIME_DIR/signal-cli/socket` | signal-cli daemon unix socket |
+| `SIGNAL_CLI_TCP` | No | | signal-cli daemon `host:port`; takes precedence over the socket |
+| `DM_ALLOW` | No | *(none)* | Numbers or UUIDs allowed to DM the bot, comma separated, or `*` for anyone |
+| `BOT_UUID` | No | from `listAccounts` | The bot account's UUID, for mentions that carry no number |
+| `READ_RECEIPTS` | No | `true` | Send read receipts for messages the bot answers |
 | `OPEN_WEBUI_URL` | No | `http://open-webui:8080` | Open WebUI URL |
 | `OLLAMA_MODEL` | No | `gpt-oss:20b` | Default LLM model |
 | `SCHEDULE` | No | `weekly` | `daily`, `weekly`, or `monthly` |
@@ -229,13 +237,16 @@ All configuration is via environment variables:
 signal-bot-crawly/
 ├── Cargo.toml              # Zero dependencies, optimized release profile
 ├── Dockerfile              # Multi-stage Alpine build (~3MB final image)
-├── docker-compose.yml      # signal-api + bot services
+├── docker-compose.yml      # signal-cli daemon + bot services
+├── deploy/                 # signal-cli image, systemd user units, env template
 ├── src/
-│   ├── main.rs             # Event loop, command routing, orchestration
+│   ├── main.rs             # Startup and arguments
+│   ├── bot.rs              # Event loop, command routing, handlers
+│   ├── rpc.rs              # JSON-RPC client for the signal-cli daemon
 │   ├── config.rs           # Environment variable configuration
 │   ├── http.rs             # Pure TcpStream HTTP/1.1 client (GET/POST, chunked, auth)
-│   ├── json.rs             # Hand-written key-extractor JSON reader
-│   ├── signal.rs           # Signal API client (groups, messages, mentions, attachments)
+│   ├── json.rs             # Structured JSON parser + key-extractor reader
+│   ├── signal.rs           # Envelope parsing, sends, text styles, groups
 │   ├── webui.rs            # Open WebUI client (chat, search, image gen, model listing)
 │   ├── scheduler.rs        # Cron-like scheduling with UTC date math
 │   ├── crypto.rs           # ChaCha20 (RFC 8439) for at-rest state encryption
@@ -264,14 +275,14 @@ cargo build --release
 
 ## How It Works
 
-1. **Startup** — Loads config, resolves the bot's UUID via the Signal API, fetches all groups, clears stale messages.
-2. **Poll loop** — Every 30 seconds, fetches new messages from Signal (destructive read — messages are consumed).
-3. **Mention detection** — Checks the `mentions` array in each message envelope for the bot's UUID.
-4. **Command parsing** — Strips the U+FFFC mention placeholder, matches against known commands.
-5. **Execution** — Routes to the appropriate handler (summarize, search, imagine, models, use, help).
-6. **Response** — Sends results back to the group via Signal, including formatted text and image attachments.
-7. **Scheduled runs** — At the configured interval, summarizes all accumulated messages across all groups.
-8. **Group refresh** — Dynamically discovers new groups when receiving messages from unknown group IDs.
+1. **Startup**: Loads config, connects to the signal-cli daemon, subscribes to messages, fetches all groups.
+2. **Event loop**: signal-cli pushes each message as a JSON-RPC notification; between messages, a one-second tick runs stay mode, scheduled summaries and image replies.
+3. **Mention detection**: Checks the message's own `mentions` array (not a quoted message's) for the bot's number or UUID.
+4. **Command parsing**: Strips the U+FFFC mention placeholder, matches against known commands.
+5. **Execution**: Routes to the appropriate handler (summarize, search, imagine, models, use, help).
+6. **Response**: Sends results back to the group via Signal, including formatted text and image attachments.
+7. **Scheduled runs**: At the configured interval, summarizes all accumulated messages across all groups.
+8. **Group refresh**: Dynamically discovers new groups when receiving messages from unknown group IDs.
 
 ## License
 

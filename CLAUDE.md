@@ -31,10 +31,13 @@ cargo clippy
 |----------|----------|---------|---------|
 | `SIGNAL_PHONE_NUMBER` | Yes | — | Bot's registered Signal phone number |
 | `OPEN_WEBUI_API_KEY` | Yes | — | API key from Open WebUI |
-| `SIGNAL_API_URL` | No | `http://signal-api:8080` | signal-cli-rest-api endpoint |
+| `SIGNAL_CLI_SOCKET` | No | `$XDG_RUNTIME_DIR/signal-cli/socket` | signal-cli daemon unix socket |
+| `SIGNAL_CLI_TCP` | No | | signal-cli daemon `host:port`, overrides the socket |
+| `DM_ALLOW` | No | none | DM senders (numbers/UUIDs, comma separated) or `*` |
+| `BOT_UUID` | No | from `listAccounts` | Bot account UUID for mention matching |
+| `READ_RECEIPTS` | No | `true` | Send read receipts |
 | `OPEN_WEBUI_URL` | No | `http://open-webui:8080` | Open WebUI endpoint |
 | `OLLAMA_MODEL` | No | `gpt-oss:20b` | Default LLM model |
-| `POLL_INTERVAL` | No | `10` | Polling interval in seconds (1-300) |
 | `SCHEDULE` | No | `weekly` | Summary frequency: daily/weekly/monthly |
 | `SUMMARY_PROMPT` | No | built-in | Custom system prompt for summarization |
 | `DM_PROMPT` | No | built-in | Custom system prompt for DM chat responses |
@@ -47,35 +50,37 @@ cargo clippy
 Open WebUI (Ollama + SearXNG + ComfyUI)
            │ HTTP + Bearer Auth
     Signal Bot Crawly (Rust binary)
-     ├─ 30-sec polling event loop
+     ├─ Event loop: pushed notifications + 1 s tick
      ├─ Command routing (@bot mentions / DMs)
      ├─ In-memory message accumulation per group
      ├─ Reply chain tracking (~10k msg archive)
      ├─ Per-group model overrides
      └─ Scheduled summarization (09:00 UTC)
-           │ HTTP
-    signal-cli-rest-api (Signal gateway)
+           │ unix socket or TCP
+    signal-cli daemon (JSON-RPC, manual receive mode)
 ```
 
 ### Module Responsibilities
 
 | File | Purpose |
 |------|---------|
-| `main.rs` | Event loop, command routing, all handler functions (summarize, search, imagine, fact-check) |
+| `main.rs` | Arguments, config, connect, hand over to `Bot` |
+| `bot.rs` | Event loop, command routing, all handler functions (summarize, search, imagine, fact-check) |
+| `rpc.rs` | JSON-RPC 2.0 client for the signal-cli daemon (unix socket or TCP), queues interleaved notifications |
 | `config.rs` | Environment variable parsing into `Config` struct |
-| `signal.rs` | Signal API client: list groups, receive/send messages, send images, mention detection |
+| `signal.rs` | Envelope parsing, mention detection, send/typing/receipt calls, markdown to Signal text styles |
 | `webui.rs` | Open WebUI client: LLM chat, web search, image generation, model listing |
 | `http.rs` | Hand-written HTTP/1.1 client with chunked transfer encoding, Bearer auth, retry logic |
-| `json.rs` | Hand-written JSON parser: extract strings/numbers/arrays, escape handling, nested structures |
+| `json.rs` | Structured parser (`Value`) for Signal; key-extractor scanner still used for Open WebUI |
 | `scheduler.rs` | Cron-like scheduling with calendar math (leap years, month lengths, UTC) |
 | `base64.rs` | Base64 encoder for image attachment payloads |
 
 ### Key Design Decisions
 
 - **Zero dependencies**: All protocol handling (HTTP, JSON, Base64) is hand-implemented using only std. This is intentional — do not add external crates.
-- **Blocking I/O**: Uses `thread::sleep` for polling, no async runtime. The 30-second poll interval is the core loop cadence.
-- **In-memory state only**: Messages stored in `HashMap<group_id, Vec<Message>>`, archive in `HashMap<timestamp, Message>`. No database or persistence. Archive caps at ~10k entries (evicts oldest at 12k).
-- **Destructive message reads**: Signal API returns messages once — they're consumed on read. Messages must be archived immediately.
+- **Blocking I/O**: No async runtime. The socket read timeout (1 s) is the loop tick; commands run serially, only `imagine` runs on a worker thread and hands its replies back over a channel, because the event loop owns the signal-cli connection.
+- **In-memory state only**: Messages stored in `HashMap<group_id, Vec<Message>>`, archive in `HashMap<timestamp, Message>`. No database or persistence: messages must never be written to disk. Archive caps at ~10k entries (evicts oldest at 12k).
+- **Manual receive mode**: the daemon runs with `--receive-mode=manual` and the bot calls `subscribeReceive`, so messages stay on Signal's servers while the bot is down. With on-start mode they would be consumed with nobody listening.
 - **Release profile optimized for size**: `-Oz`, LTO, single codegen unit, panic=abort, stripped binary.
 
 ### Bot Commands
@@ -83,13 +88,12 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 Commands are triggered by `@bot` mentions in groups or plain text in DMs:
 `summarize`, `search <query>`, `imagine <prompt>`, `models`, `use <model>`, `help`, `is this true?` (reply-chain fact-check).
 
-DMs without a command trigger automatic LLM chat response.
+DMs from senders in `DM_ALLOW` that are not a command trigger an LLM chat response; other DMs are ignored.
 
 ## Docker
 
 ```bash
-docker compose up -d signal-api   # Start Signal gateway first
 docker compose up -d               # Start everything
 ```
 
-Signal account linking: visit `http://localhost:8080/v1/qrcodelink?device_name=signal-bot` and scan with Signal mobile.
+Signal account linking: `docker compose run --rm signal-cli link -n signal-bot` prints a `sgnl://` URI to scan as a QR code. Do it before the daemon starts; a running daemon holds the account lock.
