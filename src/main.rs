@@ -228,7 +228,7 @@ fn main() {
             let images: Vec<signal::Attachment> = msg
                 .attachments
                 .iter()
-                .filter(|a| is_image(a))
+                .filter(|a| is_card_upload(a))
                 .cloned()
                 .collect();
 
@@ -386,7 +386,7 @@ fn main() {
                              *{}persona <n>* — Speak as character n (0 = plain me)\n\
                              *{}persona* — Show the current persona\n\
                              *{}remove character <n>* — Delete a character card\n\
-                             _To add a character, send its card PNG{}._\n\
+                             _To add a character, send its card PNG{} (on desktop, renamed to .card)._\n\
                              *{}help* — Show this help message\n\n\
                              _Current model: {}_\n_Persona: {}_{}",
                             prefix,
@@ -1130,11 +1130,33 @@ fn command_prefix(config: &config::Config, is_group: bool) -> String {
     }
 }
 
-fn is_image(a: &signal::Attachment) -> bool {
+/// Whether an attachment may be a character card: any picture, or a file named like a card or
+/// its JSON. The bytes decide in the end (`tavern::read_card_file`).
+fn is_card_upload(a: &signal::Attachment) -> bool {
+    let name = a.filename.as_deref().unwrap_or("").to_lowercase();
     a.content_type.starts_with("image/")
-        || a.filename
-            .as_deref()
-            .is_some_and(|f| f.to_lowercase().ends_with(".png"))
+        || a.content_type == "application/json"
+        || [".png", ".json", ".card"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+}
+
+/// What to tell someone whose upload isn't a usable card.
+fn card_upload_error(e: &tavern::CardFileError) -> String {
+    match e {
+        tavern::CardFileError::PictureOnly(format) => format!(
+            "I got a plain {} without the character data. Signal converts pictures before \
+             sending, which strips it. Send the card so Signal can't touch it:\n\
+             • *Desktop:* rename the file to end in *.card* (e.g. _world_rp.card_) and send that\n\
+             • *Phone:* attach it with 📎 → *File*, not from the gallery\n\
+             • Or send the card's *.json* file",
+            format
+        ),
+        tavern::CardFileError::NotACard => {
+            "That isn't a character card. Send a card PNG (renamed to *.card* on desktop) or its JSON file.".to_string()
+        }
+        tavern::CardFileError::Invalid(msg) => format!("That card is broken: {}.", msg.trim_end_matches('.')),
+    }
 }
 
 /// Card number from "2" or a character name ("iris"); 0 means no persona.
@@ -1178,27 +1200,31 @@ fn import_cards(
             );
             continue;
         }
-        let reply = match signal::download_attachment(&config.signal_api_host, config.signal_api_port, &image.id) {
+        let reply = match signal::download_attachment(
+            &config.signal_api_host,
+            config.signal_api_port,
+            &image.id,
+        ) {
             Err(e) => {
                 eprintln!("Card download failed: {}", e);
                 "I couldn't download that file. Please send it again.".to_string()
             }
-            Ok(bytes) => match cards.add(chat, &bytes) {
-                Ok(added) if added.duplicate => format!(
-                    "*{}* is already character {}. Pick it with *{}persona {}*.",
-                    added.card.name, added.number, prefix, added.number
-                ),
-                Ok(added) => {
-                    println!("Character card added");
-                    format!(
-                        "Added *{}* as character {}. Pick it with *{}persona {}*.",
+            Ok(bytes) => match tavern::read_card_file(&bytes) {
+                Err(e) => card_upload_error(&e),
+                Ok(_) => match cards.add(chat, &bytes) {
+                    Ok(added) if added.duplicate => format!(
+                        "*{}* is already character {}. Pick it with *{}persona {}*.",
                         added.card.name, added.number, prefix, added.number
-                    )
-                }
-                Err(e) => format!(
-                    "{} If you sent it as a photo, Signal may have re-compressed it and dropped the card data: send the PNG as a file instead.",
-                    e
-                ),
+                    ),
+                    Ok(added) => {
+                        println!("Character card added");
+                        format!(
+                            "Added *{}* as character {}. Pick it with *{}persona {}*.",
+                            added.card.name, added.number, prefix, added.number
+                        )
+                    }
+                    Err(e) => e,
+                },
             },
         };
         let _ = signal::send_message(
@@ -1258,7 +1284,9 @@ fn list_characters(
             match (cards.card(chat, n), cards.png(chat, n)) {
                 (Ok(card), Ok(png)) => {
                     lines.push(format!("{}. {}{}", n, card.summary(), mark(n)));
-                    images.push((format!("{}-{}.png", n, file_slug(&card.name)), png));
+                    if let Some(png) = png {
+                        images.push((format!("{}-{}.png", n, file_slug(&card.name)), png));
+                    }
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     eprintln!("Card {} unreadable: {}", n, e);
@@ -1901,6 +1929,28 @@ fn format_transcript(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_card_upload_candidates() {
+        let a = |ct: &str, name: Option<&str>| signal::Attachment {
+            id: "x".into(),
+            content_type: ct.into(),
+            filename: name.map(String::from),
+            size: 1,
+        };
+        assert!(is_card_upload(&a("image/jpeg", None)));
+        assert!(is_card_upload(&a(
+            "application/octet-stream",
+            Some("World_RP.card")
+        )));
+        assert!(is_card_upload(&a(
+            "application/octet-stream",
+            Some("iris.json")
+        )));
+        assert!(is_card_upload(&a("application/json", None)));
+        assert!(!is_card_upload(&a("application/pdf", Some("report.pdf"))));
+        assert!(!is_card_upload(&a("audio/aac", None)));
+    }
+
     #[test]
     fn test_character_commands() {
         assert!(matches!(

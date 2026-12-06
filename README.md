@@ -87,7 +87,7 @@ Tag the bot using Signal's native @mention in any group chat:
 | `@bot persona` | Show the current persona |
 | `@bot remove character <n>` | Delete a character card |
 
-**Adding a character:** send the card's PNG with `@bot` in the caption (in a DM, just send it). Send it as a file: Signal may re-compress photos and drop the card data. Each group and each DM has its own list. With a persona picked, everything the model writes (replies, stay mode, summaries, search answers, fact-checks) is in the character's voice.
+**Adding a character:** send the card's PNG with `@bot` in the caption (in a DM, just send it). Signal converts pictures before sending, which strips the card data, so send it in a way Signal leaves alone: on desktop, rename the file to end in `.card`; on a phone, attach it with 📎 → File. A card's `.json` file works too. Each group and each DM has its own list. With a persona picked, everything the model writes (replies, stay mode, summaries, search answers, fact-checks) is in the character's voice.
 
 In DMs, commands work without the `@bot` tag, and any other message gets a chat reply.
 

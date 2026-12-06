@@ -134,7 +134,7 @@ impl CardStore {
                 MAX_CARD_BYTES / 1024 / 1024
             ));
         }
-        let card = tavern::read_png_card(png)?;
+        let card = tavern::read_card_file(png).map_err(|e| tavern::card_file_error_text(&e))?;
         let id = self.file_id(chat, png);
         let mut ids = self.ids(chat);
         if let Some(pos) = ids.iter().position(|i| *i == id) {
@@ -179,15 +179,16 @@ impl CardStore {
             return Ok(card.clone());
         }
         let png = read_sealed(&self.file(&id), &self.secret)?;
-        let card = tavern::read_png_card(&png)?;
+        let card = tavern::read_card_file(&png).map_err(|e| tavern::card_file_error_text(&e))?;
         self.cache.insert(id, card.clone());
         Ok(card)
     }
 
-    /// The original PNG of the card with this number (1-based).
-    pub fn png(&self, chat: &str, number: usize) -> Result<Vec<u8>, String> {
+    /// The original PNG of the card with this number (1-based); None for a card uploaded as JSON.
+    pub fn png(&self, chat: &str, number: usize) -> Result<Option<Vec<u8>>, String> {
         let id = self.id_at(chat, number)?;
-        read_sealed(&self.file(&id), &self.secret)
+        let bytes = read_sealed(&self.file(&id), &self.secret)?;
+        Ok(bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(bytes))
     }
 
     /// Delete a card. Later cards move up one number; the persona follows its card.
@@ -312,7 +313,7 @@ mod tests {
         let mut store = CardStore::open(&dir, "secret");
         assert_eq!(store.persona("g1"), 2);
         assert_eq!(store.active("g1").unwrap().name, "Maya");
-        assert_eq!(store.png("g1", 1).unwrap(), card_png("Iris"));
+        assert_eq!(store.png("g1", 1).unwrap(), Some(card_png("Iris")));
         for entry in std::fs::read_dir(&dir).unwrap() {
             let bytes = std::fs::read(entry.unwrap().path()).unwrap();
             assert!(!String::from_utf8_lossy(&bytes).contains("Iris"));

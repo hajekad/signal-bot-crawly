@@ -95,13 +95,75 @@ pub struct Decorators {
 // ── Reading cards ──────────────────────────────────────────────────────────
 
 /// Read a character card from PNG bytes.
+#[cfg(test)]
 pub fn read_png_card(png: &[u8]) -> Result<Card, String> {
     parse_card_json(&card_json_from_png(png)?)
 }
 
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// Why an uploaded file couldn't be read as a card.
+#[derive(Debug, PartialEq)]
+pub enum CardFileError {
+    /// A picture without card data: Signal re-encoded it (or it never had any). Holds the format.
+    PictureOnly(&'static str),
+    /// Neither a picture nor card JSON
+    NotACard,
+    /// Looked like a card but is broken
+    Invalid(String),
+}
+
+/// Read a character card from an uploaded file: a card PNG, or the card's JSON.
+pub fn read_card_file(bytes: &[u8]) -> Result<Card, CardFileError> {
+    if bytes.starts_with(PNG_SIGNATURE) {
+        return match card_json_from_png(bytes) {
+            Ok(json) => parse_card_json(&json).map_err(CardFileError::Invalid),
+            Err(e) if e.starts_with("This PNG has no character card") => {
+                Err(CardFileError::PictureOnly("PNG"))
+            }
+            Err(e) => Err(CardFileError::Invalid(e)),
+        };
+    }
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if text.trim_ascii_start().starts_with(b"{") {
+        let json = std::str::from_utf8(text)
+            .map_err(|_| CardFileError::Invalid("Card JSON is not valid UTF-8".to_string()))?;
+        return parse_card_json(json).map_err(CardFileError::Invalid);
+    }
+    Err(match picture_format(bytes) {
+        Some(format) => CardFileError::PictureOnly(format),
+        None => CardFileError::NotACard,
+    })
+}
+
+/// A short description of the error, for logs and internal callers.
+pub fn card_file_error_text(e: &CardFileError) -> String {
+    match e {
+        CardFileError::PictureOnly(format) => {
+            format!("This {} has no character card data in it", format)
+        }
+        CardFileError::NotACard => "Not a character card (PNG or JSON)".to_string(),
+        CardFileError::Invalid(msg) => msg.clone(),
+    }
+}
+
+fn picture_format(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\xFF\xD8\xFF") {
+        Some("JPEG")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("WebP")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("GIF")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        Some("HEIC/AVIF")
+    } else {
+        None
+    }
+}
+
 /// The card JSON embedded in a PNG (`ccv3` preferred over `chara`).
 pub fn card_json_from_png(png: &[u8]) -> Result<String, String> {
-    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    const SIGNATURE: &[u8] = PNG_SIGNATURE;
     if !png.starts_with(SIGNATURE) {
         return Err("Not a PNG file".to_string());
     }
@@ -973,6 +1035,38 @@ mod tests {
         let mut truncated = png_with(&[(b"tEXt", text_chunk("chara", "{}"))]);
         truncated[11] = 0xFF; // chunk length past the end
         assert!(read_png_card(&truncated).is_err());
+    }
+
+    #[test]
+    fn test_read_card_file_formats() {
+        let json = r#"{"spec":"chara_card_v2","data":{"name":"Iris","description":"d"}}"#;
+        assert_eq!(read_card_file(json.as_bytes()).unwrap().name, "Iris");
+        let bom = [b"\xEF\xBB\xBF\n ".as_slice(), json.as_bytes()].concat();
+        assert_eq!(read_card_file(&bom).unwrap().name, "Iris");
+        assert_eq!(
+            read_card_file(b"\xFF\xD8\xFF\xE0rest").unwrap_err(),
+            CardFileError::PictureOnly("JPEG")
+        );
+        assert_eq!(
+            read_card_file(b"RIFF\0\0\0\0WEBPVP8 ").unwrap_err(),
+            CardFileError::PictureOnly("WebP")
+        );
+        let mut plain_png = PNG_SIGNATURE.to_vec();
+        plain_png.extend([0, 0, 0, 0]);
+        plain_png.extend(b"IEND");
+        plain_png.extend([0; 4]);
+        assert_eq!(
+            read_card_file(&plain_png).unwrap_err(),
+            CardFileError::PictureOnly("PNG")
+        );
+        assert_eq!(
+            read_card_file(b"hello").unwrap_err(),
+            CardFileError::NotACard
+        );
+        assert!(matches!(
+            read_card_file(b"{ nope"),
+            Err(CardFileError::Invalid(_))
+        ));
     }
 
     #[test]
