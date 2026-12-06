@@ -4,6 +4,7 @@ mod crypto;
 mod http;
 mod json;
 mod memory;
+mod rpc;
 mod scheduler;
 mod signal;
 mod store;
@@ -11,8 +12,23 @@ mod tavern;
 mod webui;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long `signal::next_event` blocks before periodic work gets a turn.
+const TICK: Duration = Duration::from_secs(1);
+/// Most messages handled in one round; a busy burst is split over several.
+const MAX_BATCH: usize = 50;
+/// Stay mode answers a burst of messages once, after the group goes quiet this long.
+const STAY_DEBOUNCE: Duration = Duration::from_secs(4);
+/// Received files older than this are deleted even if no message referenced them.
+const ATTACHMENT_MAX_AGE: Duration = Duration::from_secs(600);
+/// Declined DMs logged per run, enough to debug a setup without filling the journal.
+const DECLINED_LOG_LIMIT: u32 = 8;
+
+/// Set while an image worker runs; image generation is one at a time.
+static IMAGE_BUSY: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     println!("=== Signal Bot Crawly ===");
@@ -24,35 +40,6 @@ fn main() {
             std::process::exit(1);
         }
     };
-
-    // Resolve bot name from Signal profile if not set via env
-    if config.bot_name.is_empty() {
-        if let Some(name) = signal::get_bot_name(
-            &config.signal_api_host,
-            config.signal_api_port,
-            &config.signal_phone,
-        ) {
-            println!("Bot name from Signal: {}", name);
-            config.bot_name = name;
-            // Re-substitute in prompts
-            config.summary_prompt = config
-                .summary_prompt
-                .replace("{bot_name}", &config.bot_name);
-            config.scheduled_summary_prompt = config
-                .scheduled_summary_prompt
-                .replace("{bot_name}", &config.bot_name);
-            config.dm_prompt = config.dm_prompt.replace("{bot_name}", &config.bot_name);
-            config.dm_search_prompt = config
-                .dm_search_prompt
-                .replace("{bot_name}", &config.bot_name);
-            config.search_prompt = config.search_prompt.replace("{bot_name}", &config.bot_name);
-            config.fact_check_prompt = config
-                .fact_check_prompt
-                .replace("{bot_name}", &config.bot_name);
-        } else {
-            config.bot_name = "Crawly".to_string();
-        }
-    }
 
     webui::set_require_zdr(config.require_zdr);
     if !config.require_zdr {
@@ -72,52 +59,48 @@ fn main() {
     println!("Bot name: {}", config.bot_name);
     println!("Schedule: {:?}", config.schedule);
     println!("Model: {}", config.model);
-    println!("Poll interval: {}s", config.poll_interval);
     println!("Open WebUI: {}:{}", config.webui_host, config.webui_port);
 
-    // Get the bot's UUID for mention detection
-    let bot_uuid = match signal::get_bot_uuid(
-        &config.signal_api_host,
-        config.signal_api_port,
-        &config.signal_phone,
-    ) {
-        Ok(uuid) => {
-            println!("Bot UUID: {}", uuid);
-            uuid
-        }
-        Err(e) => {
-            eprintln!(
-                "Warning: could not get bot UUID ({}), falling back to phone for mention detection",
-                e
-            );
-            config.signal_phone.clone()
-        }
+    // A missing socket on a cold boot exits here; the service manager restarts us.
+    if let Err(e) = signal::connect(&config.signal_cli, TICK) {
+        eprintln!("{}", e);
+        std::process::exit(1);
+    }
+    match signal::subscribe() {
+        Ok(()) => println!("Subscribed to messages (manual receive mode)"),
+        Err(e) => println!("Not subscribing ({}); assuming --receive-mode=on-start", e),
+    }
+
+    // The bot's UUID, for mention detection
+    if config.bot_uuid.is_empty() {
+        config.bot_uuid = signal::account_uuid(&config.signal_phone).unwrap_or_default();
+    }
+    let bot_uuid = if config.bot_uuid.is_empty() {
+        eprintln!("Warning: bot UUID unknown; mentions are matched by number only (set BOT_UUID)");
+        config.signal_phone.clone()
+    } else {
+        config.bot_uuid.clone()
     };
+    let own_ids = [config.signal_phone.clone(), config.bot_uuid.clone()];
+    let own_ids: Vec<&str> = own_ids.iter().map(String::as_str).collect();
     let _ = BOT_IDENTITY.set((bot_uuid.clone(), config.bot_name.clone()));
 
-    // Fetch all groups the bot is a member of
-    let groups = fetch_groups_with_retry(&config);
-    println!("Monitoring {} group(s)", groups.len());
-
-    // Initial receive to clear old messages
-    println!("Performing initial receive to clear old messages...");
-    match signal::receive_messages(
-        &config.signal_api_host,
-        config.signal_api_port,
-        &config.signal_phone,
-        &bot_uuid,
-    ) {
-        Ok(msgs) => println!("Cleared {} old message(s)", msgs.len()),
-        Err(e) => eprintln!("Warning: initial receive failed: {}", e),
+    if !std::path::Path::new(&config.attachments_dir).is_dir() {
+        eprintln!(
+            "Warning: signal-cli's attachment directory isn't reachable (SIGNAL_CLI_ATTACHMENTS); \
+             received files can't be deleted after use"
+        );
     }
+    signal::purge_attachments(&config.attachments_dir, ATTACHMENT_MAX_AGE);
+
+    // Fetch all groups the bot is a member of
+    let groups = fetch_groups_with_retry();
+    println!("Monitoring {} group(s)", groups.len());
 
     // Message store: group_id -> accumulated messages
     let mut store: HashMap<String, Vec<signal::Message>> = HashMap::new();
     // Per-group model overrides: encrypted persistent store
-    let store_path = std::env::var("BOT_STORE_PATH").unwrap_or_else(|_| {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        format!("{}/.config/signal-bot-crawly/state.enc", home)
-    });
+    let store_path = config.store_path.clone();
     // Older versions keyed the store with the API key; it is re-encrypted with the state key
     let mut group_models = store::EncryptedStore::open_migrating(
         &store_path,
@@ -156,18 +139,16 @@ fn main() {
     let mut people: HashMap<String, Vec<(String, String)>> = HashMap::new();
     println!("Next scheduled run at UNIX {}", next_scheduled);
 
-    // Poll loop
-    loop {
-        thread::sleep(Duration::from_secs(config.poll_interval));
+    // When each group last got a message, for the stay-mode debounce
+    let mut last_message_at: HashMap<String, Instant> = HashMap::new();
+    let mut declined_logged: u32 = 0;
 
+    // Event loop: one round per batch of pushed messages, or per idle tick
+    loop {
         // Refresh group list periodically
         let now = scheduler::now_timestamp();
         if now - last_group_refresh > config.group_refresh_interval {
-            if let Ok(new_groups) = signal::list_groups(
-                &config.signal_api_host,
-                config.signal_api_port,
-                &config.signal_phone,
-            ) {
+            if let Ok(new_groups) = signal::list_groups() {
                 if !new_groups.is_empty() && new_groups.len() != groups.len() {
                     println!(
                         "Groups updated: {} -> {} group(s)",
@@ -177,27 +158,33 @@ fn main() {
                     groups = new_groups;
                 }
             }
+            signal::purge_attachments(&config.attachments_dir, ATTACHMENT_MAX_AGE);
             last_group_refresh = now;
         }
 
-        // Poll for new messages
-        let messages = match signal::receive_messages(
-            &config.signal_api_host,
-            config.signal_api_port,
-            &config.signal_phone,
-            &bot_uuid,
-        ) {
-            Ok(msgs) => {
-                if !msgs.is_empty() {
-                    println!("Received {} message(s)", msgs.len());
+        // Every received file is deleted from signal-cli's storage once this round is handled
+        let mut received_files: Vec<String> = Vec::new();
+        // Wait up to a tick for a message, then take whatever else is already queued
+        let mut messages: Vec<signal::Message> = Vec::new();
+        while messages.len() < MAX_BATCH {
+            match signal::next_event() {
+                Ok(rpc::Event::Notification(n)) => {
+                    if let Some(env) = signal::envelope(&n) {
+                        received_files.extend(signal::attachment_ids(env));
+                        messages.extend(signal::parse_envelope(env, &own_ids));
+                    }
                 }
-                msgs
+                Ok(rpc::Event::Idle) => break,
+                Err(e) => {
+                    // The service manager restarts us; with manual receive mode nothing is lost
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
             }
-            Err(e) => {
-                eprintln!("Poll failed: {}", e);
-                continue;
-            }
-        };
+        }
+        if !messages.is_empty() {
+            println!("Received {} message(s)", messages.len());
+        }
 
         // Collect commands and store regular messages
         let mut commands: Vec<(String, Command, String)> = Vec::new();
@@ -207,11 +194,8 @@ fn main() {
         let mut mention_chats: Vec<(String, signal::Message)> = Vec::new();
         // Character card uploads: (chat id, images sent)
         let mut uploads: Vec<(String, Vec<signal::Attachment>)> = Vec::new();
-        // Every received file is deleted from signal-cli's storage once this round is handled
-        let mut received_files: Vec<String> = Vec::new();
 
         for msg in messages {
-            received_files.extend(msg.attachments.iter().map(|a| a.id.clone()));
             // Skip bot's own messages
             if msg.sender == config.signal_phone
                 || msg.sender_uuid.as_deref() == Some(bot_uuid.as_str())
@@ -232,8 +216,10 @@ fn main() {
 
             if let Some(group_id) = msg.group_id.clone() {
                 learn_people(people.entry(group_id.clone()).or_default(), &msg, &bot_uuid);
+                last_message_at.insert(group_id.clone(), Instant::now());
                 // Group message — require @mention for commands
                 if msg.mentions_bot {
+                    acknowledge(&config, &msg);
                     let cmd = extract_command(&msg.text, &msg.quote);
                     let has_images = !images.is_empty();
                     if has_images {
@@ -267,6 +253,14 @@ fn main() {
             } else {
                 // Direct message — no @mention needed
                 let sender = msg.sender.clone();
+                if !dm_allowed(&config, &msg) {
+                    if declined_logged < DECLINED_LOG_LIMIT {
+                        declined_logged += 1;
+                        eprintln!("No reply: a DM from someone not in DM_ALLOW");
+                    }
+                    continue;
+                }
+                acknowledge(&config, &msg);
                 if !images.is_empty() {
                     uploads.push((sender.clone(), images));
                     // The caption of an upload only counts if it's a command
@@ -306,7 +300,7 @@ fn main() {
             );
         }
         for id in &received_files {
-            signal::delete_attachment(&config.signal_api_host, config.signal_api_port, id);
+            signal::delete_attachment(&config.attachments_dir, id);
         }
 
         // Cap archive size to prevent unbounded growth (keep last ~10k messages)
@@ -324,11 +318,7 @@ fn main() {
             if find_group(&groups, target_id).is_none()
                 && (target_id.contains('=') || target_id.starts_with("group."))
             {
-                if let Ok(new_groups) = signal::list_groups(
-                    &config.signal_api_host,
-                    config.signal_api_port,
-                    &config.signal_phone,
-                ) {
+                if let Ok(new_groups) = signal::list_groups() {
                     if !new_groups.is_empty() {
                         println!("Groups refreshed: {} group(s)", new_groups.len());
                         groups = new_groups;
@@ -365,11 +355,7 @@ fn main() {
                     } else {
                         ""
                     };
-                    if let Err(e) = signal::send_message(
-                        &config.signal_api_host,
-                        config.signal_api_port,
-                        &config.signal_phone,
-                        send_id,
+                    if let Err(e) = signal::send_message(send_id,
                         &format!(
                             "**Available commands:**\n\n\
                              *{}summarize* — Summarize messages\n\
@@ -434,9 +420,6 @@ fn main() {
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             let _ = signal::send_message(
-                                &config.signal_api_host,
-                                config.signal_api_port,
-                                &config.signal_phone,
                                 send_id,
                                 &format!(
                                     "**Available models:**\n\n{}\n\n_Use: @bot use <model>_",
@@ -446,9 +429,6 @@ fn main() {
                         }
                         Err(e) => {
                             let _ = signal::send_message(
-                                &config.signal_api_host,
-                                config.signal_api_port,
-                                &config.signal_phone,
                                 send_id,
                                 &format!("Failed to list models: {}", e),
                             );
@@ -472,17 +452,11 @@ fn main() {
                         println!("Model switched to '{}'", model_name);
                         group_models.set(target_id, model_name);
                         let _ = signal::send_message(
-                            &config.signal_api_host,
-                            config.signal_api_port,
-                            &config.signal_phone,
                             send_id,
                             &format!("Model switched to *{}* for this group.", model_name),
                         );
                     } else {
                         let _ = signal::send_message(
-                            &config.signal_api_host,
-                            config.signal_api_port,
-                            &config.signal_phone,
                             send_id,
                             &format!(
                                 "Unknown model '{}'. Use *@bot models* to see available models.",
@@ -506,13 +480,7 @@ fn main() {
                             &archive,
                         );
                     } else {
-                        let _ = signal::send_message(
-                            &config.signal_api_host,
-                            config.signal_api_port,
-                            &config.signal_phone,
-                            send_id,
-                            "No messages to summarize yet.",
-                        );
+                        let _ = signal::send_message(send_id, "No messages to summarize yet.");
                     }
                 }
                 Command::Search(query) => {
@@ -528,9 +496,22 @@ fn main() {
                     );
                 }
                 Command::Imagine(prompt) => {
-                    send_typing(&config, send_id);
-                    println!("Image generation requested");
-                    handle_imagine(&config, send_id, prompt);
+                    if IMAGE_BUSY.swap(true, Ordering::SeqCst) {
+                        let _ = signal::send_message(
+                            send_id,
+                            "Another image is still being generated. Try again in a moment.",
+                        );
+                    } else {
+                        send_typing(&config, send_id);
+                        println!("Image generation requested");
+                        // Off the event loop, so the bot keeps answering while it renders
+                        let (cfg, to, prompt) =
+                            (config.clone(), send_id.to_string(), prompt.clone());
+                        thread::spawn(move || {
+                            handle_imagine(&cfg, &to, &prompt);
+                            IMAGE_BUSY.store(false, Ordering::SeqCst);
+                        });
+                    }
                 }
                 Command::FactCheck { claim, ref quote } => {
                     let model = group_models.get(target_id).unwrap_or(config.model.as_str());
@@ -550,20 +531,13 @@ fn main() {
                     );
                 }
                 Command::FactCheckUsage => {
-                    let _ = signal::send_message(
-                        &config.signal_api_host,
-                        config.signal_api_port,
-                        &config.signal_phone,
-                        send_id,
+                    let _ = signal::send_message(send_id,
                         "To fact-check, *reply* to the message you want to check and tag me with exactly: *@bot is this true?*",
                     );
                 }
                 Command::Stay => {
                     if sessions.is_stay_active(target_id) {
                         let _ = signal::send_message(
-                            &config.signal_api_host,
-                            config.signal_api_port,
-                            &config.signal_phone,
                             send_id,
                             "I'm already here. Use *@bot shut* to make me leave.",
                         );
@@ -605,11 +579,7 @@ fn main() {
                             }
 
                             println!("Stay mode activated");
-                            let _ = signal::send_message(
-                                &config.signal_api_host,
-                                config.signal_api_port,
-                                &config.signal_phone,
-                                send_id,
+                            let _ = signal::send_message(send_id,
                                 "I'm listening. I'll chime in when I have something useful to add. Use *@bot shut* to dismiss me.",
                             );
                         }
@@ -620,17 +590,11 @@ fn main() {
                         sessions.end_stay(target_id);
                         println!("Stay mode deactivated");
                         let _ = signal::send_message(
-                            &config.signal_api_host,
-                            config.signal_api_port,
-                            &config.signal_phone,
                             send_id,
                             "Session ended. All conversation memory wiped.",
                         );
                     } else {
                         let _ = signal::send_message(
-                            &config.signal_api_host,
-                            config.signal_api_port,
-                            &config.signal_phone,
                             send_id,
                             "I'm not in stay mode. Use *@bot stay* first.",
                         );
@@ -672,13 +636,7 @@ fn main() {
                             Err(e) => e,
                         },
                     };
-                    let _ = signal::send_message(
-                        &config.signal_api_host,
-                        config.signal_api_port,
-                        &config.signal_phone,
-                        send_id,
-                        &reply,
-                    );
+                    let _ = signal::send_message(send_id, &reply);
                 }
                 Command::RemoveCharacter(arg) => {
                     let prefix = command_prefix(&config, group.is_some());
@@ -714,19 +672,10 @@ fn main() {
                             }
                         }
                     };
-                    let _ = signal::send_message(
-                        &config.signal_api_host,
-                        config.signal_api_port,
-                        &config.signal_phone,
-                        send_id,
-                        &reply,
-                    );
+                    let _ = signal::send_message(send_id, &reply);
                 }
                 Command::Unknown => {
                     let _ = signal::send_message(
-                        &config.signal_api_host,
-                        config.signal_api_port,
-                        &config.signal_phone,
                         send_id,
                         "Unknown command. Tag me with *help* to see available commands.",
                     );
@@ -743,9 +692,6 @@ fn main() {
                 let send_id = group.map(|g| g.id.as_str()).unwrap_or(id.as_str());
                 println!("Stay mode auto-expired (idle timeout)");
                 let _ = signal::send_message(
-                    &config.signal_api_host,
-                    config.signal_api_port,
-                    &config.signal_phone,
                     send_id,
                     "_Session ended (idle timeout). All conversation memory wiped._",
                 );
@@ -802,14 +748,7 @@ fn main() {
                 };
                 match reply {
                     Ok(reply) => {
-                        let _ = signal::send_message_tagging(
-                            &config.signal_api_host,
-                            config.signal_api_port,
-                            &config.signal_phone,
-                            &send_id,
-                            &reply,
-                            known,
-                        );
+                        let _ = signal::send_message_tagging(&send_id, &reply, known);
                     }
                     Err(e) => eprintln!("Tag reply failed: {}", e),
                 }
@@ -830,6 +769,13 @@ fn main() {
                 }
                 let fresh = &stored[session.processed..];
                 if fresh.is_empty() {
+                    continue;
+                }
+                // Answer a burst once it's over, unless someone spoke to the bot
+                let quiet = last_message_at
+                    .get(&group_id)
+                    .is_none_or(|t| t.elapsed() >= STAY_DEBOUNCE);
+                if !quiet && !tagged_in.contains(&group_id) {
                     continue;
                 }
                 session.processed = stored.len();
@@ -901,14 +847,7 @@ fn main() {
                             };
                             let group = find_group(&groups, &group_id);
                             let send_id = group.map(|g| g.id.as_str()).unwrap_or(group_id.as_str());
-                            let _ = signal::send_message_tagging(
-                                &config.signal_api_host,
-                                config.signal_api_port,
-                                &config.signal_phone,
-                                send_id,
-                                &response,
-                                known,
-                            );
+                            let _ = signal::send_message_tagging(send_id, &response, known);
                         }
                         Ok(None) => {} // Silent — good
                         Err(e) => eprintln!("Stay mode error: {}", e),
@@ -950,20 +889,11 @@ fn main() {
 
             match reply {
                 Ok(response) => {
-                    let _ = signal::send_message(
-                        &config.signal_api_host,
-                        config.signal_api_port,
-                        &config.signal_phone,
-                        sender,
-                        &response,
-                    );
+                    let _ = signal::send_message(sender, &response);
                 }
                 Err(e) => {
                     eprintln!("DM chat failed: {}", e);
                     let _ = signal::send_message(
-                        &config.signal_api_host,
-                        config.signal_api_port,
-                        &config.signal_phone,
                         sender,
                         "Sorry, I couldn't answer that right now. Please try again.",
                     );
@@ -999,6 +929,25 @@ fn main() {
             next_scheduled = scheduler::next_run_timestamp(config.schedule);
             println!("Next scheduled run at UNIX {}", next_scheduled);
         }
+    }
+}
+
+/// Whether DM_ALLOW lets this sender talk to the bot, by number or UUID.
+fn dm_allowed(config: &config::Config, msg: &signal::Message) -> bool {
+    config.dm_allow.iter().any(|a| {
+        a == "*"
+            || a.eq_ignore_ascii_case(&msg.sender)
+            || msg
+                .sender_uuid
+                .as_deref()
+                .is_some_and(|u| a.eq_ignore_ascii_case(u))
+    })
+}
+
+/// Read receipt, so the sender knows the bot picked their message up.
+fn acknowledge(config: &config::Config, msg: &signal::Message) {
+    if config.read_receipts {
+        signal::read_receipt(&msg.sender, msg.timestamp);
     }
 }
 
@@ -1229,20 +1178,10 @@ fn import_cards(
     let prefix = command_prefix(config, is_group);
     for image in images {
         if image.size as usize > cards::MAX_CARD_BYTES {
-            let _ = signal::send_message(
-                &config.signal_api_host,
-                config.signal_api_port,
-                &config.signal_phone,
-                send_id,
-                "That file is too big for a character card.",
-            );
+            let _ = signal::send_message(send_id, "That file is too big for a character card.");
             continue;
         }
-        let reply = match signal::download_attachment(
-            &config.signal_api_host,
-            config.signal_api_port,
-            &image.id,
-        ) {
+        let reply = match signal::download_attachment(&image.id, chat) {
             Err(e) => {
                 eprintln!("Card download failed: {}", e);
                 "I couldn't download that file. Please send it again.".to_string()
@@ -1265,13 +1204,7 @@ fn import_cards(
                 },
             },
         };
-        let _ = signal::send_message(
-            &config.signal_api_host,
-            config.signal_api_port,
-            &config.signal_phone,
-            send_id,
-            &reply,
-        );
+        let _ = signal::send_message(send_id, &reply);
     }
 }
 
@@ -1288,13 +1221,7 @@ fn list_characters(
     let active = cards.persona(chat);
     let mark = |n: usize| if n == active { " ✅" } else { "" };
     let send_text = |text: &str| {
-        let _ = signal::send_message(
-            &config.signal_api_host,
-            config.signal_api_port,
-            &config.signal_phone,
-            send_id,
-            text,
-        );
+        let _ = signal::send_message(send_id, text);
     };
     if count == 0 {
         send_text(&format!(
@@ -1340,22 +1267,9 @@ fn list_characters(
         }
         let caption = lines.join("\n");
         let sent = if images.is_empty() {
-            signal::send_message(
-                &config.signal_api_host,
-                config.signal_api_port,
-                &config.signal_phone,
-                send_id,
-                &caption,
-            )
+            signal::send_message(send_id, &caption)
         } else {
-            signal::send_images(
-                &config.signal_api_host,
-                config.signal_api_port,
-                &config.signal_phone,
-                send_id,
-                &caption,
-                &images,
-            )
+            signal::send_images(send_id, &caption, &images)
         };
         if let Err(e) = sent {
             eprintln!("Failed to send the character list: {}", e);
@@ -1603,31 +1517,17 @@ fn strip_command_prefix(lower: &str, original: &str, prefix: &str) -> Option<Str
 }
 
 /// Fire a typing indicator (fire-and-forget — failures are logged but never block).
-fn send_typing(config: &config::Config, recipient: &str) {
-    if let Err(e) = signal::send_typing_indicator(
-        &config.signal_api_host,
-        config.signal_api_port,
-        &config.signal_phone,
-        recipient,
-    ) {
-        eprintln!("Typing indicator failed: {}", e);
-    }
+fn send_typing(_config: &config::Config, recipient: &str) {
+    signal::typing(recipient, false);
 }
 
-/// Find a group by its internal_id or id.
 fn find_group<'a>(groups: &'a [signal::Group], msg_group_id: &str) -> Option<&'a signal::Group> {
-    groups
-        .iter()
-        .find(|g| g.internal_id == msg_group_id || g.id == msg_group_id)
+    groups.iter().find(|g| g.id == msg_group_id)
 }
 
-fn fetch_groups_with_retry(config: &config::Config) -> Vec<signal::Group> {
+fn fetch_groups_with_retry() -> Vec<signal::Group> {
     for attempt in 1..=5 {
-        match signal::list_groups(
-            &config.signal_api_host,
-            config.signal_api_port,
-            &config.signal_phone,
-        ) {
+        match signal::list_groups() {
             Ok(groups) if !groups.is_empty() => return groups,
             Ok(_) => eprintln!("Group fetch attempt {}/5: no groups found yet", attempt),
             Err(e) => eprintln!("Group fetch attempt {}/5 failed: {}", attempt, e),
@@ -1656,9 +1556,8 @@ fn summarize_and_send(
     }
 
     println!(
-        "Summarizing {} message(s) in '{}' with model '{}'",
+        "Summarizing {} message(s) with model '{}'",
         messages.len(),
-        group_name,
         model
     );
     let transcript = format_transcript(messages, archive);
@@ -1688,13 +1587,7 @@ fn summarize_and_send(
         messages.len()
     );
 
-    match signal::send_message(
-        &config.signal_api_host,
-        config.signal_api_port,
-        &config.signal_phone,
-        group_id,
-        &formatted,
-    ) {
+    match signal::send_message(group_id, &formatted) {
         Ok(()) => println!("Summary sent"),
         Err(e) => eprintln!("Failed to send summary: {}", e),
     }
@@ -1717,13 +1610,7 @@ fn handle_search(
         Ok(r) => r,
         Err(e) => {
             eprintln!("Search failed: {}", e);
-            let _ = signal::send_message(
-                &config.signal_api_host,
-                config.signal_api_port,
-                &config.signal_phone,
-                group_id,
-                &format!("Search failed: {}", e),
-            );
+            let _ = signal::send_message(group_id, &format!("Search failed: {}", e));
             return;
         }
     };
@@ -1752,24 +1639,12 @@ fn handle_search(
 
     let message = format!("**Search: {}**\n\n{}", query, answer);
 
-    let _ = signal::send_message(
-        &config.signal_api_host,
-        config.signal_api_port,
-        &config.signal_phone,
-        group_id,
-        &message,
-    );
+    let _ = signal::send_message(group_id, &message);
 }
 
 fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str) {
     // Notify that we're generating
-    let _ = signal::send_message(
-        &config.signal_api_host,
-        config.signal_api_port,
-        &config.signal_phone,
-        group_id,
-        &format!("Generating image: _{}_...", prompt),
-    );
+    let _ = signal::send_message(group_id, &format!("Generating image: _{}_...", prompt));
 
     // Generate via Open WebUI → ComfyUI
     let image_url = match webui::generate_image(
@@ -1781,13 +1656,7 @@ fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str) {
         Ok(url) => url,
         Err(e) => {
             eprintln!("Image generation failed: {}", e);
-            let _ = signal::send_message(
-                &config.signal_api_host,
-                config.signal_api_port,
-                &config.signal_phone,
-                group_id,
-                &format!("Image generation failed: {}", e),
-            );
+            let _ = signal::send_message(group_id, &format!("Image generation failed: {}", e));
             return;
         }
     };
@@ -1810,9 +1679,6 @@ fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str) {
         Err(e) => {
             eprintln!("Image download failed: {}", e);
             let _ = signal::send_message(
-                &config.signal_api_host,
-                config.signal_api_port,
-                &config.signal_phone,
                 group_id,
                 &format!("Generated but failed to download image: {}", e),
             );
@@ -1821,14 +1687,7 @@ fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str) {
     };
 
     // Send as attachment
-    match signal::send_image(
-        &config.signal_api_host,
-        config.signal_api_port,
-        &config.signal_phone,
-        group_id,
-        prompt,
-        &image_data,
-    ) {
+    match signal::send_image(group_id, prompt, &image_data) {
         Ok(()) => println!("Image sent"),
         Err(e) => eprintln!("Failed to send image: {}", e),
     }
@@ -1905,13 +1764,7 @@ fn handle_fact_check(
         Ok(a) => a,
         Err(e) => {
             eprintln!("Fact-check LLM failed: {}", e);
-            let _ = signal::send_message(
-                &config.signal_api_host,
-                config.signal_api_port,
-                &config.signal_phone,
-                group_id,
-                &format!("Fact-check failed: {}", e),
-            );
+            let _ = signal::send_message(group_id, &format!("Fact-check failed: {}", e));
             return;
         }
     };
@@ -1922,13 +1775,7 @@ fn handle_fact_check(
         analysis
     );
 
-    let _ = signal::send_message(
-        &config.signal_api_host,
-        config.signal_api_port,
-        &config.signal_phone,
-        group_id,
-        &message,
-    );
+    let _ = signal::send_message(group_id, &message);
 }
 
 fn format_transcript(
@@ -2578,15 +2425,10 @@ mod tests {
         assert_eq!(result, "You are , a helper.");
     }
 
-    // ── config prompt fields exist ──
-
-    #[test]
-    fn test_config_has_all_prompt_fields() {
-        // Verify the Config struct has all required prompt fields by constructing one
-        // (This is a compile-time check more than a runtime one)
-        let _config = config::Config {
-            signal_api_host: "localhost".to_string(),
-            signal_api_port: 8080,
+    fn test_config() -> config::Config {
+        config::Config {
+            signal_cli: rpc::Endpoint::Tcp("localhost:7583".to_string()),
+            bot_uuid: String::new(),
             webui_host: "localhost".to_string(),
             webui_port: 3000,
             webui_api_key: "test".to_string(),
@@ -2596,18 +2438,30 @@ mod tests {
             signal_phone: "+1234567890".to_string(),
             bot_name: "TestBot".to_string(),
             schedule: config::Schedule::Weekly,
-            poll_interval: 10,
+            dm_allow: vec!["*".to_string()],
+            attachments_dir: "/nonexistent".to_string(),
+            read_receipts: true,
+            store_path: "/nonexistent/state.enc".to_string(),
             group_refresh_interval: 300,
             summary_prompt: "summary".to_string(),
             scheduled_summary_prompt: "scheduled".to_string(),
             dm_prompt: "dm".to_string(),
-            dm_search_prompt: "dm_search".to_string(),
             search_prompt: "search".to_string(),
             fact_check_prompt: "fact_check".to_string(),
-        };
-        assert_eq!(_config.bot_name, "TestBot");
-        assert_eq!(_config.scheduled_summary_prompt, "scheduled");
-        assert_eq!(_config.dm_search_prompt, "dm_search");
+        }
+    }
+
+    #[test]
+    fn test_dm_allow() {
+        let mut config = test_config();
+        let mut msg = make_msg("Alice", "hi", 1);
+        msg.sender = "+15550002222".to_string();
+        msg.sender_uuid = Some("00000000-0000-0000-0000-0000000000aa".to_string());
+        assert!(dm_allowed(&config, &msg), "the default lets anyone DM");
+        config.dm_allow = vec!["+15550003333".to_string()];
+        assert!(!dm_allowed(&config, &msg));
+        config.dm_allow = vec!["00000000-0000-0000-0000-0000000000AA".to_string()];
+        assert!(dm_allowed(&config, &msg), "a UUID entry matches too");
     }
 
     // ── DM vs group message routing ──
@@ -2633,51 +2487,5 @@ mod tests {
     fn test_message_with_group_id_is_group() {
         let msg = make_msg("Alice", "hello", 1000);
         assert!(msg.group_id.is_some()); // Group
-    }
-
-    // ── poll_interval and group_refresh_interval config ──
-
-    #[test]
-    fn test_config_poll_interval_in_struct() {
-        let config = config::Config {
-            signal_api_host: "localhost".to_string(),
-            signal_api_port: 8080,
-            webui_host: "localhost".to_string(),
-            webui_port: 3000,
-            webui_api_key: "test".to_string(),
-            state_key: "test".to_string(),
-            require_zdr: true,
-            model: "test".to_string(),
-            signal_phone: "+1234567890".to_string(),
-            bot_name: "Bot".to_string(),
-            schedule: config::Schedule::Weekly,
-            poll_interval: 5,
-            group_refresh_interval: 120,
-            summary_prompt: "s".to_string(),
-            scheduled_summary_prompt: "ss".to_string(),
-            dm_prompt: "d".to_string(),
-            dm_search_prompt: "ds".to_string(),
-            search_prompt: "sr".to_string(),
-            fact_check_prompt: "fc".to_string(),
-        };
-        assert_eq!(config.poll_interval, 5);
-        assert_eq!(config.group_refresh_interval, 120);
-    }
-
-    // ── typing indicator ──
-
-    #[test]
-    fn test_send_typing_indicator_builds_correct_json() {
-        // Test that the JSON body for typing indicator is well-formed
-        let recipient = "group.abc123";
-        let json_body = format!(r#"{{"recipient":"{}"}}"#, json::escape(recipient));
-        assert_eq!(json_body, r#"{"recipient":"group.abc123"}"#);
-    }
-
-    #[test]
-    fn test_send_typing_indicator_escapes_special_chars() {
-        let recipient = "group.abc+123/def=";
-        let json_body = format!(r#"{{"recipient":"{}"}}"#, json::escape(recipient));
-        assert!(json_body.contains("group.abc+123"));
     }
 }

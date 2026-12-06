@@ -39,33 +39,6 @@ pub fn extract_string(json: &str, key: &str) -> Option<String> {
     }
 }
 
-/// Extract a JSON number value for the given key.
-/// Verifies the key is standalone (not a substring of another key).
-pub fn extract_number(json: &str, key: &str) -> Option<i64> {
-    let pattern = format!("\"{}\"", key);
-    let mut search_from = 0;
-    loop {
-        let idx = json[search_from..].find(&pattern)?;
-        let abs_idx = search_from + idx;
-        // Verify this is a standalone key, not a substring of another key
-        if abs_idx == 0 || !json.as_bytes()[abs_idx - 1].is_ascii_alphanumeric() {
-            let after_key = &json[abs_idx + pattern.len()..];
-            if let Some(after_colon) = after_key.trim_start().strip_prefix(':') {
-                let trimmed = after_colon.trim_start();
-                let end = trimmed
-                    .find(|c: char| !c.is_ascii_digit() && c != '-')
-                    .unwrap_or(trimmed.len());
-                if end > 0 {
-                    if let Ok(n) = trimmed[..end].parse() {
-                        return Some(n);
-                    }
-                }
-            }
-        }
-        search_from = abs_idx + 1;
-    }
-}
-
 /// Extract a JSON string starting at the opening quote.
 fn extract_json_string_at(s: &str) -> Option<String> {
     if !s.starts_with('"') {
@@ -217,13 +190,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_number() {
-        let json = r#"{"timestamp": 1612041718367, "other": 42}"#;
-        assert_eq!(extract_number(json, "timestamp"), Some(1612041718367));
-        assert_eq!(extract_number(json, "other"), Some(42));
-    }
-
-    #[test]
     fn test_extract_array_objects() {
         let json = r#"[{"a": 1}, {"b": 2}]"#;
         let objects = extract_array_objects(json);
@@ -272,18 +238,6 @@ mod tests {
     fn test_extract_string_value_is_number_returns_none() {
         let json = r#"{"count": 42}"#;
         assert_eq!(extract_string(json, "count"), None);
-    }
-
-    #[test]
-    fn test_extract_number_negative() {
-        let json = r#"{"offset": -100}"#;
-        assert_eq!(extract_number(json, "offset"), Some(-100));
-    }
-
-    #[test]
-    fn test_extract_number_missing() {
-        let json = r#"{"name": "test"}"#;
-        assert_eq!(extract_number(json, "count"), None);
     }
 
     #[test]
@@ -346,43 +300,6 @@ mod tests {
     }
 
     #[test]
-    fn test_full_signal_receive_response() {
-        // Realistic full signal-cli response
-        let json = r#"[{"envelope":{"source":"+1987654321","sourceNumber":"+1987654321","sourceDevice":1,"timestamp":1612041718367,"dataMessage":{"timestamp":1612041718367,"message":"Hello there!","expiresInSeconds":0,"viewOnce":false,"groupInfo":{"groupId":"group.abc123","type":"DELIVER"}}}},{"envelope":{"source":"+1555000111","sourceDevice":1,"timestamp":1612041800000,"dataMessage":{"timestamp":1612041800000,"message":"Anyone free for lunch?","groupInfo":{"groupId":"group.abc123","type":"DELIVER"}}}}]"#;
-
-        let objects = extract_array_objects(json);
-        assert_eq!(objects.len(), 2);
-
-        // First message
-        assert_eq!(
-            extract_string(&objects[0], "message"),
-            Some("Hello there!".to_string())
-        );
-        assert_eq!(
-            extract_string(&objects[0], "source"),
-            Some("+1987654321".to_string())
-        );
-        assert_eq!(
-            extract_number(&objects[0], "timestamp"),
-            Some(1612041718367)
-        );
-        assert_eq!(
-            extract_string(&objects[0], "groupId"),
-            Some("group.abc123".to_string())
-        );
-
-        // Second message
-        assert_eq!(
-            extract_string(&objects[1], "message"),
-            Some("Anyone free for lunch?".to_string())
-        );
-        assert_eq!(
-            extract_string(&objects[1], "source"),
-            Some("+1555000111".to_string())
-        );
-    }
-
-    #[test]
     fn test_extract_string_key_not_substring_match() {
         // "id" must not match "groupId"
         let json = r#"{"groupId": "group.abc123", "id": "standalone-id"}"#;
@@ -390,13 +307,6 @@ mod tests {
             extract_string(json, "id"),
             Some("standalone-id".to_string())
         );
-    }
-
-    #[test]
-    fn test_extract_number_key_not_substring_match() {
-        // "id" must not match "parentId"
-        let json = r#"{"parentId": 999, "id": 42}"#;
-        assert_eq!(extract_number(json, "id"), Some(42));
     }
 
     #[test]

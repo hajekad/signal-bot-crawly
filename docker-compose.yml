@@ -1,43 +1,45 @@
 services:
-  signal-api:
-    image: bbernhard/signal-cli-rest-api:latest
+  signal-cli:
+    build:
+      context: deploy
+      dockerfile: signal-cli.Dockerfile
     restart: unless-stopped
-    environment:
-      - MODE=normal
-    # Localhost only: whoever reaches this port can read and send messages as the bot's account.
-    # The bot talks to it over the compose network and doesn't need the port at all.
-    ports:
-      - "127.0.0.1:8080:8080"
+    # JSON-RPC on the compose network only. It is unauthenticated: never publish this port.
+    command: ["-a", "${SIGNAL_PHONE_NUMBER}", "daemon", "--tcp", "0.0.0.0:7583",
+              "--receive-mode=manual"]
     volumes:
-      - ./signal-cli-config:/home/.local/share/signal-cli
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/v1/health || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
+      - ./signal-cli-config:/data
+      # Received files live in memory only, and the bot deletes them after use
+      - attachments:/data/attachments
 
   signal-bot:
     build: .
     restart: unless-stopped
     environment:
-      - SIGNAL_API_URL=http://signal-api:8080
+      - SIGNAL_CLI_TCP=signal-cli:7583
+      - SIGNAL_CLI_ATTACHMENTS=/signal-attachments
+      - SIGNAL_PHONE_NUMBER=${SIGNAL_PHONE_NUMBER}
       - OPEN_WEBUI_URL=http://host.docker.internal:3000
       - OPEN_WEBUI_API_KEY=  # Set your Open WebUI API key
       - OLLAMA_MODEL=gpt-oss:20b
-      - SIGNAL_PHONE_NUMBER=+1234567890  # Replace with your Signal phone number
       - SCHEDULE=weekly
+      - DM_ALLOW=  # Numbers or UUIDs allowed to DM the bot, comma separated; empty = anyone
       # Encrypts settings and character cards. Generate once: openssl rand -hex 32
       - BOT_STATE_KEY=  # Set a long random secret
       - BOT_STORE_PATH=/data/state.enc
     volumes:
       # Settings, character cards and the picked personas survive container rebuilds
       - bot-data:/data
+      - attachments:/signal-attachments
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      signal-api:
-        condition: service_healthy
+      - signal-cli
 
 volumes:
   bot-data:
+  attachments:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=1000,gid=1000,mode=0700"

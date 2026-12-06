@@ -1,8 +1,11 @@
 use std::env;
 
+#[derive(Clone)]
 pub struct Config {
-    pub signal_api_host: String,
-    pub signal_api_port: u16,
+    /// The signal-cli daemon's JSON-RPC endpoint.
+    pub signal_cli: crate::rpc::Endpoint,
+    /// The bot account's UUID, for mentions that carry no number.
+    pub bot_uuid: String,
     pub webui_host: String,
     pub webui_port: u16,
     pub webui_api_key: String,
@@ -15,11 +18,16 @@ pub struct Config {
     pub bot_name: String,
     pub schedule: Schedule,
     pub summary_prompt: String,
-    pub poll_interval: u64,
+    /// Who may DM the bot: numbers or UUIDs, or "*" for anyone (the default).
+    pub dm_allow: Vec<String>,
+    /// signal-cli's attachment directory, where received files are deleted after use.
+    pub attachments_dir: String,
+    pub read_receipts: bool,
+    /// Encrypted state file (per-group model choices).
+    pub store_path: String,
     pub group_refresh_interval: u64,
     pub scheduled_summary_prompt: String,
     pub dm_prompt: String,
-    pub dm_search_prompt: String,
     pub search_prompt: String,
     pub fact_check_prompt: String,
 }
@@ -33,12 +41,57 @@ pub enum Schedule {
 
 impl Config {
     pub fn from_env() -> Result<Self, String> {
-        let signal_url =
-            env::var("SIGNAL_API_URL").unwrap_or_else(|_| "http://signal-api:8080".to_string());
+        for gone in ["SIGNAL_API_URL", "POLL_INTERVAL"] {
+            if env::var(gone).is_ok() {
+                eprintln!(
+                    "Warning: {} is ignored; the bot now talks to a signal-cli daemon \
+                     (SIGNAL_CLI_SOCKET or SIGNAL_CLI_TCP)",
+                    gone
+                );
+            }
+        }
+        let signal_cli = match (env::var("SIGNAL_CLI_TCP"), env::var("SIGNAL_CLI_SOCKET")) {
+            (Ok(addr), _) if !addr.is_empty() => crate::rpc::Endpoint::Tcp(addr),
+            (_, Ok(path)) if !path.is_empty() => crate::rpc::Endpoint::Unix(path),
+            _ => {
+                let runtime = env::var("XDG_RUNTIME_DIR").map_err(|_| {
+                    "set SIGNAL_CLI_SOCKET or SIGNAL_CLI_TCP (no XDG_RUNTIME_DIR for the default socket)"
+                        .to_string()
+                })?;
+                crate::rpc::Endpoint::Unix(format!("{}/signal-cli/socket", runtime))
+            }
+        };
+        let bot_uuid = env::var("BOT_UUID").unwrap_or_default();
+        let mut dm_allow: Vec<String> = env::var("DM_ALLOW")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if dm_allow.is_empty() {
+            dm_allow.push("*".to_string());
+        }
+        let attachments_dir = env::var("SIGNAL_CLI_ATTACHMENTS")
+            .ok()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| {
+                let data = env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
+                    format!("{}/.local/share", env::var("HOME").unwrap_or_default())
+                });
+                format!("{}/signal-cli/attachments", data)
+            });
+        let read_receipts = match env::var("READ_RECEIPTS").as_deref() {
+            Ok("false") | Ok("0") | Ok("no") => false,
+            Ok("true") | Ok("1") | Ok("yes") | Err(_) => true,
+            Ok(other) => return Err(format!("Invalid READ_RECEIPTS '{}': true or false", other)),
+        };
+        let store_path = env::var("BOT_STORE_PATH").unwrap_or_else(|_| {
+            let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            format!("{}/.config/signal-bot-crawly/state.enc", home)
+        });
         let webui_url =
             env::var("OPEN_WEBUI_URL").unwrap_or_else(|_| "http://open-webui:8080".to_string());
 
-        let (signal_api_host, signal_api_port) = crate::http::parse_url(&signal_url)?;
         let (webui_host, webui_port) = crate::http::parse_url(&webui_url)?;
 
         let webui_api_key = env::var("OPEN_WEBUI_API_KEY")
@@ -62,8 +115,10 @@ impl Config {
         let signal_phone = env::var("SIGNAL_PHONE_NUMBER")
             .map_err(|_| "SIGNAL_PHONE_NUMBER environment variable is required".to_string())?;
 
-        // Bot name: try env var, otherwise resolved from Signal profile at startup
-        let bot_name = env::var("BOT_NAME").unwrap_or_default();
+        let bot_name = env::var("BOT_NAME")
+            .ok()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "Crawly".to_string());
 
         let schedule = match env::var("SCHEDULE")
             .unwrap_or_else(|_| "weekly".to_string())
@@ -141,22 +196,6 @@ impl Config {
                 .to_string()
         });
 
-        let dm_search_prompt = env::var("DM_SEARCH_PROMPT").unwrap_or_else(|_| {
-            "You are {bot_name}, a helpful AI assistant available through Signal direct messages. You have access to the internet through web search.\n\n\
-             Role: Respond to the user's message as a knowledgeable assistant. You can search the web for current information. Each message is independent — you have no memory of prior messages.\n\n\
-             Tone: Friendly and conversational but concise. Match the formality level of the user.\n\n\
-             Output format:\n\
-             - Keep responses short and scannable — this is a mobile chat, not an essay.\n\
-             - Use markdown sparingly: **bold** for emphasis, bullet points for lists.\n\
-             - If a question has a simple answer, give the answer first, then explain if needed.\n\
-             - Include source links inline when relevant.\n\n\
-             Constraints:\n\
-             - Do not hallucinate facts. If you are unsure, say so.\n\
-             - Do not repeat the user's question back to them.\n\
-             - Do not offer unsolicited follow-up questions unless the answer is genuinely incomplete."
-                .to_string()
-        });
-
         let search_prompt = env::var("SEARCH_PROMPT").unwrap_or_else(|_| {
             "You are {bot_name}, a search assistant embedded in a Signal chat. You receive web search results and synthesize them into a direct answer.\n\n\
              Role: Read the provided search results and produce a clear, accurate answer to the user's query. You are a synthesizer, not a search engine — add value by combining information across sources. Each request is independent — you have no memory of prior queries or answers.\n\n\
@@ -200,19 +239,6 @@ impl Config {
         let model = env::var("OLLAMA_MODEL")
             .unwrap_or_else(|_| "gurubot/jackrong-qwen3.5-claude-reasoning:latest".to_string());
 
-        let poll_interval = match env::var("POLL_INTERVAL") {
-            Ok(val) => val
-                .parse::<u64>()
-                .map_err(|_| format!("Invalid POLL_INTERVAL '{}': must be a number", val))?,
-            Err(_) => 10,
-        };
-        if !(1..=300).contains(&poll_interval) {
-            return Err(format!(
-                "POLL_INTERVAL must be between 1 and 300 seconds, got {}",
-                poll_interval
-            ));
-        }
-
         let group_refresh_interval = match env::var("GROUP_REFRESH_INTERVAL") {
             Ok(val) => val.parse::<u64>().map_err(|_| {
                 format!("Invalid GROUP_REFRESH_INTERVAL '{}': must be a number", val)
@@ -224,13 +250,12 @@ impl Config {
         let summary_prompt = summary_prompt.replace("{bot_name}", &bot_name);
         let scheduled_summary_prompt = scheduled_summary_prompt.replace("{bot_name}", &bot_name);
         let dm_prompt = dm_prompt.replace("{bot_name}", &bot_name);
-        let dm_search_prompt = dm_search_prompt.replace("{bot_name}", &bot_name);
         let search_prompt = search_prompt.replace("{bot_name}", &bot_name);
         let fact_check_prompt = fact_check_prompt.replace("{bot_name}", &bot_name);
 
         Ok(Config {
-            signal_api_host,
-            signal_api_port,
+            signal_cli,
+            bot_uuid,
             webui_host,
             webui_port,
             webui_api_key,
@@ -241,11 +266,13 @@ impl Config {
             bot_name,
             schedule,
             summary_prompt,
-            poll_interval,
+            dm_allow,
+            attachments_dir,
+            read_receipts,
+            store_path,
             group_refresh_interval,
             scheduled_summary_prompt,
             dm_prompt,
-            dm_search_prompt,
             search_prompt,
             fact_check_prompt,
         })

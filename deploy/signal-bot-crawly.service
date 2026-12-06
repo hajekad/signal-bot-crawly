@@ -1,0 +1,16 @@
+[Unit]
+Description=Signal Bot Crawly
+After=signal-cli.service
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/signal-bot-crawly/env
+Environment=SIGNAL_CLI_SOCKET=%t/signal-cli/socket
+ExecStart=%h/.local/bin/signal-bot-crawly
+# The socket may not exist yet on a cold boot, and the bot exits if signal-cli
+# drops it; restarting is the reconnect strategy.
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
