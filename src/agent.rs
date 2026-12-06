@@ -185,7 +185,7 @@ fn build() -> Registry {
     );
     reg.add(
         "generate_image",
-        &image_tool_description(&image_models),
+        &image_tool_description(&image_models, &s.image_model),
         image_tool_schema(&image_models),
         Route::GenerateImage,
     );
@@ -328,7 +328,7 @@ fn fetch_image_models(s: &Settings) -> Vec<ImageModel> {
         .collect()
 }
 
-fn image_tool_description(models: &[ImageModel]) -> String {
+fn image_tool_description(models: &[ImageModel], default: &str) -> String {
     let mut d = String::from(
         "Generate an image and send it to the chat. Use it whenever someone asks for a picture or \
          one would clearly help. You are the art director: write a detailed positive prompt \
@@ -338,9 +338,13 @@ fn image_tool_description(models: &[ImageModel]) -> String {
          automatically; afterwards just say a short line about it, don't describe the prompt.",
     );
     if !models.is_empty() {
-        d.push_str("\n\nModels (pick the best fit):");
+        d.push_str(&format!(
+            "\n\nModels (use {} unless another clearly fits better):",
+            default
+        ));
         for m in models {
-            d.push_str(&format!("\n- {}: {}", m.id, m.about));
+            let mark = if m.id == default { " (default)" } else { "" };
+            d.push_str(&format!("\n- {}{}: {}", m.id, mark, m.about));
         }
     }
     d
@@ -655,8 +659,12 @@ mod tests {
             id: "pony-diffusion-v6".into(),
             about: "Start prompts with score_9".into(),
         }];
-        assert!(image_tool_description(&models)
-            .contains("pony-diffusion-v6: Start prompts with score_9"));
+        let d = image_tool_description(&models, "pony-diffusion-v6");
+        assert!(
+            d.contains("pony-diffusion-v6 (default): Start prompts with score_9"),
+            "{}",
+            d
+        );
         assert_eq!(
             image_tool_schema(&models)["properties"]["model"]["enum"],
             json!(["pony-diffusion-v6"])
