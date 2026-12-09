@@ -217,6 +217,11 @@ fn main() {
         // Group messages that tag the bot but aren't a command: they get a chat reply
         let mut mention_chats: Vec<(String, signal::Message)> = Vec::new();
 
+        // The bot's own messages, so reply chains through its answers can be followed
+        for sent in signal::take_sent() {
+            archive.insert(sent.timestamp, sent);
+        }
+
         for mut msg in messages {
             // Skip bot's own messages
             if msg.sender == config.signal_phone
@@ -772,7 +777,7 @@ fn main() {
                 };
                 match reply {
                     Ok(reply) => {
-                        let _ = signal::send_message_tagging(&send_id, &reply, known);
+                        let _ = signal::send_reply_tagging(&send_id, &reply, known, &msg);
                     }
                     Err(e) => {
                         // Spoken to: never stay silent
@@ -1079,24 +1084,50 @@ fn display_text(msg: &signal::Message) -> String {
     out.trim().to_string()
 }
 
-/// The message's text, plus the message it replies to when that's quoted. A reply is how people
-/// point the bot at something older, even from before its last restart.
+/// Longest reply chain shown to the model.
+const MAX_CHAIN: usize = 12;
+
+/// The message's text, plus the chain of messages it replies to (oldest first). Swipe-replies
+/// are how people point the bot at older messages; the direct quote travels with the message,
+/// so at least that works even for messages from before a restart.
 fn text_with_quote(msg: &signal::Message, archive: &HashMap<i64, signal::Message>) -> String {
     let text = display_text(msg);
     let Some(q) = &msg.quote else {
         return text;
     };
-    let author = archive
-        .get(&q.id)
-        .map(sender_label)
-        .unwrap_or_else(|| person_name(Some(&q.author)));
-    let quoted: String = q.text.chars().take(4000).collect();
-    format!(
-        "{}\n(This is a reply to {}'s message: \"{}\")",
-        text,
-        author,
-        quoted.replace('\u{FFFC}', "@someone")
-    )
+    let clip = |t: &str| -> String { t.chars().take(4000).collect() };
+    let mut chain: Vec<String> = Vec::new(); // newest first
+    let mut next = match archive.get(&q.id).filter(|_| q.id != 0) {
+        Some(m) => {
+            chain.push(format!("{}: {}", sender_label(m), clip(&display_text(m))));
+            m.quote.as_ref().map(|q| q.id)
+        }
+        None => {
+            let text = q.text.replace('\u{FFFC}', "@someone");
+            chain.push(format!("{}: {}", person_name(Some(&q.author)), clip(&text)));
+            None
+        }
+    };
+    while let Some(id) = next.filter(|&id| id != 0) {
+        if chain.len() >= MAX_CHAIN {
+            break;
+        }
+        let Some(m) = archive.get(&id) else {
+            break;
+        };
+        chain.push(format!("{}: {}", sender_label(m), clip(&display_text(m))));
+        next = m.quote.as_ref().map(|q| q.id);
+    }
+    chain.reverse();
+    let lead = if chain.len() == 1 {
+        "This is a reply to:".to_string()
+    } else {
+        format!(
+            "This is a reply in a thread of {} messages, oldest first:",
+            chain.len()
+        )
+    };
+    format!("{}\n({}\n{})", text, lead, chain.join("\n"))
 }
 
 /// Remembers the sender and everyone tagged in a group message (except the bot).
@@ -2581,8 +2612,33 @@ mod tests {
             author: "+15550001111".into(),
         });
         let t = text_with_quote(&msg, &HashMap::new());
-        assert!(t.contains("reply to Someone's message"), "{}", t);
-        assert!(t.contains("porovnej https://auto.bazos.cz/x") && !t.contains("1555"));
+        assert!(
+            t.contains("This is a reply to:\nSomeone: @someone porovnej https://auto.bazos.cz/x"),
+            "{}",
+            t
+        );
+        assert!(!t.contains("1555"));
+    }
+
+    #[test]
+    fn test_reply_chain_is_followed_through_the_archive() {
+        let mut archive = HashMap::new();
+        archive.insert(1, make_msg("Alice", "links: https://a.cz", 1));
+        let mut bot = make_msg("Crawly", "The Saab is the better buy.", 2);
+        bot.quote = Some(signal::Quote {
+            id: 1,
+            text: "links".into(),
+            author: "Alice".into(),
+        });
+        archive.insert(2, bot);
+        let mut msg = make_msg("Bob", "\u{FFFC} why?", 3);
+        msg.quote = Some(signal::Quote {
+            id: 2,
+            text: "The Saab".into(),
+            author: "Crawly".into(),
+        });
+        let t = text_with_quote(&msg, &archive);
+        assert!(t.contains("thread of 2 messages, oldest first:\nAlice: links: https://a.cz\nCrawly: The Saab is the better buy."), "{}", t);
     }
 
     #[test]

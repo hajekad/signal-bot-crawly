@@ -196,7 +196,13 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
             .unwrap_or(0),
         group_id: first_str(&dm["groupInfo"], &["groupId"]),
         mentions_bot,
-        quote: parse_quote(&dm["quote"]),
+        // A quote of the bot's own message names the bot, not its number
+        quote: parse_quote(&dm["quote"]).map(|mut q| {
+            if is_own(&q.author) {
+                q.author = crate::bot_identity().1.clone();
+            }
+            q
+        }),
         sender_uuid,
         mentions: mentions.into_iter().map(|(_, m)| m).collect(),
         attachments,
@@ -468,7 +474,66 @@ pub fn send_message_tagging(
     markdown: &str,
     people: &[(String, String)],
 ) -> Result<(), String> {
-    call("send", send_params(to, markdown, people)).map(|_| ())
+    send_and_record(to, send_params(to, markdown, people), None)
+}
+
+/// Like `send_message_tagging`, as a swipe-reply to `reply_to`, so the chain shows in Signal
+/// and the bot can follow it later.
+pub fn send_reply_tagging(
+    to: &str,
+    markdown: &str,
+    people: &[(String, String)],
+    reply_to: &Message,
+) -> Result<(), String> {
+    let mut params = send_params(to, markdown, people);
+    let author = reply_to
+        .sender_uuid
+        .clone()
+        .unwrap_or_else(|| reply_to.sender.clone());
+    let quoted: String = reply_to.text.chars().take(200).collect();
+    params["quoteTimestamp"] = json!(reply_to.timestamp);
+    params["quoteAuthor"] = json!(author);
+    params["quoteMessage"] = json!(quoted);
+    let quote = Quote {
+        id: reply_to.timestamp,
+        text: reply_to.text.clone(),
+        author,
+    };
+    send_and_record(to, params, Some(quote))
+}
+
+/// Messages the bot sent since the last `take_sent`, for the reply-chain archive (memory only).
+static SENT: Mutex<Vec<Message>> = Mutex::new(Vec::new());
+
+fn send_and_record(to: &str, params: Value, quote: Option<Quote>) -> Result<(), String> {
+    let text = params["message"].as_str().unwrap_or("").to_string();
+    let res = call("send", params)?;
+    if let Some(timestamp) = res["timestamp"].as_i64().filter(|_| !text.is_empty()) {
+        let (uuid, name) = crate::bot_identity();
+        SENT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Message {
+                sender: uuid.clone(),
+                sender_name: Some(name.clone()),
+                text,
+                timestamp,
+                group_id: match Thread::of(to) {
+                    Thread::Group(g) => Some(g),
+                    Thread::Dm(_) => None,
+                },
+                mentions_bot: false,
+                quote,
+                sender_uuid: Some(uuid.clone()),
+                mentions: Vec::new(),
+                attachments: Vec::new(),
+            });
+    }
+    Ok(())
+}
+
+/// The bot's own messages sent since the last call.
+pub fn take_sent() -> Vec<Message> {
+    std::mem::take(&mut *SENT.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Send a PNG as an attachment, with a caption.
