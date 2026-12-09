@@ -171,12 +171,18 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
     // Only the message's own mentions: a quoted message carries its own array,
     // and quoting someone who mentioned the bot is not addressing it.
     let tagged = dm["mentions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let mentions_bot = tagged.iter().any(|m| {
-        ["number", "uuid"]
-            .iter()
-            .filter_map(|k| m[*k].as_str())
-            .any(is_own)
-    });
+    // A swipe-reply to one of the bot's messages speaks to it just like a tag does
+    let replies_to_bot = ["authorNumber", "authorUuid", "author"]
+        .iter()
+        .filter_map(|k| dm["quote"][*k].as_str())
+        .any(is_own);
+    let mentions_bot = replies_to_bot
+        || tagged.iter().any(|m| {
+            ["number", "uuid"]
+                .iter()
+                .filter_map(|k| m[*k].as_str())
+                .any(is_own)
+        });
     let mut mentions: Vec<(i64, Mention)> = tagged
         .iter()
         .filter_map(|m| {
@@ -793,6 +799,19 @@ mod tests {
             q.author, "u-9",
             "a null authorNumber falls through to the uuid"
         );
+    }
+
+    #[test]
+    fn test_reply_to_the_bot_addresses_it() {
+        let e = r#"{"sourceNumber":"+1987","dataMessage":{"timestamp":20,"message":"Cool, great, no notes.",
+            "groupInfo":{"groupId":"g"},
+            "quote":{"id":19,"authorNumber":"+15550001111","authorUuid":"00000000-0000-0000-0000-000000000099",
+                     "text":"Oh good, the man who..."}}}"#;
+        let m = parse_envelope(&env(e), &OWN).unwrap();
+        assert!(m.mentions_bot, "a reply to the bot needs no tag");
+        let e = r#"{"sourceNumber":"+1987","dataMessage":{"message":"lol","groupInfo":{"groupId":"g"},
+            "quote":{"id":3,"authorNumber":"+1666","text":"someone else"}}}"#;
+        assert!(!parse_envelope(&env(e), &OWN).unwrap().mentions_bot);
     }
 
     #[test]

@@ -810,6 +810,7 @@ fn main() {
                     continue;
                 }
                 session.processed = stored.len();
+                let latest = fresh.last().cloned();
 
                 let addressed = tagged_in.contains(&group_id)
                     || (!bot_name_lower.is_empty()
@@ -879,7 +880,11 @@ fn main() {
                             };
                             let group = find_group(&groups, &group_id);
                             let send_id = group.map(|g| g.id.as_str()).unwrap_or(group_id.as_str());
-                            let _ = signal::send_message_tagging(send_id, &response, known);
+                            // Swipe-reply to the message that prompted it, as in a tag reply
+                            let _ = match &latest {
+                                Some(m) => signal::send_reply_tagging(send_id, &response, known, m),
+                                None => signal::send_message_tagging(send_id, &response, known),
+                            };
                         }
                         Ok(None) => {} // Silent — good
                         Err(e) => {
