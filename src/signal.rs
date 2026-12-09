@@ -502,17 +502,18 @@ pub fn send_reply_tagging(
     send_and_record(to, params, Some(quote))
 }
 
-/// Messages the bot sent since the last `take_sent`, for the reply-chain archive (memory only).
-static SENT: Mutex<Vec<Message>> = Mutex::new(Vec::new());
+/// Messages the bot sent since the last `take_sent`, with their chat, for the reply-chain
+/// archive (memory only).
+static SENT: Mutex<Vec<(String, Message)>> = Mutex::new(Vec::new());
 
 fn send_and_record(to: &str, params: Value, quote: Option<Quote>) -> Result<(), String> {
     let text = params["message"].as_str().unwrap_or("").to_string();
     let res = call("send", params)?;
     if let Some(timestamp) = res["timestamp"].as_i64().filter(|_| !text.is_empty()) {
         let (uuid, name) = crate::bot_identity();
-        SENT.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Message {
+        SENT.lock().unwrap_or_else(|e| e.into_inner()).push((
+            to.to_string(),
+            Message {
                 sender: uuid.clone(),
                 sender_name: Some(name.clone()),
                 text,
@@ -526,13 +527,14 @@ fn send_and_record(to: &str, params: Value, quote: Option<Quote>) -> Result<(), 
                 sender_uuid: Some(uuid.clone()),
                 mentions: Vec::new(),
                 attachments: Vec::new(),
-            });
+            },
+        ));
     }
     Ok(())
 }
 
-/// The bot's own messages sent since the last call.
-pub fn take_sent() -> Vec<Message> {
+/// The bot's own messages sent since the last call, as (chat, message).
+pub fn take_sent() -> Vec<(String, Message)> {
     std::mem::take(&mut *SENT.lock().unwrap_or_else(|e| e.into_inner()))
 }
 

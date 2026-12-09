@@ -146,8 +146,8 @@ fn main() {
     }
     // Persona conversations per chat (in memory only)
     let mut roleplay: HashMap<String, Vec<memory::ChatMessage>> = HashMap::new();
-    // Message archive: timestamp -> message (for following reply chains)
-    let mut archive: HashMap<i64, signal::Message> = HashMap::new();
+    // Message archive for following reply chains, per chat
+    let mut archive = Archive::default();
     // Ephemeral conversation sessions — backed by Open WebUI chats, wiped on restart
     let mut sessions = memory::SessionManager::new();
     let mut next_scheduled = scheduler::next_run_timestamp(config.schedule);
@@ -218,8 +218,8 @@ fn main() {
         let mut mention_chats: Vec<(String, signal::Message)> = Vec::new();
 
         // The bot's own messages, so reply chains through its answers can be followed
-        for sent in signal::take_sent() {
-            archive.insert(sent.timestamp, sent);
+        for (chat, sent) in signal::take_sent() {
+            archive.insert(&chat, sent);
         }
 
         for mut msg in messages {
@@ -231,7 +231,7 @@ fn main() {
             }
             // Archive every message for reply chain lookups
             if !msg.text.is_empty() {
-                archive.insert(msg.timestamp, msg.clone());
+                archive.insert(&chat_of(&msg), msg.clone());
             }
             let user_name = sender_label(&msg).to_string();
             let images: Vec<signal::Attachment> = msg
@@ -327,14 +327,7 @@ fn main() {
             signal::delete_attachment(&config.attachments_dir, id);
         }
 
-        // Cap archive size to prevent unbounded growth (keep last ~10k messages)
-        if archive.len() > 12000 {
-            let mut timestamps: Vec<i64> = archive.keys().copied().collect();
-            timestamps.sort();
-            for ts in timestamps.iter().take(archive.len() - 10000) {
-                archive.remove(ts);
-            }
-        }
+        archive.trim();
 
         // Process commands (from both groups and DMs)
         for (target_id, cmd, user_name) in &commands {
@@ -540,7 +533,7 @@ fn main() {
                 Command::FactCheck { claim, ref quote } => {
                     let model = group_models.get(target_id).unwrap_or(config.model.as_str());
                     send_typing(&config, send_id);
-                    let chain = build_reply_chain(quote, &archive, 50);
+                    let chain = build_reply_chain(target_id, quote, &archive, 50);
                     let _ = claim;
                     println!(
                         "Fact-check requested ({} messages in the thread)",
@@ -1084,20 +1077,64 @@ fn display_text(msg: &signal::Message) -> String {
     out.trim().to_string()
 }
 
+/// Messages by chat and timestamp, in memory only. Every lookup stays inside one chat: a quote's
+/// timestamp comes from the sender's client, so a forged one must never reach another chat's
+/// or a DM's messages.
+#[derive(Default)]
+struct Archive {
+    messages: HashMap<(String, i64), signal::Message>,
+}
+
+impl Archive {
+    fn insert(&mut self, chat: &str, msg: signal::Message) {
+        self.messages.insert((chat.to_string(), msg.timestamp), msg);
+    }
+
+    fn get(&self, chat: &str, timestamp: i64) -> Option<&signal::Message> {
+        if timestamp == 0 {
+            return None;
+        }
+        self.messages.get(&(chat.to_string(), timestamp))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &signal::Message> {
+        self.messages.values()
+    }
+
+    /// Keep the newest ~10k messages.
+    fn trim(&mut self) {
+        if self.messages.len() <= 12000 {
+            return;
+        }
+        let mut keys: Vec<(String, i64)> = self.messages.keys().cloned().collect();
+        keys.sort_by_key(|(_, ts)| *ts);
+        let excess = self.messages.len() - 10000;
+        for key in keys.into_iter().take(excess) {
+            self.messages.remove(&key);
+        }
+    }
+}
+
+/// The chat a received message belongs to: its group, or the DM with its sender.
+fn chat_of(msg: &signal::Message) -> String {
+    msg.group_id.clone().unwrap_or_else(|| msg.sender.clone())
+}
+
 /// Longest reply chain shown to the model.
 const MAX_CHAIN: usize = 12;
 
 /// The message's text, plus the chain of messages it replies to (oldest first). Swipe-replies
 /// are how people point the bot at older messages; the direct quote travels with the message,
 /// so at least that works even for messages from before a restart.
-fn text_with_quote(msg: &signal::Message, archive: &HashMap<i64, signal::Message>) -> String {
+fn text_with_quote(msg: &signal::Message, archive: &Archive) -> String {
     let text = display_text(msg);
     let Some(q) = &msg.quote else {
         return text;
     };
+    let chat = chat_of(msg);
     let clip = |t: &str| -> String { t.chars().take(4000).collect() };
     let mut chain: Vec<String> = Vec::new(); // newest first
-    let mut next = match archive.get(&q.id).filter(|_| q.id != 0) {
+    let mut next = match archive.get(&chat, q.id) {
         Some(m) => {
             chain.push(format!("{}: {}", sender_label(m), clip(&display_text(m))));
             m.quote.as_ref().map(|q| q.id)
@@ -1112,7 +1149,7 @@ fn text_with_quote(msg: &signal::Message, archive: &HashMap<i64, signal::Message
         if chain.len() >= MAX_CHAIN {
             break;
         }
-        let Some(m) = archive.get(&id) else {
+        let Some(m) = archive.get(&chat, id) else {
             break;
         };
         chain.push(format!("{}: {}", sender_label(m), clip(&display_text(m))));
@@ -1600,8 +1637,9 @@ fn extract_command(text: &str, quote: &Option<signal::Quote>) -> Command {
 /// Build a reply chain by following quote.id backwards through the archive.
 /// Returns messages in chronological order (oldest first), up to max_depth.
 fn build_reply_chain(
+    chat: &str,
     start_quote: &signal::Quote,
-    archive: &HashMap<i64, signal::Message>,
+    archive: &Archive,
     max_depth: usize,
 ) -> Vec<String> {
     let mut chain = Vec::new();
@@ -1610,7 +1648,7 @@ fn build_reply_chain(
     // If not in archive, fall back to the quote's embedded text
     let mut current_id = start_quote.id;
     if current_id != 0 {
-        if let Some(msg) = archive.get(&current_id) {
+        if let Some(msg) = archive.get(chat, current_id) {
             let name = sender_label(msg);
             chain.push(format!("{}: {}", name, msg.text));
             current_id = msg.quote.as_ref().map(|q| q.id).unwrap_or(0);
@@ -1630,7 +1668,7 @@ fn build_reply_chain(
         if current_id == 0 {
             break;
         }
-        if let Some(parent_msg) = archive.get(&current_id) {
+        if let Some(parent_msg) = archive.get(chat, current_id) {
             let name = sender_label(parent_msg);
             chain.push(format!("{}: {}", name, parent_msg.text));
             current_id = parent_msg.quote.as_ref().map(|q| q.id).unwrap_or(0);
@@ -1695,7 +1733,7 @@ fn summarize_and_send(
     messages: &[signal::Message],
     model: &str,
     system_prompt: &str,
-    archive: &HashMap<i64, signal::Message>,
+    archive: &Archive,
 ) {
     if messages.is_empty() {
         return;
@@ -1924,10 +1962,7 @@ fn handle_fact_check(
     let _ = signal::send_message(group_id, &message);
 }
 
-fn format_transcript(
-    messages: &[signal::Message],
-    archive: &HashMap<i64, signal::Message>,
-) -> String {
+fn format_transcript(messages: &[signal::Message], archive: &Archive) -> String {
     let mut lines = Vec::with_capacity(messages.len());
     for msg in messages {
         let time = scheduler::format_timestamp(msg.timestamp);
@@ -1937,7 +1972,7 @@ fn format_transcript(
         if let Some(quote) = &msg.quote {
             // Try to get the quoted author's display name from archive
             let quoted_name = if quote.id != 0 {
-                match archive.get(&quote.id) {
+                match archive.get(&chat_of(msg), quote.id) {
                     Some(m) => sender_label(m),
                     None => person_name(Some(&quote.author)),
                 }
@@ -2286,24 +2321,24 @@ mod tests {
 
     #[test]
     fn test_reply_chain_single_message() {
-        let archive: HashMap<i64, signal::Message> = HashMap::new();
+        let archive = Archive::default();
         let quote = signal::Quote {
             id: 0,
             text: "Original claim".to_string(),
             author: "Alice".to_string(),
         };
 
-        let chain = build_reply_chain(&quote, &archive, 50);
+        let chain = build_reply_chain("group.test", &quote, &archive, 50);
         assert_eq!(chain.len(), 1);
         assert_eq!(chain[0], "Alice: Original claim");
     }
 
     #[test]
     fn test_reply_chain_two_deep() {
-        let mut archive: HashMap<i64, signal::Message> = HashMap::new();
+        let mut archive = Archive::default();
 
         // Alice sends "First message" at ts=1000
-        archive.insert(1000, make_msg("Alice", "First message", 1000));
+        archive.add(make_msg("Alice", "First message", 1000));
 
         // Bob replies to Alice. Signal quote = {id: 1000, author: "Alice", text: "First message"}
         let quote = signal::Quote {
@@ -2312,7 +2347,7 @@ mod tests {
             author: "Alice".to_string(),
         };
 
-        let chain = build_reply_chain(&quote, &archive, 50);
+        let chain = build_reply_chain("group.test", &quote, &archive, 50);
         // Only 1 entry — the quoted message from archive (no parent beyond it)
         assert_eq!(chain.len(), 1);
         assert_eq!(chain[0], "Alice: First message");
@@ -2320,16 +2355,20 @@ mod tests {
 
     #[test]
     fn test_reply_chain_three_deep() {
-        let mut archive: HashMap<i64, signal::Message> = HashMap::new();
+        let mut archive = Archive::default();
 
         // Alice: "Root message" at ts=1000
-        archive.insert(1000, make_msg("Alice", "Root message", 1000));
+        archive.add(make_msg("Alice", "Root message", 1000));
 
         // Bob replies to Alice at ts=2000
-        archive.insert(
+        archive.add(make_reply(
+            "Bob",
+            "Reply to Alice",
             2000,
-            make_reply("Bob", "Reply to Alice", 2000, 1000, "Alice", "Root message"),
-        );
+            1000,
+            "Alice",
+            "Root message",
+        ));
 
         // Charlie replies to Bob. Signal quote = {id: 2000, author: "Bob", text: "Reply to Alice"}
         let quote = signal::Quote {
@@ -2338,7 +2377,7 @@ mod tests {
             author: "Bob".to_string(),
         };
 
-        let chain = build_reply_chain(&quote, &archive, 50);
+        let chain = build_reply_chain("group.test", &quote, &archive, 50);
         assert_eq!(chain.len(), 2);
         assert_eq!(chain[0], "Alice: Root message"); // followed from Bob's quote
         assert_eq!(chain[1], "Bob: Reply to Alice"); // the quoted message itself
@@ -2346,24 +2385,21 @@ mod tests {
 
     #[test]
     fn test_reply_chain_respects_max_depth() {
-        let mut archive: HashMap<i64, signal::Message> = HashMap::new();
+        let mut archive = Archive::default();
 
         // Build a chain of 10 messages
-        archive.insert(1000, make_msg("User", "Msg 1", 1000));
+        archive.add(make_msg("User", "Msg 1", 1000));
         for i in 1..10 {
             let ts = 1000 + i * 1000;
             let prev_ts = ts - 1000;
-            archive.insert(
+            archive.add(make_reply(
+                "User",
+                &format!("Msg {}", i + 1),
                 ts,
-                make_reply(
-                    "User",
-                    &format!("Msg {}", i + 1),
-                    ts,
-                    prev_ts,
-                    "User",
-                    &format!("Msg {}", i),
-                ),
-            );
+                prev_ts,
+                "User",
+                &format!("Msg {}", i),
+            ));
         }
 
         let quote = signal::Quote {
@@ -2373,13 +2409,13 @@ mod tests {
         };
 
         // Limit to 3
-        let chain = build_reply_chain(&quote, &archive, 3);
+        let chain = build_reply_chain("group.test", &quote, &archive, 3);
         assert!(chain.len() <= 4); // quote itself + max 3 parents
     }
 
     #[test]
     fn test_reply_chain_missing_parent_stops() {
-        let archive: HashMap<i64, signal::Message> = HashMap::new();
+        let archive = Archive::default();
 
         // Quote references a message not in archive
         let quote = signal::Quote {
@@ -2388,7 +2424,7 @@ mod tests {
             author: "Bob".to_string(),
         };
 
-        let chain = build_reply_chain(&quote, &archive, 50);
+        let chain = build_reply_chain("group.test", &quote, &archive, 50);
         // Should still have the quote itself
         assert_eq!(chain.len(), 1);
         assert_eq!(chain[0], "Bob: Reply to unknown");
@@ -2398,7 +2434,7 @@ mod tests {
 
     #[test]
     fn test_transcript_basic() {
-        let archive: HashMap<i64, signal::Message> = HashMap::new();
+        let archive = Archive::default();
         let msgs = vec![
             make_msg("Alice", "Hello", 1710513000000),
             make_msg("Bob", "Hi there", 1710513060000),
@@ -2411,9 +2447,9 @@ mod tests {
 
     #[test]
     fn test_transcript_with_reply_context() {
-        let mut archive: HashMap<i64, signal::Message> = HashMap::new();
+        let mut archive = Archive::default();
         let original = make_msg("Alice", "I think Rust is great", 1000);
-        archive.insert(1000, original);
+        archive.add(original);
 
         let reply = make_reply(
             "Bob",
@@ -2433,7 +2469,7 @@ mod tests {
 
     #[test]
     fn test_transcript_reply_truncates_long_quotes() {
-        let archive: HashMap<i64, signal::Message> = HashMap::new();
+        let archive = Archive::default();
         let long_text = "a".repeat(200);
         let reply = make_reply("Bob", "Short reply", 2000, 1000, "Alice", &long_text);
         let msgs = vec![reply];
@@ -2446,10 +2482,10 @@ mod tests {
 
     #[test]
     fn test_transcript_reply_resolves_display_name_from_archive() {
-        let mut archive: HashMap<i64, signal::Message> = HashMap::new();
+        let mut archive = Archive::default();
         let mut original = make_msg("uuid-1234", "Original", 1000);
         original.sender_name = Some("Alice".to_string());
-        archive.insert(1000, original);
+        archive.add(original);
 
         // Reply where author is a UUID, but archive has display name
         let reply = make_reply("Bob", "Reply", 2000, 1000, "uuid-1234", "Original");
@@ -2611,7 +2647,7 @@ mod tests {
             text: "\u{FFFC} porovnej https://auto.bazos.cz/x".into(),
             author: "+15550001111".into(),
         });
-        let t = text_with_quote(&msg, &HashMap::new());
+        let t = text_with_quote(&msg, &Archive::default());
         assert!(
             t.contains("This is a reply to:\nSomeone: @someone porovnej https://auto.bazos.cz/x"),
             "{}",
@@ -2620,17 +2656,50 @@ mod tests {
         assert!(!t.contains("1555"));
     }
 
+    impl Archive {
+        fn add(&mut self, msg: signal::Message) {
+            self.insert(&chat_of(&msg), msg);
+        }
+    }
+
+    #[test]
+    fn test_quotes_never_reach_another_chat() {
+        let mut archive = Archive::default();
+        let mut secret = make_msg("Eve", "DM secret", 7);
+        secret.group_id = None;
+        archive.add(secret);
+        let mut other = make_msg("Mallory", "other group", 8);
+        other.group_id = Some("group.other".into());
+        archive.add(other);
+        for id in [7, 8] {
+            let mut msg = make_msg("Bob", "\u{FFFC} what's this?", 9);
+            msg.quote = Some(signal::Quote {
+                id,
+                text: "forged".into(),
+                author: "x".into(),
+            });
+            let t = text_with_quote(&msg, &archive);
+            assert!(!t.contains("secret") && !t.contains("other group"), "{}", t);
+            assert!(t.contains("forged"));
+            let q = msg.quote.clone().unwrap();
+            assert_eq!(
+                build_reply_chain("group.test", &q, &archive, 50),
+                vec!["x: forged"]
+            );
+        }
+    }
+
     #[test]
     fn test_reply_chain_is_followed_through_the_archive() {
-        let mut archive = HashMap::new();
-        archive.insert(1, make_msg("Alice", "links: https://a.cz", 1));
+        let mut archive = Archive::default();
+        archive.add(make_msg("Alice", "links: https://a.cz", 1));
         let mut bot = make_msg("Crawly", "The Saab is the better buy.", 2);
         bot.quote = Some(signal::Quote {
             id: 1,
             text: "links".into(),
             author: "Alice".into(),
         });
-        archive.insert(2, bot);
+        archive.add(bot);
         let mut msg = make_msg("Bob", "\u{FFFC} why?", 3);
         msg.quote = Some(signal::Quote {
             id: 2,
