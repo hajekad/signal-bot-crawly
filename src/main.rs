@@ -255,7 +255,8 @@ fn main() {
                         Command::Unknown if has_files && viewed.is_empty() => {}
                         Command::Unknown => {
                             if cards.persona(&group_id) != 0 {
-                                let line = format!("{}: {}", user_name, display_text(&msg));
+                                let line =
+                                    format!("{}: {}", user_name, text_with_quote(&msg, &archive));
                                 push_user_line(
                                     roleplay.entry(group_id.clone()).or_default(),
                                     &line,
@@ -307,7 +308,7 @@ fn main() {
                 match cmd {
                     Command::Unknown => {
                         // Not a command — treat as LLM chat
-                        dm_chats.push((sender, text, msg));
+                        dm_chats.push((sender, text_with_quote(&msg, &archive), msg));
                     }
                     _ => {
                         // It's a command — route it, reply to sender
@@ -741,7 +742,7 @@ fn main() {
                     "Recent messages in the group:\n{}\n\n{} says to you: {}",
                     context,
                     name,
-                    display_text(&msg)
+                    text_with_quote(&msg, &archive)
                 );
                 let known = people.get(&group_id).map(|p| p.as_slice()).unwrap_or(&[]);
                 let reply = match cards.active(&group_id) {
@@ -1076,6 +1077,26 @@ fn display_text(msg: &signal::Message) -> String {
         }
     }
     out.trim().to_string()
+}
+
+/// The message's text, plus the message it replies to when that's quoted. A reply is how people
+/// point the bot at something older, even from before its last restart.
+fn text_with_quote(msg: &signal::Message, archive: &HashMap<i64, signal::Message>) -> String {
+    let text = display_text(msg);
+    let Some(q) = &msg.quote else {
+        return text;
+    };
+    let author = archive
+        .get(&q.id)
+        .map(sender_label)
+        .unwrap_or_else(|| person_name(Some(&q.author)));
+    let quoted: String = q.text.chars().take(4000).collect();
+    format!(
+        "{}\n(This is a reply to {}'s message: \"{}\")",
+        text,
+        author,
+        quoted.replace('\u{FFFC}', "@someone")
+    )
 }
 
 /// Remembers the sender and everyone tagged in a group message (except the bot).
@@ -2549,6 +2570,19 @@ mod tests {
             search_prompt: "search".to_string(),
             fact_check_prompt: "fact_check".to_string(),
         }
+    }
+
+    #[test]
+    fn test_reply_carries_the_quoted_message() {
+        let mut msg = make_msg("Adam", "\u{FFFC} odpověz", 5);
+        msg.quote = Some(signal::Quote {
+            id: 1,
+            text: "\u{FFFC} porovnej https://auto.bazos.cz/x".into(),
+            author: "+15550001111".into(),
+        });
+        let t = text_with_quote(&msg, &HashMap::new());
+        assert!(t.contains("reply to Someone's message"), "{}", t);
+        assert!(t.contains("porovnej https://auto.bazos.cz/x") && !t.contains("1555"));
     }
 
     #[test]
