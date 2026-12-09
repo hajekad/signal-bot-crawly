@@ -22,6 +22,8 @@ const MAX_ROUNDS: usize = 8;
 const MAX_RESULT_CHARS: usize = 16000;
 /// Images per answer, retries included.
 const MAX_IMAGES_PER_ANSWER: u32 = 3;
+/// Web searches per answer: past this the model has to work with what it found.
+const MAX_SEARCHES_PER_ANSWER: u32 = 6;
 
 /// Where the agent's services are; set once at startup.
 #[derive(Clone)]
@@ -56,6 +58,7 @@ static LAST_IMAGE: Mutex<Option<ImagesByChat>> = Mutex::new(None);
 
 thread_local! {
     static IMAGES_THIS_ANSWER: Cell<u32> = const { Cell::new(0) };
+    static SEARCHES_THIS_ANSWER: Cell<u32> = const { Cell::new(0) };
 }
 
 fn remember_image(chat: &str, png: &[u8], request: &str) {
@@ -208,7 +211,8 @@ fn build() -> Registry {
     reg.add(
         "web_search",
         "Search the web for current information: news, prices, weather, facts you are unsure of. \
-         Returns result snippets with links.",
+         Returns short result snippets with links; it can't open a page, so when the snippets \
+         don't have it, don't keep searching the same thing: answer with what you have.",
         json!({"type": "object", "properties": {"query": {"type": "string", "description": "The search query"}}, "required": ["query"]}),
         Route::WebSearch,
     );
@@ -432,9 +436,17 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
     signal::typing(to, false);
     let text = match route {
         Route::WebSearch => {
-            let query = args["query"].as_str().unwrap_or("");
-            webui::web_search(&s.webui_host, s.webui_port, &s.webui_api_key, query)
-                .unwrap_or_else(|e| format!("Search failed: {}", e))
+            let done = SEARCHES_THIS_ANSWER.with(|n| n.get());
+            if done >= MAX_SEARCHES_PER_ANSWER {
+                "Enough searching for this answer: write it now from what you found, and say \
+                 plainly what you couldn't find out."
+                    .to_string()
+            } else {
+                SEARCHES_THIS_ANSWER.with(|n| n.set(done + 1));
+                let query = args["query"].as_str().unwrap_or("");
+                webui::web_search(&s.webui_host, s.webui_port, &s.webui_api_key, query)
+                    .unwrap_or_else(|e| format!("Search failed: {}", e))
+            }
         }
         Route::GenerateImage => {
             let made = IMAGES_THIS_ANSWER.with(|n| n.get());
@@ -850,9 +862,13 @@ pub fn complete(
         ),
     }
     IMAGES_THIS_ANSWER.with(|n| n.set(0));
+    SEARCHES_THIS_ANSWER.with(|n| n.set(0));
     let session = session_id(&s.session_key, to);
-    for round in 0..MAX_ROUNDS {
-        let offer = round + 1 < MAX_ROUNDS;
+    // Once the tools are taken away (rounds used up, or an empty answer), the model gets one
+    // plain request to answer from what it has
+    let mut must_answer = false;
+    for round in 0..=MAX_ROUNDS {
+        let offer = round + 1 < MAX_ROUNDS && !must_answer;
         let message = webui::complete_message(
             &s.webui_host,
             s.webui_port,
@@ -867,12 +883,22 @@ pub fn complete(
             .as_array()
             .cloned()
             .unwrap_or_default();
-        if calls.is_empty() {
-            return message["content"]
-                .as_str()
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty())
-                .ok_or_else(|| "The model returned an empty answer".to_string());
+        let text = message["content"]
+            .as_str()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        if calls.is_empty() || !offer {
+            if let Some(text) = text {
+                return Ok(text);
+            }
+            if must_answer {
+                break;
+            }
+            must_answer = true;
+            convo.push(json!({"role": "user", "content":
+                "(No more tools now. Write your reply to them from what you already have, in \
+                 plain text, and say plainly what you couldn't find out.)"}));
+            continue;
         }
         convo.push(
             json!({"role": "assistant", "content": message["content"].as_str().unwrap_or(""),
@@ -885,7 +911,7 @@ pub fn complete(
             convo.push(json!({"role": "tool", "tool_call_id": call["id"], "content": result}));
         }
     }
-    Err("The model kept calling tools without answering".to_string())
+    Err("The model returned an empty answer".to_string())
 }
 
 #[cfg(test)]

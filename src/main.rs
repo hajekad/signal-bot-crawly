@@ -772,7 +772,14 @@ fn main() {
                     Ok(reply) => {
                         let _ = signal::send_message_tagging(&send_id, &reply, known);
                     }
-                    Err(e) => eprintln!("Tag reply failed: {}", e),
+                    Err(e) => {
+                        // Spoken to: never stay silent
+                        eprintln!("Tag reply failed: {}", e);
+                        let _ = signal::send_message(
+                            &send_id,
+                            "Sorry, I couldn't put an answer together just now. Try asking again?",
+                        );
+                    }
                 }
                 store.entry(group_id).or_default().push(msg);
             }
@@ -873,7 +880,15 @@ fn main() {
                             let _ = signal::send_message_tagging(send_id, &response, known);
                         }
                         Ok(None) => {} // Silent — good
-                        Err(e) => eprintln!("Stay mode error: {}", e),
+                        Err(e) => {
+                            eprintln!("Stay mode error: {}", e);
+                            if addressed {
+                                let _ = signal::send_message(
+                                    send_id_for(&groups, &group_id),
+                                    "Sorry, I couldn't put an answer together just now. Try asking again?",
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1593,6 +1608,10 @@ fn strip_command_prefix(lower: &str, original: &str, prefix: &str) -> Option<Str
 /// Fire a typing indicator (fire-and-forget — failures are logged but never block).
 fn send_typing(_config: &config::Config, recipient: &str) {
     signal::typing(recipient, false);
+}
+
+fn send_id_for<'a>(groups: &'a [signal::Group], id: &'a str) -> &'a str {
+    find_group(groups, id).map(|g| g.id.as_str()).unwrap_or(id)
 }
 
 fn find_group<'a>(groups: &'a [signal::Group], msg_group_id: &str) -> Option<&'a signal::Group> {
