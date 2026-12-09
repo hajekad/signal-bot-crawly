@@ -76,6 +76,7 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 | `http.rs` | Hand-written HTTP/1.1 client with chunked transfer encoding, Bearer auth, retry logic |
 | `agent.rs` | Tools for the model (web search, art-directed images, Open WebUI skills, MCP tools) and the tool loop |
 | `mcp.rs` | MCP client: Streamable HTTP (HTTPS via ureq/rustls) and stdio; parses Open WebUI connections and `mcpServers` JSON |
+| `web.rs` | `read_page` tool: public-only fetch (no loopback/private, per-hop redirect checks), HTML to text with JSON-LD |
 | `json.rs` | Key-extractor scanner still used for some Open WebUI responses (everything else uses `serde_json`) |
 | `scheduler.rs` | Cron-like scheduling with calendar math (leap years, month lengths, UTC) |
 | `crypto.rs` | XChaCha20-Poly1305 sealing with HKDF-SHA256 keys; legacy ChaCha20 reader for migration |

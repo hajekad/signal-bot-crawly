@@ -88,6 +88,7 @@ struct ImageModel {
 
 enum Route {
     WebSearch,
+    ReadPage,
     GenerateImage,
     ViewImage,
     SetProfilePicture,
@@ -211,10 +212,18 @@ fn build() -> Registry {
     reg.add(
         "web_search",
         "Search the web for current information: news, prices, weather, facts you are unsure of. \
-         Returns short result snippets with links; it can't open a page, so when the snippets \
-         don't have it, don't keep searching the same thing: answer with what you have.",
+         Returns short result snippets with links. To get the details, open the best links with \
+         read_page instead of searching the same thing again.",
         json!({"type": "object", "properties": {"query": {"type": "string", "description": "The search query"}}, "required": ["query"]}),
         Route::WebSearch,
+    );
+    reg.add(
+        "read_page",
+        "Open a web page and read its text: a search result, a link someone sent (listings, \
+         articles, docs), anything public. Returns the title, description, structured data \
+         (prices, specs) and the page text. Some sites block automated visitors; then say so.",
+        json!({"type": "object", "properties": {"url": {"type": "string", "description": "The full http(s) link"}}, "required": ["url"]}),
+        Route::ReadPage,
     );
     reg.add(
         "generate_image",
@@ -446,6 +455,13 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                 let query = args["query"].as_str().unwrap_or("");
                 webui::web_search(&s.webui_host, s.webui_port, &s.webui_api_key, query)
                     .unwrap_or_else(|e| format!("Search failed: {}", e))
+            }
+        }
+        Route::ReadPage => {
+            let url = args["url"].as_str().unwrap_or("");
+            match crate::web::read_page(url) {
+                Ok(text) => text,
+                Err(e) => format!("Couldn't read that page: {}.", e),
             }
         }
         Route::GenerateImage => {

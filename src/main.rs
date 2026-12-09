@@ -11,6 +11,7 @@ mod scheduler;
 mod signal;
 mod store;
 mod tavern;
+mod web;
 mod webui;
 
 use std::collections::HashMap;

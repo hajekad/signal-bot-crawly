@@ -77,7 +77,10 @@ In conversation (DMs, tagging the bot, stay mode, personas) the model has tools 
 when to use them: ask "what's the weather in Prague" or "send me a picture of…" and it searches
 or draws by itself.
 
-- **Web search** through Open WebUI's SearXNG.
+- **Web search** through Open WebUI's SearXNG, and **reading pages**: the model opens the best
+  results (or links people send, like listings) and reads the text, title and structured data
+  such as prices. Only public http(s) addresses; redirects are checked on every hop. Route the
+  bot's outbound traffic through a VPN, so sites never see your server's IP.
 - **Images**: the model acts as art director. It picks the image model, writes a positive and a
   negative prompt in that model's style, picks portrait or landscape, and the picture arrives in
   the chat. A vision model (`VISION_MODEL`, Kimi K3.1 Pro by default) then looks at the result
@@ -314,6 +317,7 @@ signal-bot-crawly/
 │   ├── signal.rs           # Envelope parsing, sends, text styles, groups
 │   ├── agent.rs            # Tools for the model (search, images, skills, MCP) and the tool loop
 │   ├── mcp.rs              # MCP client: Streamable HTTP and stdio
+│   ├── web.rs              # Reading web pages: public-only fetch, HTML to text
 │   ├── webui.rs            # Open WebUI client (chat, search, image gen, model listing)
 │   ├── scheduler.rs        # Cron-like scheduling with UTC date math
 │   ├── crypto.rs           # XChaCha20-Poly1305 sealing (+ legacy ChaCha20 reader)
