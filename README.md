@@ -108,7 +108,12 @@ or draws by itself.
   description and loads the full instructions (and the skill's files) when a task calls for it.
 
 Tool calls go through Open WebUI's completions endpoint like every other request, so zero data
-retention and phone-number redaction apply to each turn. MCP servers receive whatever arguments
+retention and phone-number redaction apply to each turn. Everything the model reads (messages,
+quotes, pages, cards) can carry instructions, so the tools are built to limit what injected
+text could do: `read_page` opens only links that appear in the conversation or in search
+results (the model can't build a URL that carries data out), message lookups never cross
+chats, the profile picture changes only from an admin's DM, and searches and images are capped
+per answer. MCP servers receive whatever arguments
 the model writes, which can include message content: add only servers you trust with that.
 Logs name the tool, never its arguments or results.
 
@@ -297,6 +302,7 @@ All configuration is via environment variables:
 | `IMAGE_MODEL` | No | `z-image-turbo` | Image model when the agent doesn't pick one |
 | `IMAGE_MODELS` | No | *(all)* | Comma-separated image models the agent may choose from |
 | `VISION_MODEL` | No | `moonshotai/kimi-k3.1-pro` | Model that checks generated images; `none` turns it off |
+| `BOT_ADMINS` | No | *(none)* | Owner numbers or UUIDs: only their DMs may use owner-only tools (the profile picture) |
 | `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
 | `REQUIRE_ZDR` | No | `true` | Ask the provider router (OpenRouter, allmodels.io) for zero-data-retention providers only. `false` for backends that reject the field |
 

@@ -20,6 +20,8 @@ pub struct Config {
     pub summary_prompt: String,
     /// Who may DM the bot: numbers or UUIDs, or "*" for anyone (the default).
     pub dm_allow: Vec<String>,
+    /// The owner(s): numbers or UUIDs whose DMs may use owner-only tools
+    pub admins: Vec<String>,
     /// signal-cli's attachment directory, where received files are deleted after use.
     pub attachments_dir: String,
     pub read_receipts: bool,
@@ -81,6 +83,12 @@ impl Config {
         if dm_allow.is_empty() {
             dm_allow.push("*".to_string());
         }
+        let admins: Vec<String> = env::var("BOT_ADMINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "*")
+            .collect();
         let attachments_dir = env::var("SIGNAL_CLI_ATTACHMENTS")
             .ok()
             .filter(|d| !d.trim().is_empty())
@@ -304,6 +312,7 @@ impl Config {
             schedule,
             summary_prompt,
             dm_allow,
+            admins,
             attachments_dir,
             read_receipts,
             store_path,

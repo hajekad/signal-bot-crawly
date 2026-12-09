@@ -47,6 +47,53 @@ pub struct Settings {
     pub attachments_dir: String,
     /// Keys the per-chat session ids, so they reveal nothing about the chat
     pub session_key: String,
+    /// Numbers or UUIDs whose DMs may use owner-only tools (the profile picture)
+    pub admins: Vec<String>,
+}
+
+/// Owner DM keys learned at runtime: a DM is keyed by the number when Signal shares it, while
+/// BOT_ADMINS may list only the UUID.
+static LEARNED_ADMINS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// A DM from `sender` (with `uuid`): if the UUID is an admin's, its number counts too.
+pub fn note_dm_sender(sender: &str, uuid: Option<&str>) {
+    let s = settings();
+    let is_admin = |id: &str| s.admins.iter().any(|a| a.eq_ignore_ascii_case(id));
+    if !is_admin(sender) && uuid.is_some_and(is_admin) {
+        let mut learned = LEARNED_ADMINS.write().unwrap_or_else(|e| e.into_inner());
+        if !learned.iter().any(|l| l == sender) {
+            learned.push(sender.to_string());
+        }
+    }
+}
+
+fn is_admin_chat(s: &Settings, to: &str) -> bool {
+    s.admins.iter().any(|a| a.eq_ignore_ascii_case(to))
+        || LEARNED_ADMINS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|a| a == to)
+}
+
+/// Tools only the owner may use, in a DM.
+const ADMIN_TOOLS: [&str; 1] = ["set_profile_picture"];
+
+/// The http(s) links in `text`, without trailing punctuation.
+fn links_in(text: &str) -> Vec<String> {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r#"https?://[^\s<>"'`\]\[)(]+"#).unwrap());
+    re.find_iter(text)
+        .map(|m| {
+            m.as_str()
+                .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+                .to_string()
+        })
+        .collect()
+}
+
+fn allow_links(text: &str) {
+    OPENABLE.with(|set| set.borrow_mut().extend(links_in(text)));
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
@@ -57,6 +104,11 @@ type ImagesByChat = HashMap<String, (Vec<u8>, String)>;
 static LAST_IMAGE: Mutex<Option<ImagesByChat>> = Mutex::new(None);
 
 thread_local! {
+    /// Links read_page may open in this answer: those in the conversation and in tool results.
+    /// The model can't build new URLs, so text it reads can't make it send data anywhere.
+    static OPENABLE: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    /// Whether this answer goes to an admin's DM (owner-only tools)
+    static ADMIN_CHAT: Cell<bool> = const { Cell::new(false) };
     static IMAGES_THIS_ANSWER: Cell<u32> = const { Cell::new(0) };
     static SEARCHES_THIS_ANSWER: Cell<u32> = const { Cell::new(0) };
 }
@@ -458,10 +510,17 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
             }
         }
         Route::ReadPage => {
-            let url = args["url"].as_str().unwrap_or("");
-            match crate::web::read_page(url) {
-                Ok(text) => text,
-                Err(e) => format!("Couldn't read that page: {}.", e),
+            let url = args["url"].as_str().unwrap_or("").trim();
+            let url = url.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            if !OPENABLE.with(|set| set.borrow().contains(url)) {
+                "You can only open links that appear in this conversation or in search results, \
+                 exactly as written there."
+                    .to_string()
+            } else {
+                match crate::web::read_page(url) {
+                    Ok(text) => text,
+                    Err(e) => format!("Couldn't read that page: {}.", e),
+                }
             }
         }
         Route::GenerateImage => {
@@ -502,6 +561,9 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
             }
             None => "There's no image in this chat since the last restart.".to_string(),
         },
+        Route::SetProfilePicture if !ADMIN_CHAT.with(|a| a.get()) => {
+            "Only the bot's owner can change its profile picture, in a direct message.".to_string()
+        }
         Route::SetProfilePicture => match last_image(to) {
             Some((png, _)) => set_profile_picture(s, &png),
             None => "There's no image in this chat yet: generate one first.".to_string(),
@@ -879,6 +941,21 @@ pub fn complete(
     }
     IMAGES_THIS_ANSWER.with(|n| n.set(0));
     SEARCHES_THIS_ANSWER.with(|n| n.set(0));
+    OPENABLE.with(|set| set.borrow_mut().clear());
+    for m in messages.iter().filter(|m| m.role != "system") {
+        allow_links(&m.content);
+    }
+    let admin = is_admin_chat(s, to);
+    ADMIN_CHAT.with(|a| a.set(admin));
+    let tools: Vec<Value> = tools
+        .into_iter()
+        .filter(|t| {
+            admin
+                || !ADMIN_TOOLS
+                    .iter()
+                    .any(|n| t["function"]["name"].as_str() == Some(n))
+        })
+        .collect();
     let session = session_id(&s.session_key, to);
     // Once the tools are taken away (rounds used up, or an empty answer), the model gets one
     // plain request to answer from what it has
@@ -924,6 +1001,7 @@ pub fn complete(
             let name = call["function"]["name"].as_str().unwrap_or("");
             let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
             let result = execute(name, arguments, to);
+            allow_links(&result);
             convo.push(json!({"role": "tool", "tool_call_id": call["id"], "content": result}));
         }
     }
@@ -933,6 +1011,14 @@ pub fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_links_in_text() {
+        assert_eq!(
+            links_in("see https://auto.bazos.cz/inzerat/1.php, and (https://a.de/x?y=1)."),
+            vec!["https://auto.bazos.cz/inzerat/1.php", "https://a.de/x?y=1"]
+        );
+    }
 
     #[test]
     fn test_session_ids_are_stable_opaque_and_keyed() {

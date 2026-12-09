@@ -79,6 +79,7 @@ fn main() {
         vision_model: config.vision_model.clone(),
         attachments_dir: config.attachments_dir.clone(),
         session_key: config.state_key.clone(),
+        admins: config.admins.clone(),
     });
 
     // A missing socket on a cold boot exits here; the service manager restarts us.
@@ -292,6 +293,7 @@ fn main() {
                     continue;
                 }
                 acknowledge(&config, &msg);
+                agent::note_dm_sender(&sender, msg.sender_uuid.as_deref());
                 if !images.is_empty() {
                     let viewed = handle_files(&config, &mut cards, &sender, &images, false, &msg);
                     // The caption of a card upload only counts if it's a command
@@ -2621,6 +2623,7 @@ mod tests {
             bot_name: "TestBot".to_string(),
             schedule: config::Schedule::Weekly,
             dm_allow: vec!["*".to_string()],
+            admins: Vec::new(),
             attachments_dir: "/nonexistent".to_string(),
             read_receipts: true,
             store_path: "/nonexistent/state.enc".to_string(),
