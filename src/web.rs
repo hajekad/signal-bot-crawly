@@ -1,6 +1,11 @@
 //! Reading a web page for the model: fetch it (public addresses only, redirects checked hop by
 //! hop) and boil the HTML down to readable text, keeping the title, description and any
 //! JSON-LD data (where listings and shops put prices and specs).
+//!
+//! The public-address rule is enforced in the resolver the HTTP client connects with
+//! (`PublicOnly`), so the addresses checked are exactly the ones connected to: a name that
+//! answers with a public address for one lookup and loopback for the next (DNS rebinding)
+//! can't slip through.
 
 use regex::Regex;
 use std::io::Read;
@@ -16,13 +21,19 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/201001
 
 /// The readable text of `url`, or why it couldn't be read.
 pub fn read_page(url: &str) -> Result<String, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(25)))
         .max_redirects(0)
         .http_status_as_error(false)
         .user_agent(USER_AGENT)
-        .build()
-        .into();
+        // A proxy would be resolved instead of the target, bypassing the resolver's check
+        .proxy(None)
+        .build();
+    let agent = ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PublicOnly,
+    );
     let mut current = url.trim().to_string();
     for _ in 0..=MAX_REDIRECTS {
         check_public(&current)?;
@@ -94,8 +105,34 @@ pub fn read_page(url: &str) -> Result<String, String> {
     Err("too many redirects".to_string())
 }
 
+/// The system resolver, keeping only public addresses; with none left the host "doesn't
+/// exist". This is the lookup the connection uses, so the check can't be raced.
+#[derive(Debug)]
+struct PublicOnly;
+
+impl ureq::unversioned::resolver::Resolver for PublicOnly {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let all = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
+        let mut public = self.empty();
+        for addr in all.iter().filter(|a| is_public(&a.ip())) {
+            public.push(*addr);
+        }
+        if public.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(public)
+    }
+}
+
 /// Only http(s) to public addresses: the model must not reach the bot's own services on
-/// loopback or the private network through this.
+/// loopback or the private network through this. A first check for a clear error message;
+/// `PublicOnly` is what actually enforces it.
 fn check_public(url: &str) -> Result<(), String> {
     let rest = url
         .strip_prefix("https://")
@@ -147,17 +184,44 @@ fn is_public(ip: &IpAddr) -> bool {
                 || v4.is_documentation()
                 || o[0] == 0
                 || (o[0] == 100 && (64..128).contains(&o[1])) // CGNAT, incl. Mullvad's 10.64/100.64
-                || o[0] >= 224)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 6to4 relay anycast
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmarking
+                || o[0] >= 224) // multicast and reserved
         }
         IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let embedded = |hi: u16, lo: u16| {
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    (hi >> 8) as u8,
+                    hi as u8,
+                    (lo >> 8) as u8,
+                    lo as u8,
+                ))
+            };
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public(&IpAddr::V4(v4));
             }
-            let s = v6.segments();
+            // IPv4-compatible (::a.b.c.d, deprecated)
+            if s[..6].iter().all(|&x| x == 0) {
+                return is_public(&embedded(s[6], s[7]));
+            }
+            // NAT64: 64:ff9b::/96 and the local-use 64:ff9b:1::/48 reach the embedded IPv4
+            if s[0] == 0x64 && s[1] == 0xff9b {
+                return s[2..6].iter().all(|&x| x == 0) && is_public(&embedded(s[6], s[7]));
+            }
+            // 6to4: 2002:aabb:ccdd::/48 reaches aa.bb.cc.dd
+            if s[0] == 0x2002 {
+                return is_public(&embedded(s[1], s[2]));
+            }
             !(v6.is_loopback()
                 || v6.is_unspecified()
+                || (s[0] == 0x2001 && s[1] == 0) // Teredo: tunnels to an IPv4 endpoint
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                || (s[0] == 0x0100 && s[1..4].iter().all(|&x| x == 0)) // discard-only
                 || (s[0] & 0xfe00) == 0xfc00 // unique local
                 || (s[0] & 0xffc0) == 0xfe80 // link local
+                || (s[0] & 0xffc0) == 0xfec0 // site local (deprecated)
                 || (s[0] & 0xff00) == 0xff00) // multicast
         }
     }
@@ -341,7 +405,32 @@ mod tests {
             assert!(check_public(bad).is_err(), "{} should be refused", bad);
         }
         assert!(is_public(&"1.1.1.1".parse().unwrap()));
-        assert!(!is_public(&"::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_public(&"2606:4700:4700::1111".parse().unwrap()));
+        for bad in [
+            "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::7f00:1",     // NAT64 → 127.0.0.1
+            "64:ff9b::a40:1",      // NAT64 → 10.64.0.1 (Mullvad)
+            "64:ff9b:1::a00:1",    // local-use NAT64
+            "2002:7f00:1::1",      // 6to4 → 127.0.0.1
+            "2002:c0a8:101::1",    // 6to4 → 192.168.1.1
+            "2001:0:4136:e378::1", // Teredo
+            "2001:db8::1",
+            "fd00::1",
+            "fe80::1",
+            "198.18.0.1",
+            "192.0.0.8",
+        ] {
+            assert!(
+                !is_public(&bad.parse().unwrap()),
+                "{} must not count as public",
+                bad
+            );
+        }
+        assert!(
+            is_public(&"64:ff9b::808:808".parse().unwrap()),
+            "NAT64 to 8.8.8.8 is public"
+        );
     }
 
     #[test]
@@ -350,6 +439,35 @@ mod tests {
         assert_eq!(join_url("https://a.cz/x/y", "c"), "https://a.cz/x/c");
         assert_eq!(join_url("https://a.cz/x", "//b.de/q"), "https://b.de/q");
         assert_eq!(join_url("https://a.cz", "https://c.at/"), "https://c.at/");
+    }
+}
+
+#[cfg(test)]
+mod rebinding {
+    use ureq::unversioned::resolver::Resolver;
+
+    /// The resolver the connection uses drops private answers itself, so a name that resolves
+    /// to loopback is refused even if an earlier check had seen something else.
+    #[test]
+    fn test_resolver_refuses_private_answers() {
+        let agent = ureq::Agent::config_builder().build();
+        let uri: ureq::http::Uri = "http://localhost:3000/api".parse().unwrap();
+        let err = super::PublicOnly
+            .resolve(
+                &uri,
+                &agent,
+                ureq::unversioned::transport::NextTimeout::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::HostNotFound), "{:?}", err);
+        let uri: ureq::http::Uri = "http://127.0.0.1/".parse().unwrap();
+        assert!(super::PublicOnly
+            .resolve(
+                &uri,
+                &agent,
+                ureq::unversioned::transport::NextTimeout::default()
+            )
+            .is_err());
     }
 }
 
