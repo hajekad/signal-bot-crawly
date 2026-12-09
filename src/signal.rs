@@ -23,7 +23,7 @@ pub struct Quote {
 }
 
 /// A message someone sent: text, files, or both.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Message {
     /// Phone number when Signal shares it, otherwise the sender's UUID.
     pub sender: String,

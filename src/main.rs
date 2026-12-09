@@ -736,13 +736,15 @@ fn main() {
                 }
                 send_typing(&config, &send_id);
                 let model = group_models.get(&group_id).unwrap_or(config.model.as_str());
-                let context = recent_context(store.get(&group_id), 20);
+                let (candidates, context) = recent_context(store.get(&group_id), 20);
+                let candidates = candidates.to_vec();
                 let name = sender_label(&msg);
                 let user_message = format!(
-                    "Recent messages in the group:\n{}\n\n{} says to you: {}",
+                    "Recent messages in the group:\n{}\n\n{} says to you: {}\n\n{}",
                     context,
                     name,
-                    text_with_quote(&msg, &archive)
+                    text_with_quote(&msg, &archive),
+                    REPLY_TARGET_HINT
                 );
                 let known = people.get(&group_id).map(|p| p.as_slice()).unwrap_or(&[]);
                 let reply = match cards.active(&group_id) {
@@ -772,7 +774,13 @@ fn main() {
                 };
                 match reply {
                     Ok(reply) => {
-                        let _ = signal::send_reply_tagging(&send_id, &reply, known, &msg);
+                        let (target, reply) = reply_target(&reply, &candidates);
+                        let _ = signal::send_reply_tagging(
+                            &send_id,
+                            reply,
+                            known,
+                            target.unwrap_or(&msg),
+                        );
                     }
                     Err(e) => {
                         // Spoken to: never stay silent
@@ -810,23 +818,21 @@ fn main() {
                     continue;
                 }
                 session.processed = stored.len();
-                let latest = fresh.last().cloned();
+                let fresh_msgs = fresh.to_vec();
 
                 let addressed = tagged_in.contains(&group_id)
                     || (!bot_name_lower.is_empty()
                         && fresh
                             .iter()
                             .any(|m| m.text.to_lowercase().contains(&bot_name_lower)));
-                let recent = fresh
-                    .iter()
-                    .map(|m| {
-                        let name = sender_label(m);
-                        format!("{}: {}", name, display_text(m))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let recent = numbered_lines(fresh);
                 let known = people.get(&group_id).map(|p| p.as_slice()).unwrap_or(&[]);
-                let recent = format!("{}\n\n{}", recent, tagging_hint(known));
+                let recent = format!(
+                    "{}\n\n{}\n{}",
+                    recent,
+                    tagging_hint(known),
+                    REPLY_TARGET_HINT
+                );
                 let persona = cards.active(&group_id);
                 let system_prompt = match &persona {
                     Some(card) => {
@@ -868,20 +874,22 @@ fn main() {
                         Some(&group_id),
                     ) {
                         Ok(Some(response)) => {
+                            let (target, response) = reply_target(&response, &fresh_msgs);
+                            let target = target.or(fresh_msgs.last());
                             let response = match &persona {
                                 Some(card) => {
-                                    let reply = card.clean_reply(&response);
+                                    let reply = card.clean_reply(response);
                                     let log = roleplay.entry(group_id.clone()).or_default();
                                     log.push(memory::ChatMessage::new("assistant", &reply));
                                     memory::trim_history(log);
                                     reply
                                 }
-                                None => response,
+                                None => response.to_string(),
                             };
                             let group = find_group(&groups, &group_id);
                             let send_id = group.map(|g| g.id.as_str()).unwrap_or(group_id.as_str());
                             // Swipe-reply to the message that prompted it, as in a tag reply
-                            let _ = match &latest {
+                            let _ = match target {
                                 Some(m) => signal::send_reply_tagging(send_id, &response, known, m),
                                 None => signal::send_message_tagging(send_id, &response, known),
                             };
@@ -1209,24 +1217,56 @@ fn tagging_hint(known: &[(String, String)]) -> String {
     )
 }
 
-/// The last `n` stored group messages as "name: text" lines.
-fn recent_context(stored: Option<&Vec<signal::Message>>, n: usize) -> String {
-    let Some(msgs) = stored else {
-        return "(none)".to_string();
-    };
-    let start = msgs.len().saturating_sub(n);
-    let lines: Vec<String> = msgs[start..]
-        .iter()
-        .map(|m| {
-            let name = sender_label(m);
-            format!("{}: {}", name, display_text(m))
-        })
-        .collect();
-    if lines.is_empty() {
-        "(none)".to_string()
+/// The last `n` stored group messages, as the slice and as numbered "#N name: text" lines
+/// the model can pick a message to reply to from.
+fn recent_context(stored: Option<&Vec<signal::Message>>, n: usize) -> (&[signal::Message], String) {
+    let msgs = stored.map(|v| v.as_slice()).unwrap_or(&[]);
+    let window = &msgs[msgs.len().saturating_sub(n)..];
+    if window.is_empty() {
+        (window, "(none)".to_string())
     } else {
-        lines.join("\n")
+        (window, numbered_lines(window))
     }
+}
+
+fn numbered_lines(msgs: &[signal::Message]) -> String {
+    msgs.iter()
+        .enumerate()
+        .map(|(i, m)| format!("#{} {}: {}", i + 1, sender_label(m), display_text(m)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const REPLY_TARGET_HINT: &str =
+    "Your message goes out as a swipe-reply. By default it replies to the \
+     message you're answering; to reply to a different one, start your message with [reply #N], \
+     N being the number shown before that message.";
+
+/// Splits a leading `[reply #N]` off the model's answer: the message it picked (from the
+/// numbered `candidates`) and the text without the marker. A marker is always removed, so a
+/// bad number can't leak into the chat.
+fn reply_target<'a>(
+    text: &'a str,
+    candidates: &'a [signal::Message],
+) -> (Option<&'a signal::Message>, &'a str) {
+    let t = text.trim_start();
+    let Some(rest) = t
+        .strip_prefix("[reply #")
+        .or_else(|| t.strip_prefix("[reply "))
+    else {
+        return (None, text);
+    };
+    let Some(end) = rest.find(']') else {
+        return (None, text);
+    };
+    let pick = rest[..end]
+        .trim()
+        .trim_start_matches('#')
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| candidates.get(i));
+    (pick, rest[end + 1..].trim_start())
 }
 
 fn group_reply_prompt(bot_name: &str, known: &[(String, String)]) -> String {
@@ -1997,6 +2037,39 @@ fn format_transcript(messages: &[signal::Message], archive: &Archive) -> String 
         }
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod reply_target_tests {
+    use super::reply_target;
+
+    fn msg(ts: i64) -> crate::signal::Message {
+        crate::signal::Message {
+            timestamp: ts,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_model_picks_the_message_to_reply_to() {
+        let c = [msg(1), msg(2), msg(3)];
+        let (t, text) = reply_target("[reply #2] good point", &c);
+        assert_eq!(t.map(|m| m.timestamp), Some(2));
+        assert_eq!(text, "good point");
+        let (t, text) = reply_target("  [reply 3]hi", &c);
+        assert_eq!(t.map(|m| m.timestamp), Some(3));
+        assert_eq!(text, "hi");
+        // Out of range or garbage: the default target, marker still gone
+        for bad in ["[reply #9] x", "[reply #0] x", "[reply #a] x"] {
+            let (t, text) = reply_target(bad, &c);
+            assert!(t.is_none());
+            assert_eq!(text, "x");
+        }
+        assert_eq!(
+            reply_target("no marker [reply #1]", &c).1,
+            "no marker [reply #1]"
+        );
+    }
 }
 
 #[cfg(test)]
