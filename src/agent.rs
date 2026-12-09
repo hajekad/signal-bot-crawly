@@ -647,6 +647,7 @@ fn ask_vision(s: &Settings, image: &[u8], ask: &str) -> Option<String> {
         &[message],
         Some(0.2),
         None,
+        false,
         None,
     ) {
         Ok(m) => m["content"]
@@ -893,7 +894,9 @@ fn capabilities(tools: &[Value]) -> String {
     format!(
         "Your abilities on this host (as tools):\n{}\n\n\
          Act on your own. People don't know these tools exist and shouldn't have to: never tell \
-         them to use a command or ask them to confirm each step. Work out what they want and do \
+         them to use a command or ask them to confirm each step. A request is an instruction, \
+         not an invitation: deliver the result in this reply. Don't offer to do it, don't ask \
+         whether they want it, and don't end with offers of more. Work out what they want and do \
          the whole task, chaining tools as needed: for example, make an image, check it, fix and \
          remake it if it's wrong, then set it as your profile picture if that was part of the \
          request. If they ask what you can do, describe these abilities in plain words.",
@@ -969,7 +972,10 @@ pub fn complete(
             model,
             &convo,
             temperature,
-            offer.then_some(tools.as_slice()),
+            // The tools stay listed even when calls are off: the prompt prefix stays the same,
+            // so the provider's cache still applies to the final answer
+            Some(tools.as_slice()),
+            offer,
             Some(&session),
         )?;
         let calls = message["tool_calls"]

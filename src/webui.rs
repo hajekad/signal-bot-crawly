@@ -76,6 +76,7 @@ pub fn complete_message(
     messages: &[serde_json::Value],
     temperature: Option<f64>,
     tools: Option<&[serde_json::Value]>,
+    allow_calls: bool,
     session: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let messages: Vec<serde_json::Value> = messages
@@ -97,7 +98,7 @@ pub fn complete_message(
     }
     if let Some(tools) = tools.filter(|t| !t.is_empty()) {
         body["tools"] = serde_json::json!(tools);
-        body["tool_choice"] = serde_json::json!("auto");
+        body["tool_choice"] = serde_json::json!(if allow_calls { "auto" } else { "none" });
     }
     if let Some(session) = session {
         // Open WebUI's ZDR filter turns this into OpenRouter's `session_id`: turns of one chat
