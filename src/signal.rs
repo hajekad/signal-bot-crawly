@@ -38,6 +38,79 @@ pub struct Message {
     pub mentions: Vec<Mention>,
     /// Files sent with the message (stored by signal-cli until deleted)
     pub attachments: Vec<Attachment>,
+    /// Emoji reactions others put on it: (who, their name, emoji), one per person like in Signal
+    pub reactions: Vec<(String, Option<String>, String)>,
+}
+
+/// Someone reacting to a message with an emoji (or taking the reaction back).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reaction {
+    /// The chat as the bot keys it: the group id, or the sender for a DM
+    pub chat: String,
+    pub target_timestamp: i64,
+    pub emoji: String,
+    pub remove: bool,
+    /// Who reacted (number or UUID), so a new reaction replaces their old one
+    pub by: String,
+    pub by_name: Option<String>,
+}
+
+/// A reaction somebody else made, or None for anything else.
+pub fn parse_reaction(env: &Value, own_ids: &[&str]) -> Option<Reaction> {
+    let dm = &env["dataMessage"];
+    let r = &dm["reaction"];
+    if !r.is_object() {
+        return None;
+    }
+    let by = first_str(env, &["sourceUuid", "sourceNumber", "source"])?;
+    let own = |id: &str| {
+        own_ids
+            .iter()
+            .any(|o| !o.is_empty() && o.eq_ignore_ascii_case(id))
+    };
+    if ["sourceUuid", "sourceNumber", "source"]
+        .iter()
+        .filter_map(|k| env[*k].as_str())
+        .any(own)
+    {
+        return None;
+    }
+    let emoji = first_str(r, &["emoji"])?;
+    let sender = first_str(env, &["sourceNumber", "source", "sourceUuid"])?;
+    Some(Reaction {
+        chat: first_str(&dm["groupInfo"], &["groupId"]).unwrap_or(sender),
+        target_timestamp: r["targetSentTimestamp"].as_i64()?,
+        emoji,
+        remove: r["isRemove"].as_bool().unwrap_or(false),
+        by,
+        by_name: first_str(env, &["sourceName"]),
+    })
+}
+
+/// Put (or take back) `r` on `msg`: one reaction per person, the newest wins.
+pub fn apply_reaction(msg: &mut Message, r: &Reaction) {
+    msg.reactions.retain(|(who, _, _)| who != &r.by);
+    if !r.remove {
+        msg.reactions
+            .push((r.by.clone(), r.by_name.clone(), r.emoji.clone()));
+    }
+}
+
+/// React to `target` in chat `to` with `emoji`.
+pub fn send_reaction(to: &str, emoji: &str, target: &Message) -> Result<(), String> {
+    let author = target
+        .sender_uuid
+        .clone()
+        .unwrap_or_else(|| target.sender.clone());
+    let params = self::target(
+        to,
+        json!({
+            "emoji": emoji,
+            "targetAuthor": author,
+            "targetTimestamp": target.timestamp,
+        }),
+    );
+    call("sendReaction", params).map(|_| ())
 }
 
 /// A file received with a message.
@@ -212,6 +285,7 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
         sender_uuid,
         mentions: mentions.into_iter().map(|(_, m)| m).collect(),
         attachments,
+        reactions: Vec::new(),
     })
 }
 
@@ -533,6 +607,7 @@ fn send_and_record(to: &str, params: Value, quote: Option<Quote>) -> Result<(), 
                 sender_uuid: Some(uuid.clone()),
                 mentions: Vec::new(),
                 attachments: Vec::new(),
+                reactions: Vec::new(),
             },
         ));
     }
@@ -799,6 +874,39 @@ mod tests {
             q.author, "u-9",
             "a null authorNumber falls through to the uuid"
         );
+    }
+
+    #[test]
+    fn test_reactions_parsed_and_applied() {
+        let e = r#"{"sourceNumber":"+1987","sourceUuid":"u-1","sourceName":"Eva","dataMessage":{
+            "groupInfo":{"groupId":"g"},
+            "reaction":{"emoji":"😂","targetAuthorNumber":"+1666","targetSentTimestamp":42,"isRemove":false}}}"#;
+        let r = parse_reaction(&env(e), &OWN).unwrap();
+        assert_eq!(
+            (r.chat.as_str(), r.target_timestamp, r.emoji.as_str()),
+            ("g", 42, "😂")
+        );
+        let mut m = Message::default();
+        apply_reaction(&mut m, &r);
+        apply_reaction(
+            &mut m,
+            &Reaction {
+                emoji: "👍".into(),
+                ..r.clone()
+            },
+        );
+        assert_eq!(m.reactions.len(), 1, "one reaction per person");
+        assert_eq!(m.reactions[0].2, "👍");
+        apply_reaction(
+            &mut m,
+            &Reaction {
+                remove: true,
+                ..r.clone()
+            },
+        );
+        assert!(m.reactions.is_empty());
+        let own = r#"{"sourceNumber":"+15550001111","dataMessage":{"reaction":{"emoji":"x","targetSentTimestamp":1}}}"#;
+        assert!(parse_reaction(&env(own), &OWN).is_none());
     }
 
     #[test]

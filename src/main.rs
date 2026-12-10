@@ -191,12 +191,14 @@ fn main() {
         let mut received_files: Vec<String> = Vec::new();
         // Wait up to a tick for a message, then take whatever else is already queued
         let mut messages: Vec<signal::Message> = Vec::new();
+        let mut reactions: Vec<signal::Reaction> = Vec::new();
         while messages.len() < MAX_BATCH {
             match signal::next_event() {
                 Ok(rpc::Event::Notification(n)) => {
                     if let Some(env) = signal::envelope(&n) {
                         received_files.extend(signal::attachment_ids(env));
                         messages.extend(signal::parse_envelope(env, &own_ids));
+                        reactions.extend(signal::parse_reaction(env, &own_ids));
                     }
                 }
                 Ok(rpc::Event::Idle) => break,
@@ -221,6 +223,18 @@ fn main() {
         // The bot's own messages, so reply chains through its answers can be followed
         for (chat, sent) in signal::take_sent() {
             archive.insert(&chat, sent);
+        }
+        // Reactions become part of the reacted message, as the model sees it
+        for r in &reactions {
+            if let Some(m) = store
+                .get_mut(&r.chat)
+                .and_then(|v| v.iter_mut().rfind(|m| m.timestamp == r.target_timestamp))
+            {
+                signal::apply_reaction(m, r);
+            }
+            if let Some(m) = archive.get_mut(&r.chat, r.target_timestamp) {
+                signal::apply_reaction(m, r);
+            }
         }
 
         for mut msg in messages {
@@ -737,14 +751,16 @@ fn main() {
                 send_typing(&config, &send_id);
                 let model = group_models.get(&group_id).unwrap_or(config.model.as_str());
                 let (candidates, context) = recent_context(store.get(&group_id), 20);
-                let candidates = candidates.to_vec();
+                let mut candidates = candidates.to_vec();
+                candidates.push(msg.clone());
                 let name = sender_label(&msg);
                 let user_message = format!(
-                    "Recent messages in the group:\n{}\n\n{} says to you: {}\n\n{}",
+                    "Recent messages in the group:\n{}\n\n#{} {} says to you: {}\n\n{}",
                     context,
+                    candidates.len(),
                     name,
                     text_with_quote(&msg, &archive),
-                    REPLY_TARGET_HINT
+                    ANSWER_ACTIONS_HINT
                 );
                 let known = people.get(&group_id).map(|p| p.as_slice()).unwrap_or(&[]);
                 let reply = match cards.active(&group_id) {
@@ -774,13 +790,7 @@ fn main() {
                 };
                 match reply {
                     Ok(reply) => {
-                        let (target, reply) = reply_target(&reply, &candidates);
-                        let _ = signal::send_reply_tagging(
-                            &send_id,
-                            reply,
-                            known,
-                            target.unwrap_or(&msg),
-                        );
+                        deliver(&send_id, &reply, known, &candidates, &msg, true);
                     }
                     Err(e) => {
                         // Spoken to: never stay silent
@@ -831,7 +841,7 @@ fn main() {
                     "{}\n\n{}\n{}",
                     recent,
                     tagging_hint(known),
-                    REPLY_TARGET_HINT
+                    ANSWER_ACTIONS_HINT
                 );
                 let persona = cards.active(&group_id);
                 let system_prompt = match &persona {
@@ -874,25 +884,26 @@ fn main() {
                         Some(&group_id),
                     ) {
                         Ok(Some(response)) => {
-                            let (target, response) = reply_target(&response, &fresh_msgs);
-                            let target = target.or(fresh_msgs.last());
                             let response = match &persona {
                                 Some(card) => {
-                                    let reply = card.clean_reply(response);
+                                    let reply = card.clean_reply(&response);
                                     let log = roleplay.entry(group_id.clone()).or_default();
                                     log.push(memory::ChatMessage::new("assistant", &reply));
                                     memory::trim_history(log);
                                     reply
                                 }
-                                None => response.to_string(),
+                                None => response,
                             };
                             let group = find_group(&groups, &group_id);
                             let send_id = group.map(|g| g.id.as_str()).unwrap_or(group_id.as_str());
-                            // Swipe-reply to the message that prompted it, as in a tag reply
-                            let _ = match target {
-                                Some(m) => signal::send_reply_tagging(send_id, &response, known, m),
-                                None => signal::send_message_tagging(send_id, &response, known),
-                            };
+                            match fresh_msgs.last() {
+                                Some(last) => {
+                                    deliver(send_id, &response, known, &fresh_msgs, last, true)
+                                }
+                                None => {
+                                    let _ = signal::send_message_tagging(send_id, &response, known);
+                                }
+                            }
                         }
                         Ok(None) => {} // Silent — good
                         Err(e) => {
@@ -934,7 +945,7 @@ fn main() {
                 None => memory::chat_in_session(
                     sessions.get_or_create_dm(sender, model),
                     text,
-                    &config.dm_prompt,
+                    &format!("{}\n\n{}", config.dm_prompt, DM_REACT_HINT),
                     &config.webui_host,
                     config.webui_port,
                     &config.webui_api_key,
@@ -944,7 +955,14 @@ fn main() {
 
             match reply {
                 Ok(response) => {
-                    let _ = signal::send_message(sender, &response);
+                    deliver(
+                        sender,
+                        &response,
+                        &[],
+                        std::slice::from_ref(msg),
+                        msg,
+                        false,
+                    );
                 }
                 Err(e) => {
                     eprintln!("DM chat failed: {}", e);
@@ -1089,7 +1107,16 @@ fn display_text(msg: &signal::Message) -> String {
             out.push(c);
         }
     }
-    out.trim().to_string()
+    let mut out = out.trim().to_string();
+    if !msg.reactions.is_empty() {
+        let list: Vec<String> = msg
+            .reactions
+            .iter()
+            .map(|(_, name, emoji)| format!("{} {}", person_name(name.as_deref()), emoji))
+            .collect();
+        out.push_str(&format!(" [reactions: {}]", list.join(", ")));
+    }
+    out
 }
 
 /// Messages by chat and timestamp, in memory only. Every lookup stays inside one chat: a quote's
@@ -1110,6 +1137,10 @@ impl Archive {
             return None;
         }
         self.messages.get(&(chat.to_string(), timestamp))
+    }
+
+    fn get_mut(&mut self, chat: &str, timestamp: i64) -> Option<&mut signal::Message> {
+        self.messages.get_mut(&(chat.to_string(), timestamp))
     }
 
     fn values(&self) -> impl Iterator<Item = &signal::Message> {
@@ -1237,36 +1268,91 @@ fn numbered_lines(msgs: &[signal::Message]) -> String {
         .join("\n")
 }
 
-const REPLY_TARGET_HINT: &str =
-    "Your message goes out as a swipe-reply. By default it replies to the \
-     message you're answering; to reply to a different one, start your message with [reply #N], \
-     N being the number shown before that message.";
+const ANSWER_ACTIONS_HINT: &str = "Your message goes out as a swipe-reply to the message you're \
+     answering. To reply to a different one, start with [reply #N], N being the number shown \
+     before it. You can also react to messages with any emoji, like people do, when it fits: \
+     [react #N 😂] (without a number it reacts to the message you're answering). Reactions go \
+     anywhere in your answer and several are fine; an answer can be just a reaction when that \
+     says it all. Reactions others gave show as [reactions: ...] after a message.";
 
-/// Splits a leading `[reply #N]` off the model's answer: the message it picked (from the
-/// numbered `candidates`) and the text without the marker. A marker is always removed, so a
-/// bad number can't leak into the chat.
-fn reply_target<'a>(
-    text: &'a str,
-    candidates: &'a [signal::Message],
-) -> (Option<&'a signal::Message>, &'a str) {
-    let t = text.trim_start();
-    let Some(rest) = t
-        .strip_prefix("[reply #")
-        .or_else(|| t.strip_prefix("[reply "))
-    else {
-        return (None, text);
+const DM_REACT_HINT: &str = "You can react to their message with any emoji, like people do, \
+     when it fits: write [react 😂] anywhere in your answer. An answer can be just a reaction \
+     when that says it all.";
+
+/// What the model asked for besides its text: the message to swipe-reply to and emoji
+/// reactions, both picked from the numbered `candidates` (no number: the default target).
+struct Answer<'a> {
+    reply_to: Option<&'a signal::Message>,
+    /// (target, emoji); a None target means the default one
+    reactions: Vec<(Option<&'a signal::Message>, String)>,
+    text: String,
+}
+
+/// Splits the `[reply #N]` and `[react #N emoji]` markers off the model's answer. Markers
+/// are always removed, so a bad number can't leak into the chat.
+fn parse_answer<'a>(text: &str, candidates: &'a [signal::Message]) -> Answer<'a> {
+    static MARK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = MARK.get_or_init(|| {
+        regex::Regex::new(r"\[(reply|react)(?:\s*#?\s*(\d+))?\s*([^\]]{0,32})\]\s?")
+            .expect("valid regex")
+    });
+    let pick = |n: Option<regex::Match>| {
+        n.and_then(|n| n.as_str().parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| candidates.get(i))
     };
-    let Some(end) = rest.find(']') else {
-        return (None, text);
+    let mut answer = Answer {
+        reply_to: None,
+        reactions: Vec::new(),
+        text: String::new(),
     };
-    let pick = rest[..end]
-        .trim()
-        .trim_start_matches('#')
-        .parse::<usize>()
-        .ok()
-        .and_then(|n| n.checked_sub(1))
-        .and_then(|i| candidates.get(i));
-    (pick, rest[end + 1..].trim_start())
+    for cap in re.captures_iter(text) {
+        let emoji = cap[3].trim();
+        if &cap[1] == "reply" {
+            answer.reply_to = answer.reply_to.or(pick(cap.get(2)));
+        } else if is_emoji(emoji) {
+            answer.reactions.push((pick(cap.get(2)), emoji.to_string()));
+        }
+    }
+    answer.text = re.replace_all(text, "").trim().to_string();
+    answer
+}
+
+/// One emoji, possibly with modifiers or joined (👍🏽, 👨‍👩‍👧, 🇨🇿): no letters, digits or spaces.
+fn is_emoji(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 12
+        && s.chars()
+            .all(|c| !c.is_alphanumeric() && !c.is_whitespace() && !c.is_ascii())
+}
+
+/// Sends the model's answer: its reactions, then the text (unless it was only reactions) as a
+/// swipe-reply in groups, or plain in DMs.
+fn deliver(
+    to: &str,
+    raw: &str,
+    known: &[(String, String)],
+    candidates: &[signal::Message],
+    default: &signal::Message,
+    swipe: bool,
+) {
+    let answer = parse_answer(raw, candidates);
+    for (target, emoji) in &answer.reactions {
+        if let Err(e) = signal::send_reaction(to, emoji, target.unwrap_or(default)) {
+            eprintln!("Reaction failed: {}", e);
+        }
+    }
+    if answer.text.is_empty() {
+        if answer.reactions.is_empty() {
+            let _ = signal::send_message(to, "…");
+        }
+        return;
+    }
+    let _ = if swipe {
+        signal::send_reply_tagging(to, &answer.text, known, answer.reply_to.unwrap_or(default))
+    } else {
+        signal::send_message_tagging(to, &answer.text, known)
+    };
 }
 
 fn group_reply_prompt(bot_name: &str, known: &[(String, String)]) -> String {
@@ -1535,7 +1621,12 @@ fn persona_notes(card: &tavern::Card, group: bool, known: &[(String, String)]) -
             me
         )
     };
-    format!("{} {}", place, persona_tools_note(me, &bot_identity().1))
+    format!(
+        "{} {} {}",
+        place,
+        persona_tools_note(me, &bot_identity().1),
+        DM_REACT_HINT
+    )
 }
 
 /// A character plays the bot: tags of the bot address them, and the bot's tools are theirs.
@@ -2040,8 +2131,8 @@ fn format_transcript(messages: &[signal::Message], archive: &Archive) -> String 
 }
 
 #[cfg(test)]
-mod reply_target_tests {
-    use super::reply_target;
+mod answer_tests {
+    use super::{is_emoji, parse_answer};
 
     fn msg(ts: i64) -> crate::signal::Message {
         crate::signal::Message {
@@ -2053,22 +2144,37 @@ mod reply_target_tests {
     #[test]
     fn test_model_picks_the_message_to_reply_to() {
         let c = [msg(1), msg(2), msg(3)];
-        let (t, text) = reply_target("[reply #2] good point", &c);
-        assert_eq!(t.map(|m| m.timestamp), Some(2));
-        assert_eq!(text, "good point");
-        let (t, text) = reply_target("  [reply 3]hi", &c);
-        assert_eq!(t.map(|m| m.timestamp), Some(3));
-        assert_eq!(text, "hi");
+        let a = parse_answer("[reply #2] good point", &c);
+        assert_eq!(a.reply_to.map(|m| m.timestamp), Some(2));
+        assert_eq!(a.text, "good point");
+        let a = parse_answer("  [reply 3]hi", &c);
+        assert_eq!(a.reply_to.map(|m| m.timestamp), Some(3));
+        assert_eq!(a.text, "hi");
         // Out of range or garbage: the default target, marker still gone
-        for bad in ["[reply #9] x", "[reply #0] x", "[reply #a] x"] {
-            let (t, text) = reply_target(bad, &c);
-            assert!(t.is_none());
-            assert_eq!(text, "x");
+        for bad in ["[reply #9] x", "[reply #0] x"] {
+            let a = parse_answer(bad, &c);
+            assert!(a.reply_to.is_none());
+            assert_eq!(a.text, "x");
         }
-        assert_eq!(
-            reply_target("no marker [reply #1]", &c).1,
-            "no marker [reply #1]"
-        );
+    }
+
+    #[test]
+    fn test_reactions() {
+        let c = [msg(1), msg(2)];
+        let a = parse_answer("[react #1 😂] [react 👍🏽]", &c);
+        assert_eq!(a.text, "", "reaction-only answer");
+        assert_eq!(a.reactions.len(), 2);
+        assert_eq!(a.reactions[0].0.map(|m| m.timestamp), Some(1));
+        assert_eq!(a.reactions[0].1, "😂");
+        assert!(a.reactions[1].0.is_none());
+        let a = parse_answer("lol [react #2 🇨🇿] nice", &c);
+        assert_eq!(a.text, "lol nice");
+        assert_eq!(a.reactions[0].1, "🇨🇿");
+        // Not an emoji: dropped, and the marker still never reaches the chat
+        let a = parse_answer("[react #1 haha] ok", &c);
+        assert!(a.reactions.is_empty());
+        assert_eq!(a.text, "ok");
+        assert!(is_emoji("👨‍👩‍👧") && is_emoji("❤️") && !is_emoji(":)") && !is_emoji(""));
     }
 }
 
@@ -2235,6 +2341,7 @@ mod tests {
             sender_uuid: None,
             mentions: Vec::new(),
             attachments: Vec::new(),
+            reactions: Vec::new(),
         }
     }
 
@@ -2261,6 +2368,7 @@ mod tests {
             sender_uuid: None,
             mentions: Vec::new(),
             attachments: Vec::new(),
+            reactions: Vec::new(),
         }
     }
 
@@ -2842,6 +2950,7 @@ mod tests {
             sender_uuid: None,
             mentions: Vec::new(),
             attachments: Vec::new(),
+            reactions: Vec::new(),
         };
         assert!(msg.group_id.is_none()); // DM
     }
