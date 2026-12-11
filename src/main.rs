@@ -244,6 +244,11 @@ fn main() {
             {
                 continue;
             }
+            // Signal often gives a tag only a number for a name: use the name we know them by
+            if let Some(g) = &msg.group_id {
+                learn_people(people.entry(g.clone()).or_default(), &msg, &bot_uuid);
+                name_mentions(&people[g], &mut msg);
+            }
             // Archive every message for reply chain lookups
             if !msg.text.is_empty() {
                 archive.insert(&chat_of(&msg), msg.clone());
@@ -257,7 +262,6 @@ fn main() {
                 .collect();
 
             if let Some(group_id) = msg.group_id.clone() {
-                learn_people(people.entry(group_id.clone()).or_default(), &msg, &bot_uuid);
                 last_message_at.insert(group_id.clone(), Instant::now());
                 // Group message — require @mention for commands
                 if msg.mentions_bot {
@@ -1214,6 +1218,15 @@ fn text_with_quote(msg: &signal::Message, archive: &Archive) -> String {
 }
 
 /// Remembers the sender and everyone tagged in a group message (except the bot).
+/// Tags whose name is only a number or UUID get the name the person goes by in the group.
+fn name_mentions(known: &[(String, String)], msg: &mut signal::Message) {
+    for m in msg.mentions.iter_mut().filter(|m| is_identifier(&m.name)) {
+        if let Some((name, _)) = known.iter().find(|(_, u)| u.eq_ignore_ascii_case(&m.uuid)) {
+            m.name = name.clone();
+        }
+    }
+}
+
 fn learn_people(known: &mut Vec<(String, String)>, msg: &signal::Message, bot_uuid: &str) {
     let mut seen: Vec<(String, String)> = msg
         .mentions
@@ -1242,7 +1255,8 @@ fn tagging_hint(known: &[(String, String)]) -> String {
     let names: Vec<&str> = known.iter().map(|(n, _)| n.as_str()).collect();
     format!(
         "To tag (ping) someone, write @ followed by their name, e.g. @{}. \
-         People you can tag: {}. @everyone does not exist in Signal.",
+         People you can tag: {}. Only those names work: @everyone and @someone don't exist, \
+         so if the person isn't listed, use their name without the @.",
         names[0],
         names.join(", ")
     )
@@ -2295,6 +2309,10 @@ mod tests {
             },
         ];
         assert_eq!(display_text(&msg), "@someone entertain @Cat");
+        let known = vec![("Karel".to_string(), msg.mentions[0].uuid.clone())];
+        let mut named = msg.clone();
+        name_mentions(&known, &mut named);
+        assert_eq!(display_text(&named), "@Karel entertain @Cat");
         assert_eq!(sender_label(&msg), "Someone");
         assert_eq!(
             person_name(Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")),
