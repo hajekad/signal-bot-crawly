@@ -51,7 +51,8 @@ pub struct Settings {
     /// retention, which OpenRouter can't. Off without a URL and token.
     pub song_api_url: String,
     pub song_api_key: String,
-    pub song_model: String,
+    /// Music models in order; the next one is tried when one fails or refuses
+    pub song_models: Vec<String>,
     /// signal-cli's attachment directory: readable by signal-cli, for the profile picture
     pub attachments_dir: String,
     /// Keys the per-chat session ids, so they reveal nothing about the chat
@@ -821,8 +822,8 @@ pub fn listen_to_audio(clip: &[u8], file_name: &str, caption: &str) -> String {
     }
 }
 
-/// (song bytes, notes) from the music model on Cloudflare. The answer is a link to the audio,
-/// fetched right away. Gateway logging is off for the request.
+/// (song bytes, notes) from the first music model in `song_models` that makes it; the errors
+/// of all of them when none does.
 fn generate_song(
     s: &Settings,
     args: &Value,
@@ -836,13 +837,38 @@ fn generate_song(
         .as_str()
         .map(str::trim)
         .filter(|l| !l.is_empty());
-    let mut input = song_input(&s.song_model, prompt, lyrics);
+    let mut errors = Vec::new();
+    for model in &s.song_models {
+        match song_from_model(s, model, prompt, lyrics, image) {
+            Ok(song) => return Ok(song),
+            Err(e) => {
+                eprintln!(
+                    "Song model failed, {} left",
+                    s.song_models.len() - errors.len() - 1
+                );
+                errors.push(e);
+            }
+        }
+    }
+    Err(errors.join("; "))
+}
+
+/// One song from `model` on Cloudflare. The answer is a link to the audio, fetched right away.
+/// Gateway logging is off for the request.
+fn song_from_model(
+    s: &Settings,
+    model: &str,
+    prompt: &str,
+    lyrics: Option<&str>,
+    image: Option<&[u8]>,
+) -> Result<(Vec<u8>, String), String> {
+    let mut input = song_input(model, prompt, lyrics);
     // Lyria takes a picture alongside the prompt
-    if let Some(img) = image.filter(|_| !s.song_model.starts_with("minimax/")) {
+    if let Some(img) = image.filter(|_| !model.starts_with("minimax/")) {
         use base64::prelude::*;
         input["image"] = json!(BASE64_STANDARD.encode(img));
     }
-    let body = json!({"model": s.song_model, "input": input});
+    let body = json!({"model": model, "input": input});
     let agent = mcp::http_agent(Duration::from_secs(600));
     let mut resp = agent
         .post(&s.song_api_url)

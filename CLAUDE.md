@@ -40,7 +40,7 @@ cargo clippy
 | `IMAGE_API_URL` / `IMAGE_API_KEY` | No | Open WebUI's engine | OpenAI-compatible image API for the agent's generate_image |
 | `IMAGE_MODEL` / `IMAGE_MODELS` | No | `z-image-turbo` / all | Default image model / allow-list the agent picks from |
 | `AUDIO_MODEL` | No | `xiaomi/mimo-v2.6-pro` | Listens to voice messages and music (`none` turns it off) |
-| `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` / `SONG_MODEL` | No | off / off / `google/lyria-3-pro` | `generate_song` on Cloudflare's AI API (zero data retention) |
+| `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` / `SONG_MODELS` | No | off / off / `google/lyria-3-pro` | `generate_song` on Cloudflare's AI API (zero data retention) |
 | `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
 | `OPEN_WEBUI_URL` | No | `http://open-webui:8080` | Open WebUI endpoint |
 | `OLLAMA_MODEL` | No | `gpt-oss:20b` | Default LLM model |

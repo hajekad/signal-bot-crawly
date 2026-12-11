@@ -43,7 +43,8 @@ pub struct Config {
     /// Cloudflare AI endpoint and token for generate_song (zero data retention); off without them
     pub song_api_url: String,
     pub song_api_key: String,
-    pub song_model: String,
+    /// Music models in order: the first that makes the song wins (SONG_MODELS, comma separated)
+    pub song_models: Vec<String>,
     pub scheduled_summary_prompt: String,
     pub dm_prompt: String,
     pub search_prompt: String,
@@ -153,10 +154,15 @@ impl Config {
             .unwrap_or_default()
             .trim()
             .to_string();
-        let song_model = env::var("SONG_MODEL")
-            .ok()
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| "google/lyria-3-pro".to_string());
+        let mut song_models: Vec<String> = env::var("SONG_MODELS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
+        if song_models.is_empty() {
+            song_models.push("google/lyria-3-pro".to_string());
+        }
         let mcp_config = env::var("MCP_CONFIG").unwrap_or_else(|_| {
             let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
             format!("{}/.config/signal-bot-crawly/mcp.json", home)
@@ -353,7 +359,7 @@ impl Config {
             audio_model,
             song_api_url,
             song_api_key,
-            song_model,
+            song_models,
             scheduled_summary_prompt,
             dm_prompt,
             search_prompt,

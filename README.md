@@ -93,7 +93,7 @@ or draws by itself.
   instruments, lyrics. ffmpeg, when installed, converts clips over pipes first. In stay mode
   untagged clips are heard too.
 - **Songs**: `generate_song` composes a song (the model writes the style and the lyrics) with
-  `SONG_MODEL` (Lyria 3 Pro by default, or `minimax/music-2.6`) on Cloudflare's AI API, which
+  the models in `SONG_MODELS`, in order (the next one when one fails or refuses), on Cloudflare's AI API, which
   runs these models with zero data retention; AI Gateway logging is turned off per request. It
   needs `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (Workers AI permission); without them
   the tool is off.
@@ -314,7 +314,7 @@ All configuration is via environment variables:
 | `VISION_MODEL` | No | `moonshotai/kimi-k3.1-pro` | Model that checks generated images; `none` turns it off |
 | `AUDIO_MODEL` | No | `xiaomi/mimo-v2.6-pro` | Model that listens to voice messages and music; `none` turns it off |
 | `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` | No | *(off)* | Cloudflare AI account for `generate_song` (zero data retention) |
-| `SONG_MODEL` | No | `google/lyria-3-pro` | Music model on Cloudflare (`minimax/music-2.6` also works) |
+| `SONG_MODELS` | No | `google/lyria-3-pro` | Music models on Cloudflare in order, comma separated; later ones are fallbacks (e.g. `google/lyria-3-pro,minimax/music-2.6`) |
 | `BOT_ADMINS` | No | *(none)* | Owner numbers or UUIDs: only their DMs may use owner-only tools (the profile picture) |
 | `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
 | `REQUIRE_ZDR` | No | `true` | Ask the provider router (OpenRouter, allmodels.io) for zero-data-retention providers only. `false` for backends that reject the field |
