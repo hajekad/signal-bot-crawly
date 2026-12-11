@@ -113,6 +113,8 @@ or draws by itself.
   (`OPENROUTER_API_KEY`), zero data retention only. Calls need signal-cli 0.14.2 or newer
   with `signal-call-tunnel` (the `crawly-video` branch adds video) in pipe mode:
   `SIGNAL_CALL_TUNNEL_AUDIO_MODE=pipe` and a `SIGNAL_CALL_TUNNEL_SOCKET_DIR` the bot can reach.
+  The Docker image builds a pipe-mode tunnel ([hara-seihun/signal-call-tunnel](https://github.com/hara-seihun/signal-call-tunnel),
+  pinned) and shares its socket directory with the bot, so calls work there with audio only.
 - **Any MCP server.** Add it in Open WebUI under *Admin Settings → External Tools* (type MCP,
   Streamable HTTP, bearer key or none), or set `TOOL_SERVER_CONNECTIONS` in Open WebUI's
   environment. The bot reads the list from Open WebUI every few minutes; its tools appear as
