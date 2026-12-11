@@ -38,6 +38,12 @@ pub struct Config {
     pub mcp_config: String,
     /// Vision model that checks generated images (VISION_MODEL; "none" turns it off)
     pub vision_model: String,
+    /// Model that listens to audio people send (AUDIO_MODEL; "none" turns it off)
+    pub audio_model: String,
+    /// OpenAI-compatible API the agent's generate_song uses; the tool is off without a key
+    pub song_api_url: String,
+    pub song_api_key: String,
+    pub song_model: String,
     pub scheduled_summary_prompt: String,
     pub dm_prompt: String,
     pub search_prompt: String,
@@ -130,6 +136,23 @@ impl Config {
             Ok(m) if !m.trim().is_empty() => m.trim().to_string(),
             _ => "moonshotai/kimi-k3.1-pro".to_string(),
         };
+        let audio_model = match env::var("AUDIO_MODEL") {
+            Ok(m) if m.trim().eq_ignore_ascii_case("none") => String::new(),
+            Ok(m) if !m.trim().is_empty() => m.trim().to_string(),
+            _ => "xiaomi/mimo-v2.6-pro".to_string(),
+        };
+        let song_api_url = env::var("SONG_API_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string());
+        let song_api_key = env::var("SONG_API_KEY")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let song_model = env::var("SONG_MODEL")
+            .ok()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "google/lyria-3-pro-preview".to_string());
         let mcp_config = env::var("MCP_CONFIG").unwrap_or_else(|_| {
             let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
             format!("{}/.config/signal-bot-crawly/mcp.json", home)
@@ -323,6 +346,10 @@ impl Config {
             image_models,
             mcp_config,
             vision_model,
+            audio_model,
+            song_api_url,
+            song_api_key,
+            song_model,
             scheduled_summary_prompt,
             dm_prompt,
             search_prompt,

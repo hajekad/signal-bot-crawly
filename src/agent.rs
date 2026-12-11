@@ -8,7 +8,7 @@
 
 use crate::mcp;
 use crate::memory::ChatMessage;
-use crate::{http, signal, webui};
+use crate::{audio, http, signal, webui};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -24,6 +24,8 @@ const MAX_RESULT_CHARS: usize = 16000;
 const MAX_IMAGES_PER_ANSWER: u32 = 3;
 /// Web searches per answer: past this the model has to work with what it found.
 const MAX_SEARCHES_PER_ANSWER: u32 = 6;
+/// Songs per answer: each one is paid for.
+const MAX_SONGS_PER_ANSWER: u32 = 1;
 
 /// Where the agent's services are; set once at startup.
 #[derive(Clone)]
@@ -43,6 +45,13 @@ pub struct Settings {
     pub mcp_config: String,
     /// Vision model that looks at images for the conversation model (empty: none)
     pub vision_model: String,
+    /// Model that listens to audio people send (empty: none)
+    pub audio_model: String,
+    /// OpenAI-compatible API for generate_song, called directly: no music model has a
+    /// zero-data-retention endpoint, and Open WebUI adds ZDR to every request. Off without a key.
+    pub song_api_url: String,
+    pub song_api_key: String,
+    pub song_model: String,
     /// signal-cli's attachment directory: readable by signal-cli, for the profile picture
     pub attachments_dir: String,
     /// Keys the per-chat session ids, so they reveal nothing about the chat
@@ -111,6 +120,7 @@ thread_local! {
     static ADMIN_CHAT: Cell<bool> = const { Cell::new(false) };
     static IMAGES_THIS_ANSWER: Cell<u32> = const { Cell::new(0) };
     static SEARCHES_THIS_ANSWER: Cell<u32> = const { Cell::new(0) };
+    static SONGS_THIS_ANSWER: Cell<u32> = const { Cell::new(0) };
 }
 
 fn remember_image(chat: &str, png: &[u8], request: &str) {
@@ -142,6 +152,7 @@ enum Route {
     WebSearch,
     ReadPage,
     GenerateImage,
+    GenerateSong,
     ViewImage,
     SetProfilePicture,
     LoadSkill,
@@ -283,6 +294,21 @@ fn build() -> Registry {
         image_tool_schema(&image_models),
         Route::GenerateImage,
     );
+    if !s.song_api_key.is_empty() {
+        reg.add(
+            "generate_song",
+            "Compose and produce a song or piece of music and send it to the chat as an audio \
+             file (full length, studio quality, sung vocals or instrumental). Describe genre, \
+             mood, tempo, instruments and the voice; for a sung song write the lyrics yourself \
+             (in the language they'd want) unless they gave them. Takes a minute or two.",
+            json!({"type": "object", "properties": {
+                "prompt": {"type": "string", "description": "The music: genre, mood, tempo, instruments, vocals, structure"},
+                "lyrics": {"type": "string", "description": "The words to sing, with [Verse], [Chorus] and [Bridge] sections; leave out for instrumental"},
+                "title": {"type": "string", "description": "A short title, used as the file name"}},
+                "required": ["prompt"]}),
+            Route::GenerateSong,
+        );
+    }
     if !s.vision_model.is_empty() {
         reg.add(
             "view_image",
@@ -554,6 +580,33 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                 }
             }
         }
+        Route::GenerateSong => {
+            let made = SONGS_THIS_ANSWER.with(|n| n.get());
+            if made >= MAX_SONGS_PER_ANSWER {
+                "That's the song for this answer. Reply now; they can ask for another.".to_string()
+            } else {
+                SONGS_THIS_ANSWER.with(|n| n.set(made + 1));
+                match generate_song(s, &args) {
+                    Ok((song, notes)) => {
+                        let (mime, ext, bytes) = audio::for_sending(song);
+                        let title = args["title"].as_str().unwrap_or("").trim();
+                        let name =
+                            format!("{}.{}", if title.is_empty() { "song" } else { title }, ext);
+                        match signal::send_files(to, "", &[(name, mime, bytes)]) {
+                            Ok(()) if notes.is_empty() => {
+                                "The song has been sent to the chat.".to_string()
+                            }
+                            Ok(()) => format!(
+                                "The song has been sent to the chat. The music model's notes: {}",
+                                notes
+                            ),
+                            Err(e) => format!("The song was made but could not be sent: {}", e),
+                        }
+                    }
+                    Err(e) => format!("Making the song failed: {}", e),
+                }
+            }
+        }
         Route::ViewImage => match last_image(to) {
             Some((png, request)) => {
                 look(s, &png, &request, args["question"].as_str().unwrap_or(""))
@@ -699,6 +752,167 @@ pub fn view_sent_image(chat: &str, image: &[u8], file_name: &str, caption: &str)
             label
         ),
     }
+}
+
+/// Audio someone sent (a voice message, a song): the audio model listens and its account goes
+/// into the conversation. Returns a note for the message.
+pub fn listen_to_audio(clip: &[u8], file_name: &str, caption: &str) -> String {
+    use base64::prelude::*;
+    let s = settings();
+    let label = if file_name.is_empty() {
+        "an audio clip".to_string()
+    } else {
+        format!("an audio file named \"{}\"", file_name)
+    };
+    if s.audio_model.is_empty() {
+        return format!(
+            "[They sent {}, but you can't listen to audio on this host.]",
+            label
+        );
+    }
+    let Some((data, format)) = audio::for_listening(clip) else {
+        return format!("[They sent {}, in a format you can't open.]", label);
+    };
+    let mut ask = String::from(
+        "Someone sent this audio in a chat. Listen to all of it and give a full account. Speech: \
+         transcribe it word for word in its language, and note the speakers and their tone. \
+         Music: genre, mood, tempo, instruments, vocals and production, and quote the lyrics you \
+         can make out; name the song and artist if you recognise them. Mention other sounds too.",
+    );
+    if !file_name.is_empty() {
+        ask.push_str(&format!("\n\nThe file is named \"{}\".", file_name));
+    }
+    if !caption.trim().is_empty() {
+        ask.push_str(&format!("\n\nThey wrote with it: {}", caption.trim()));
+    }
+    let message = json!({"role": "user", "content": [
+        {"type": "text", "text": webui::redact_phone_numbers(&ask)},
+        {"type": "input_audio", "input_audio": {"data": BASE64_STANDARD.encode(&data), "format": format}}
+    ]});
+    let heard = match webui::complete_message(
+        &s.webui_host,
+        s.webui_port,
+        &s.webui_api_key,
+        &s.audio_model,
+        &[message],
+        Some(0.2),
+        None,
+        false,
+        None,
+    ) {
+        Ok(m) => m["content"]
+            .as_str()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()),
+        Err(e) => {
+            eprintln!("Listening failed: {}", e);
+            None
+        }
+    };
+    match heard {
+        Some(heard) => format!("[They sent {}. You listened to it: {}]", label, heard),
+        None => format!("[They sent {}, but listening to it failed.]", label),
+    }
+}
+
+/// (song bytes, any text the model wrote) from the music model. Asked for audio output over a
+/// stream, the way OpenRouter delivers it; a plain JSON answer is read too.
+fn generate_song(s: &Settings, args: &Value) -> Result<(Vec<u8>, String), String> {
+    use base64::prelude::*;
+    let prompt = args["prompt"].as_str().unwrap_or("").trim();
+    if prompt.is_empty() {
+        return Err("no prompt".to_string());
+    }
+    let mut ask = prompt.to_string();
+    if let Some(lyrics) = args["lyrics"].as_str().filter(|l| !l.trim().is_empty()) {
+        ask.push_str(&format!("\n\nLyrics:\n{}", lyrics.trim()));
+    }
+    let body = json!({
+        "model": s.song_model,
+        "messages": [{"role": "user", "content": webui::redact_phone_numbers(&ask)}],
+        "modalities": ["text", "audio"],
+        "stream": true,
+    });
+    let agent = mcp::http_agent(Duration::from_secs(600));
+    let url = format!("{}/chat/completions", s.song_api_url.trim_end_matches('/'));
+    let mut resp = agent
+        .post(&url)
+        .header("Authorization", &format!("Bearer {}", s.song_api_key))
+        .send_json(&body)
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let raw = resp
+        .body_mut()
+        .with_config()
+        .limit(256 * 1024 * 1024)
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let (b64, text) = song_from_response(&raw);
+    if status != 200 || b64.is_empty() {
+        let msg = serde_json::from_str::<Value>(raw.trim())
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+            .or_else(|| {
+                raw.lines()
+                    .filter_map(|l| l.strip_prefix("data:"))
+                    .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+                    .find_map(|v| v["error"]["message"].as_str().map(str::to_string))
+            })
+            .unwrap_or_else(|| "no audio in the response".to_string());
+        return Err(format!("HTTP {}: {}", status, msg));
+    }
+    let b64 = b64.split_once("base64,").map_or(b64.as_str(), |(_, d)| d);
+    let bytes = BASE64_STANDARD
+        .decode(b64.trim())
+        .map_err(|e| e.to_string())?;
+    // Raw samples come as 16-bit PCM; Lyria makes 48 kHz stereo
+    let bytes = if audio::kind(&bytes).is_none() {
+        audio::wav_from_pcm16(&bytes, 48000, 2)
+    } else {
+        bytes
+    };
+    Ok((bytes, text.trim().to_string()))
+}
+
+/// (base64 audio, text) from a chat completion: SSE chunks with `delta.audio.data`, or one JSON
+/// object with `message.audio.data`.
+fn song_from_response(raw: &str) -> (String, String) {
+    let mut audio = String::new();
+    let mut text = String::new();
+    let mut take = |part: &Value| {
+        let a = &part["audio"];
+        if let Some(d) = a["data"].as_str() {
+            audio.push_str(d);
+        }
+        for item in a.as_array().into_iter().flatten() {
+            if let Some(d) = item["data"].as_str().or(item["audio"]["data"].as_str()) {
+                audio.push_str(d);
+            }
+        }
+        if let Some(t) = a["transcript"].as_str() {
+            text.push_str(t);
+        }
+        if let Some(t) = part["content"].as_str() {
+            text.push_str(t);
+        }
+    };
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            take(&v["choices"][0]["message"]);
+        }
+    } else {
+        for line in raw.lines() {
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                take(&v["choices"][0]["delta"]);
+                take(&v["choices"][0]["message"]);
+            }
+        }
+    }
+    (audio, text)
 }
 
 /// What the vision model sees in an image, judged against the `request` it was made for.
@@ -961,6 +1175,7 @@ pub fn complete(
     }
     IMAGES_THIS_ANSWER.with(|n| n.set(0));
     SEARCHES_THIS_ANSWER.with(|n| n.set(0));
+    SONGS_THIS_ANSWER.with(|n| n.set(0));
     OPENABLE.with(|set| set.borrow_mut().clear());
     for m in messages.iter().filter(|m| m.role != "system") {
         allow_links(&m.content);
@@ -1050,6 +1265,21 @@ mod tests {
         assert_ne!(a, session_id("k2", "+15550001111"));
         assert_ne!(a, session_id("k1", "Z3JvdXA="));
         assert!(!a.contains("1555") && a.len() < 64);
+    }
+
+    #[test]
+    fn test_song_from_stream_and_json() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Verse \"}}]}\n\n\
+                   data: {\"choices\":[{\"delta\":{\"audio\":{\"data\":\"AAEC\"}}}]}\n\n\
+                   : keep-alive\n\
+                   data: {\"choices\":[{\"delta\":{\"audio\":{\"data\":\"AwQF\",\"transcript\":\"one\"}}}]}\n\n\
+                   data: [DONE]\n";
+        assert_eq!(
+            song_from_response(sse),
+            ("AAECAwQF".to_string(), "Verse one".to_string())
+        );
+        let json = r#"{"choices":[{"message":{"content":"","audio":{"data":"SUQz"}}}]}"#;
+        assert_eq!(song_from_response(json).0, "SUQz");
     }
 
     #[test]

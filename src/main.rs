@@ -1,4 +1,5 @@
 mod agent;
+mod audio;
 mod cards;
 mod config;
 mod crypto;
@@ -77,6 +78,10 @@ fn main() {
         image_models: config.image_models.clone(),
         mcp_config: config.mcp_config.clone(),
         vision_model: config.vision_model.clone(),
+        audio_model: config.audio_model.clone(),
+        song_api_url: config.song_api_url.clone(),
+        song_api_key: config.song_api_key.clone(),
+        song_model: config.song_model.clone(),
         attachments_dir: config.attachments_dir.clone(),
         session_key: config.state_key.clone(),
         admins: config.admins.clone(),
@@ -272,6 +277,12 @@ fn main() {
                 .filter(|a| is_card_upload(a))
                 .cloned()
                 .collect();
+            let sounds: Vec<signal::Attachment> = msg
+                .attachments
+                .iter()
+                .filter(|a| is_audio(a))
+                .cloned()
+                .collect();
 
             if let Some(group_id) = msg.group_id.clone() {
                 last_message_at.insert(group_id.clone(), Instant::now());
@@ -281,7 +292,9 @@ fn main() {
                     let cmd = extract_command(&msg.text, &msg.quote);
                     let has_files = !images.is_empty();
                     // Cards are imported here, before commands, so "persona N" can follow
-                    let viewed = handle_files(&config, &mut cards, &group_id, &images, true, &msg);
+                    let mut viewed =
+                        handle_files(&config, &mut cards, &group_id, &images, true, &msg);
+                    viewed.extend(listen(&group_id, &sounds, &msg));
                     for note in &viewed {
                         msg.text.push_str("\n\n");
                         msg.text.push_str(note);
@@ -324,6 +337,19 @@ fn main() {
                         msg.text.push_str(&note);
                     }
                 }
+                if !sounds.is_empty() {
+                    let notes = if sessions.is_stay_active(&group_id) {
+                        listen(&group_id, &sounds, &msg)
+                    } else {
+                        vec!["[sent an audio clip]".to_string()]
+                    };
+                    for note in notes {
+                        if !msg.text.is_empty() {
+                            msg.text.push_str("\n\n");
+                        }
+                        msg.text.push_str(&note);
+                    }
+                }
                 if msg.text.is_empty() {
                     continue;
                 }
@@ -356,6 +382,12 @@ fn main() {
                         msg.text.push_str("\n\n");
                         msg.text.push_str(note);
                     }
+                }
+                for note in listen(&sender, &sounds, &msg) {
+                    if !msg.text.is_empty() {
+                        msg.text.push_str("\n\n");
+                    }
+                    msg.text.push_str(&note);
                 }
                 if msg.text.is_empty() {
                     continue;
@@ -1486,6 +1518,39 @@ fn is_card_upload(a: &signal::Attachment) -> bool {
             .any(|ext| name.ends_with(ext))
 }
 
+/// Voice messages and audio files.
+fn is_audio(a: &signal::Attachment) -> bool {
+    let name = a.filename.as_deref().unwrap_or("").to_lowercase();
+    a.content_type.starts_with("audio/")
+        || [".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+}
+
+/// Largest audio file the bot listens to.
+const MAX_LISTEN_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Listens to the audio in a message; one note per clip for the conversation.
+fn listen(chat: &str, files: &[signal::Attachment], msg: &signal::Message) -> Vec<String> {
+    let caption = display_text(msg);
+    let mut notes = Vec::new();
+    for file in files {
+        if file.size > MAX_LISTEN_BYTES {
+            notes.push("[sent an audio file too big to listen to]".to_string());
+            continue;
+        }
+        match signal::download_attachment(&file.id, chat) {
+            Ok(bytes) => {
+                println!("Audio received for listening");
+                let name = file.filename.as_deref().unwrap_or("");
+                notes.push(agent::listen_to_audio(&bytes, name, &caption));
+            }
+            Err(e) => eprintln!("Attachment download failed: {}", e),
+        }
+    }
+    notes
+}
+
 /// What to tell someone whose upload isn't a usable card.
 fn card_upload_error(e: &tavern::CardFileError) -> String {
     match e {
@@ -2326,6 +2391,12 @@ mod tests {
         assert!(is_card_upload(&a("application/json", None)));
         assert!(!is_card_upload(&a("application/pdf", Some("report.pdf"))));
         assert!(!is_card_upload(&a("audio/aac", None)));
+        assert!(is_audio(&a("audio/aac", None)));
+        assert!(is_audio(&a(
+            "application/octet-stream",
+            Some("Track 01.FLAC")
+        )));
+        assert!(!is_audio(&a("image/png", Some("cover.png"))));
     }
 
     #[test]
@@ -2984,6 +3055,10 @@ mod tests {
             image_models: Vec::new(),
             mcp_config: "/nonexistent/mcp.json".to_string(),
             vision_model: String::new(),
+            audio_model: String::new(),
+            song_api_url: String::new(),
+            song_api_key: String::new(),
+            song_model: String::new(),
             summary_prompt: "summary".to_string(),
             scheduled_summary_prompt: "scheduled".to_string(),
             dm_prompt: "dm".to_string(),

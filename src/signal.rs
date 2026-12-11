@@ -626,16 +626,30 @@ pub fn send_image(to: &str, caption: &str, png: &[u8]) -> Result<(), String> {
 
 /// Send several images in one message (shown as an album, in order), each as (file name, bytes).
 pub fn send_images(to: &str, caption: &str, images: &[(String, Vec<u8>)]) -> Result<(), String> {
-    use base64::prelude::*;
-    let attachments: Vec<String> = images
+    let files: Vec<(String, &str, Vec<u8>)> = images
         .iter()
-        .map(|(name, data)| {
+        .map(|(name, data)| (name.clone(), "image/png", data.clone()))
+        .collect();
+    send_files(to, caption, &files)
+}
+
+/// Send files in one message, each as (file name, MIME type, bytes).
+pub fn send_files(
+    to: &str,
+    caption: &str,
+    files: &[(String, &str, Vec<u8>)],
+) -> Result<(), String> {
+    use base64::prelude::*;
+    let attachments: Vec<String> = files
+        .iter()
+        .map(|(name, mime, data)| {
             let safe: String = name
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
                 .collect();
             format!(
-                "data:image/png;filename={};base64,{}",
+                "data:{};filename={};base64,{}",
+                mime,
                 safe,
                 BASE64_STANDARD.encode(data)
             )

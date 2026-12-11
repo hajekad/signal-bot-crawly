@@ -39,6 +39,8 @@ cargo clippy
 | `READ_RECEIPTS` | No | `true` | Send read receipts |
 | `IMAGE_API_URL` / `IMAGE_API_KEY` | No | Open WebUI's engine | OpenAI-compatible image API for the agent's generate_image |
 | `IMAGE_MODEL` / `IMAGE_MODELS` | No | `z-image-turbo` / all | Default image model / allow-list the agent picks from |
+| `AUDIO_MODEL` | No | `xiaomi/mimo-v2.6-pro` | Listens to voice messages and music (`none` turns it off) |
+| `SONG_API_KEY` / `SONG_API_URL` / `SONG_MODEL` | No | off / OpenRouter / `google/lyria-3-pro-preview` | `generate_song`, called directly and without ZDR |
 | `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
 | `OPEN_WEBUI_URL` | No | `http://open-webui:8080` | Open WebUI endpoint |
 | `OLLAMA_MODEL` | No | `gpt-oss:20b` | Default LLM model |
@@ -76,6 +78,7 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 | `http.rs` | Hand-written HTTP/1.1 client with chunked transfer encoding, Bearer auth, retry logic |
 | `agent.rs` | Tools for the model (web search, art-directed images, Open WebUI skills, MCP tools) and the tool loop |
 | `mcp.rs` | MCP client: Streamable HTTP (HTTPS via ureq/rustls) and stdio; parses Open WebUI connections and `mcpServers` JSON |
+| `audio.rs` | Audio format sniffing, PCM to WAV, ffmpeg conversion over pipes |
 | `web.rs` | `read_page` tool: public-only fetch (no loopback/private, per-hop redirect checks), HTML to text with JSON-LD |
 | `json.rs` | Key-extractor scanner still used for some Open WebUI responses (everything else uses `serde_json`) |
 | `scheduler.rs` | Cron-like scheduling with calendar math (leap years, month lengths, UTC) |
