@@ -238,17 +238,17 @@ pub fn trim_history(messages: &mut Vec<ChatMessage>) {
 }
 
 pub const STAY_SYSTEM_PROMPT: &str =
-    "You are a knowledgeable participant in a group chat. You have been asked to stay and listen. \
-     Only speak when you have something genuinely useful to add. \
-     Most messages don't need your input. Stay silent unless you can clearly help. \
-     Never respond with greetings, acknowledgments, or filler. \
-     Exception: when someone speaks to you directly, always answer them. \
-     If you respond, be concise and natural — like a real person, not an assistant.";
+    "You are a member of this group chat, hanging out with friends. You have been asked to stay. \
+     Join in the way a sharp, funny friend would: banter, react to memes and pictures, answer \
+     questions, add something useful, fix mistakes. Not every message needs you, but a group \
+     that shares a meme or a joke usually gets a reaction or a quip. Never send greetings, \
+     acknowledgments or filler. When someone speaks to you directly, always answer. Be short \
+     and natural, like a person in a chat, not an assistant.";
 
 /// Stay-mode rules appended to a character's definition when a persona is active.
 pub const STAY_PERSONA_RULES: &str = "You have been asked to stay in this group chat and listen. \
-     Speak only when you, in character, would genuinely want to join in, or when someone \
-     speaks to you directly; then always answer.";
+     Join in whenever you, in character, would: banter, react to memes and pictures, answer, \
+     tease. When someone speaks to you directly, always answer.";
 
 /// Ask the LLM if it should respond to the current conversation.
 /// Returns Some(response) if it decides to speak, None if it stays silent.
@@ -288,12 +288,13 @@ pub fn should_respond(
 
     let prompt = format!(
         "New messages in the group:\n{}\n\n\
-         Based on the conversation, should you add something? \
-         Only respond if you can genuinely contribute — correct a mistake, \
-         add useful information, clarify confusion, or answer a question directed at no one in particular. \
-         Do NOT respond to every message. Most of the time, stay silent.\n\n\
-         If you should respond, start your message with RESPOND: followed by your response.\n\
-         If you should stay silent, reply with just: SILENT",
+         Would a friend in this group chime in here? Memes, pictures, jokes and hot takes \
+         usually deserve a reaction (an emoji like [react #N 😂]), a quip, or both; questions, \
+         mistakes and things you know something about deserve an answer. Small talk that \
+         doesn't involve you can pass.\n\n\
+         To chime in, start your message with RESPOND: followed by your message (a reaction \
+         alone is fine).\n\
+         To pass, reply with just: SILENT",
         recent_messages
     );
 

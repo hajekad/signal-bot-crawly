@@ -151,6 +151,7 @@ fn main() {
         if group_models.get(&stay_key(&g.id)).is_some() {
             let model = group_models.get(&g.id).unwrap_or(config.model.as_str());
             sessions.start_stay(&g.id, model, 0);
+            println!("Stay mode restored");
         }
     }
     // Persona conversations per chat (in memory only)
