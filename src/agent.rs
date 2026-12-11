@@ -304,7 +304,8 @@ fn build() -> Registry {
             json!({"type": "object", "properties": {
                 "prompt": {"type": "string", "description": "The music: genre, mood, tempo, instruments, vocals, structure"},
                 "lyrics": {"type": "string", "description": "The words to sing, with [Verse], [Chorus] and [Bridge] sections; leave out for instrumental"},
-                "title": {"type": "string", "description": "A short title, used as the file name"}},
+                "title": {"type": "string", "description": "A short title, used as the file name"},
+                "with_image": {"type": "boolean", "description": "Give the music model the last image in this chat (an album cover, a photo, one you made) to shape the song"}},
                 "required": ["prompt"]}),
             Route::GenerateSong,
         );
@@ -586,7 +587,12 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                 "That's the song for this answer. Reply now; they can ask for another.".to_string()
             } else {
                 SONGS_THIS_ANSWER.with(|n| n.set(made + 1));
-                match generate_song(s, &args) {
+                let image = args["with_image"]
+                    .as_bool()
+                    .unwrap_or(false)
+                    .then(|| last_image(to).map(|(img, _)| img))
+                    .flatten();
+                match generate_song(s, &args, image.as_deref()) {
                     Ok((song, notes)) => {
                         let (mime, ext, bytes) = audio::for_sending(song);
                         let title = args["title"].as_str().unwrap_or("").trim();
@@ -817,7 +823,11 @@ pub fn listen_to_audio(clip: &[u8], file_name: &str, caption: &str) -> String {
 
 /// (song bytes, notes) from the music model on Cloudflare. The answer is a link to the audio,
 /// fetched right away. Gateway logging is off for the request.
-fn generate_song(s: &Settings, args: &Value) -> Result<(Vec<u8>, String), String> {
+fn generate_song(
+    s: &Settings,
+    args: &Value,
+    image: Option<&[u8]>,
+) -> Result<(Vec<u8>, String), String> {
     let prompt = args["prompt"].as_str().unwrap_or("").trim();
     if prompt.is_empty() {
         return Err("no prompt".to_string());
@@ -826,7 +836,12 @@ fn generate_song(s: &Settings, args: &Value) -> Result<(Vec<u8>, String), String
         .as_str()
         .map(str::trim)
         .filter(|l| !l.is_empty());
-    let input = song_input(&s.song_model, prompt, lyrics);
+    let mut input = song_input(&s.song_model, prompt, lyrics);
+    // Lyria takes a picture alongside the prompt
+    if let Some(img) = image.filter(|_| !s.song_model.starts_with("minimax/")) {
+        use base64::prelude::*;
+        input["image"] = json!(BASE64_STANDARD.encode(img));
+    }
     let body = json!({"model": s.song_model, "input": input});
     let agent = mcp::http_agent(Duration::from_secs(600));
     let mut resp = agent
