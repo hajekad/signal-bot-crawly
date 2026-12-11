@@ -772,7 +772,7 @@ fn main() {
 
         // Handle stay mode — check if bot should respond in active groups
         {
-            // Auto-shutdown idle stay sessions (3 min timeout)
+            // Auto-shutdown idle stay sessions (6 min timeout)
             let expired = sessions.expire_idle_stays();
             for id in &expired {
                 group_models.remove(&stay_key(id));

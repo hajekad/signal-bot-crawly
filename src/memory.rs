@@ -24,7 +24,7 @@ impl ChatMessage {
     }
 }
 
-const STAY_IDLE_TIMEOUT_SECS: u64 = 180; // 3 minutes
+const STAY_IDLE_TIMEOUT_SECS: u64 = 360; // 6 minutes
 /// Older turns are dropped beyond this, so a long session can't grow without bound
 const MAX_SESSION_MESSAGES: usize = 60;
 
@@ -119,7 +119,7 @@ impl SessionManager {
         }
     }
 
-    /// End any stay sessions idle for more than 3 minutes. Returns list of expired group IDs.
+    /// End any stay sessions idle for more than 6 minutes. Returns list of expired group IDs.
     pub fn expire_idle_stays(&mut self) -> Vec<String> {
         let now = now_secs();
         let expired: Vec<String> = self
