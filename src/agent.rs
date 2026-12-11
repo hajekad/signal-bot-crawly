@@ -842,8 +842,10 @@ fn generate_song(s: &Settings, args: &Value) -> Result<(Vec<u8>, String), String
         .limit(16 * 1024 * 1024)
         .read_json()
         .map_err(|e| e.to_string())?;
-    let url = v["result"]["audio"]
+    // Third-party models nest their output: {"result": {"state", "result": {"audio"}}}
+    let url = v["result"]["result"]["audio"]
         .as_str()
+        .or(v["result"]["audio"].as_str())
         .filter(|u| u.starts_with("https://"));
     let Some(url) = url.filter(|_| status == 200) else {
         let msg = v["errors"][0]["message"]
@@ -851,7 +853,7 @@ fn generate_song(s: &Settings, args: &Value) -> Result<(Vec<u8>, String), String
             .or(v["error"]["message"].as_str())
             .or(v["error"].as_str())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("no song in the answer (state: {})", v["state"]));
+            .unwrap_or_else(|| format!("no song in the answer (state: {})", v["result"]["state"]));
         return Err(format!("HTTP {}: {}", status, msg));
     };
     let mut audio = agent.get(url).call().map_err(|e| e.to_string())?;
