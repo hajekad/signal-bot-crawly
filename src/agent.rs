@@ -557,21 +557,21 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
             } else {
                 IMAGES_THIS_ANSWER.with(|n| n.set(made + 1));
                 match generate_image(s, &args) {
-                    Ok((model, png)) => {
+                    Ok((_, png)) => {
                         let request = args["prompt"].as_str().unwrap_or("").to_string();
                         remember_image(to, &png, &request);
                         let check = look(s, &png, &request, "");
                         match signal::send_images(to, "", &[("image.png".to_string(), png)]) {
                             Ok(()) => match check {
                                 Some(seen) => format!(
-                                    "The image ({}) has been sent to the chat. A careful look at it: \
+                                    "The image has been sent to the chat. A careful look at it: \
                                      {}\n\nIf it clearly misses what was asked (wrong anatomy or \
                                      count, missing details), say so in one line, improve the prompt \
                                      and generate again. Otherwise finish the rest of the request \
                                      (e.g. set it as your profile picture if asked) and reply briefly.",
-                                    model, seen
+                                    seen
                                 ),
-                                None => format!("The image ({}) has been sent to the chat.", model),
+                                None => "The image has been sent to the chat.".to_string(),
                             },
                             Err(e) => format!("The image was made but could not be sent: {}", e),
                         }
