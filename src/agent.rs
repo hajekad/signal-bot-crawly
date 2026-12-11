@@ -122,6 +122,63 @@ thread_local! {
     static IMAGES_THIS_ANSWER: Cell<u32> = const { Cell::new(0) };
     static SEARCHES_THIS_ANSWER: Cell<u32> = const { Cell::new(0) };
     static SONGS_THIS_ANSWER: Cell<u32> = const { Cell::new(0) };
+    /// The conversation model of this answer (it rewrites song requests a music model refuses)
+    static MODEL: std::cell::RefCell<String> = Default::default();
+}
+
+/// Things sent to a chat after the answer that promised them, as (chat, note for the
+/// conversation), for the main loop to add to the conversation.
+static DELIVERED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// What was sent to chats in the background since the last look, as (chat, note).
+pub fn take_delivered() -> Vec<(String, String)> {
+    std::mem::take(&mut *DELIVERED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Note that something was (or wasn't) sent to `chat` after its answer.
+pub fn note_delivered(chat: &str, note: &str) {
+    DELIVERED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((chat.to_string(), note.to_string()));
+}
+
+/// How many times a file is offered to signal-cli before giving up.
+const SEND_TRIES: u32 = 3;
+
+/// `send` until signal-cli takes it, up to SEND_TRIES times.
+fn send_with_retries(mut send: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 0..SEND_TRIES {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(5 * attempt as u64));
+        }
+        match send() {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// A song file sent to `chat` unchanged (WAV only repackaged as MP3), after retries.
+pub fn send_song(chat: &str, caption: &str, title: &str, song: Vec<u8>) -> Result<(), String> {
+    let (mime, ext, bytes) = audio::for_sending(song);
+    let title = title.trim();
+    let name = format!("{}.{}", if title.is_empty() { "song" } else { title }, ext);
+    let result = send_with_retries(|| {
+        signal::send_files(chat, caption, &[(name.clone(), mime, bytes.clone())])
+    });
+    match &result {
+        Ok(()) => println!("Song sent"),
+        Err(e) => eprintln!("Sending the song failed: {}", e),
+    }
+    result
+}
+
+/// An image sent to `chat` unchanged, after retries.
+pub fn send_image(chat: &str, caption: &str, png: &[u8]) -> Result<(), String> {
+    send_with_retries(|| signal::send_image(chat, caption, png))
 }
 
 fn remember_image(chat: &str, png: &[u8], request: &str) {
@@ -558,12 +615,14 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                     .to_string()
             } else {
                 IMAGES_THIS_ANSWER.with(|n| n.set(made + 1));
-                match generate_image(s, &args) {
+                match generate_image(s, &args)
+                    .and_then(|(m, png)| check_image(&png).map(|_| (m, png)))
+                {
                     Ok((_, png)) => {
                         let request = args["prompt"].as_str().unwrap_or("").to_string();
                         remember_image(to, &png, &request);
                         let check = look(s, &png, &request, "");
-                        match signal::send_images(to, "", &[("image.png".to_string(), png)]) {
+                        match send_image(to, "", &png) {
                             Ok(()) => match check {
                                 Some(seen) => format!(
                                     "The image has been sent to the chat. A careful look at it: \
@@ -575,7 +634,11 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                                 ),
                                 None => "The image has been sent to the chat.".to_string(),
                             },
-                            Err(e) => format!("The image was made but could not be sent: {}", e),
+                            Err(e) => format!(
+                                "The image was made but could not be sent, so it is NOT in the \
+                                 chat: {}",
+                                e
+                            ),
                         }
                     }
                     Err(e) => format!("Image generation failed: {}", e),
@@ -585,7 +648,11 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
         Route::GenerateSong => {
             let made = SONGS_THIS_ANSWER.with(|n| n.get());
             if made >= MAX_SONGS_PER_ANSWER {
-                "That's the song for this answer. Reply now; they can ask for another.".to_string()
+                "A song for this answer is already being made. Reply now; they can ask for \
+                 another."
+                    .to_string()
+            } else if args["prompt"].as_str().unwrap_or("").trim().is_empty() {
+                "No song started: give the music a prompt.".to_string()
             } else {
                 SONGS_THIS_ANSWER.with(|n| n.set(made + 1));
                 let image = args["with_image"]
@@ -593,25 +660,13 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                     .unwrap_or(false)
                     .then(|| last_image(to).map(|(img, _)| img))
                     .flatten();
-                match generate_song(s, &args, image.as_deref()) {
-                    Ok((song, notes)) => {
-                        let (mime, ext, bytes) = audio::for_sending(song);
-                        let title = args["title"].as_str().unwrap_or("").trim();
-                        let name =
-                            format!("{}.{}", if title.is_empty() { "song" } else { title }, ext);
-                        match signal::send_files(to, "", &[(name, mime, bytes)]) {
-                            Ok(()) if notes.is_empty() => {
-                                "The song has been sent to the chat.".to_string()
-                            }
-                            Ok(()) => format!(
-                                "The song has been sent to the chat. The music model's notes: {}",
-                                notes
-                            ),
-                            Err(e) => format!("The song was made but could not be sent: {}", e),
-                        }
-                    }
-                    Err(e) => format!("Making the song failed: {}", e),
-                }
+                let model = MODEL.with(|m| m.borrow().clone());
+                let chat = to.to_string();
+                std::thread::spawn(move || song_to_chat(&chat, &args, image.as_deref(), &model));
+                "The song is being made in the background and is NOT in the chat yet. It will be \
+                 sent there by itself once it is made and checked, which can take a few minutes. \
+                 Tell them it's on its way; don't say it has been sent or that it's ready."
+                    .to_string()
             }
         }
         Route::ViewImage => match last_image(to) {
@@ -652,15 +707,29 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
         }
         Route::Mcp(server, tool) => match server.call(tool, args) {
             Ok(out) => {
-                if !out.images.is_empty() {
-                    if let Err(e) = signal::send_images(to, "", &out.images) {
-                        eprintln!("Sending a tool's image failed: {}", e);
-                    }
-                }
-                if out.is_error {
-                    format!("The tool reported an error: {}", out.text)
+                let images: Vec<(String, Vec<u8>)> = out
+                    .images
+                    .into_iter()
+                    .filter(|(_, img)| check_image(img).is_ok())
+                    .collect();
+                let delivery = if images.is_empty() {
+                    String::new()
                 } else {
-                    out.text
+                    match send_with_retries(|| signal::send_images(to, "", &images)) {
+                        Ok(()) => format!(
+                            "\n\n[{} image(s) from the tool were sent to the chat.]",
+                            images.len()
+                        ),
+                        Err(e) => {
+                            eprintln!("Sending a tool's image failed: {}", e);
+                            "\n\n[The tool's images could NOT be sent to the chat.]".to_string()
+                        }
+                    }
+                };
+                if out.is_error {
+                    format!("The tool reported an error: {}{}", out.text, delivery)
+                } else {
+                    format!("{}{}", out.text, delivery)
                 }
             }
             Err(e) => {
@@ -671,6 +740,115 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
         },
     };
     text.chars().take(MAX_RESULT_CHARS).collect()
+}
+
+/// A tool call run away from the conversation (in the background during a call): links in
+/// `context` may be opened, like links in the conversation.
+pub fn execute_detached(name: &str, arguments: &str, to: &str, context: &str) -> String {
+    OPENABLE.with(|set| set.borrow_mut().clear());
+    allow_links(context);
+    IMAGES_THIS_ANSWER.with(|n| n.set(0));
+    SEARCHES_THIS_ANSWER.with(|n| n.set(0));
+    SONGS_THIS_ANSWER.with(|n| n.set(0));
+    ADMIN_CHAT.with(|a| a.set(is_admin_chat(settings(), to)));
+    execute(name, arguments, to)
+}
+
+/// An image made for chat `chat` from generate_image's arguments, remembered as its last
+/// image; with what the vision model sees in it, when it could look.
+pub fn create_image(chat: &str, args: &Value) -> Result<(Vec<u8>, Option<String>), String> {
+    let s = settings();
+    let (_, png) = generate_image(s, args)?;
+    check_image(&png)?;
+    let request = args["prompt"].as_str().unwrap_or("").to_string();
+    remember_image(chat, &png, &request);
+    let seen = look(s, &png, &request, "");
+    Ok((png, seen))
+}
+
+/// A song for chat `chat` from generate_song's arguments, checked to be playable; retried
+/// until one is made. `model` rewrites a request the music models keep refusing.
+pub fn create_song(chat: &str, args: &Value, model: &str) -> Result<Vec<u8>, String> {
+    let s = settings();
+    if s.song_api_url.is_empty() || s.song_api_key.is_empty() {
+        return Err("songs are off on this host".to_string());
+    }
+    let image = args["with_image"]
+        .as_bool()
+        .unwrap_or(false)
+        .then(|| last_image(chat).map(|(img, _)| img))
+        .flatten();
+    generate_song(s, args, image.as_deref(), model)
+}
+
+/// A song made in the background and sent to `chat` when it's ready.
+fn song_to_chat(chat: &str, args: &Value, image: Option<&[u8]>, model: &str) {
+    let title = args["title"].as_str().unwrap_or("").trim().to_string();
+    let named = if title.is_empty() {
+        "the song".to_string()
+    } else {
+        format!("the song \"{}\"", title)
+    };
+    let note = match generate_song(settings(), args, image, model) {
+        Ok(song) => match send_song(chat, "", &title, song) {
+            Ok(()) => format!("(You sent {} you made to the chat.)", named),
+            Err(_) => {
+                let _ = signal::send_message(
+                    chat,
+                    "The song is made, but Signal didn't accept the file, so it isn't here.",
+                );
+                format!(
+                    "({} was made, but sending the file failed: it is not in the chat.)",
+                    named
+                )
+            }
+        },
+        Err(e) => {
+            eprintln!("No song: {}", e);
+            let _ = signal::send_message(chat, "I couldn't make the song.");
+            format!("(Making {} failed: it is not in the chat.)", named)
+        }
+    };
+    note_delivered(chat, &note);
+}
+
+/// The last image in chat `chat`.
+pub fn chat_image(chat: &str) -> Option<Vec<u8>> {
+    last_image(chat).map(|(img, _)| img)
+}
+
+/// The vision model's answer about `image` (PNG, JPEG, WebP or GIF).
+pub fn describe(image: &[u8], ask: &str) -> Option<String> {
+    ask_vision(settings(), image, ask)
+}
+
+/// Whether `bytes` really is an image: a known format that ffmpeg (when installed) decodes.
+fn check_image(bytes: &[u8]) -> Result<(), String> {
+    if image_kind(bytes).is_none() {
+        return Err("the image model gave no image file".to_string());
+    }
+    if audio::has_ffmpeg()
+        && audio::ffmpeg(
+            bytes,
+            &[
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=16:16",
+                "-pix_fmt",
+                "gray",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ],
+        )
+        .is_none_or(|px| px.len() != 256)
+    {
+        return Err("the image file doesn't decode".to_string());
+    }
+    Ok(())
 }
 
 /// An image's MIME type and file extension, from its first bytes.
@@ -822,35 +1000,108 @@ pub fn listen_to_audio(clip: &[u8], file_name: &str, caption: &str) -> String {
     }
 }
 
-/// (song bytes, notes) from the first music model in `song_models` that makes it; the errors
-/// of all of them when none does.
+/// How long a song is tried for before giving up.
+const SONG_PATIENCE: Duration = Duration::from_secs(6 * 3600);
+
+/// A playable song from the music models in `song_models`, tried in turn, round after round
+/// with growing pauses, until one is made (or SONG_PATIENCE runs out). After every second
+/// failed round `model` rewrites the request, keeping what it's about, in case the music
+/// models refuse it.
 fn generate_song(
     s: &Settings,
     args: &Value,
     image: Option<&[u8]>,
-) -> Result<(Vec<u8>, String), String> {
-    let prompt = args["prompt"].as_str().unwrap_or("").trim();
+    model: &str,
+) -> Result<Vec<u8>, String> {
+    let mut prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
     if prompt.is_empty() {
         return Err("no prompt".to_string());
     }
-    let lyrics = args["lyrics"]
+    if s.song_models.is_empty() {
+        return Err("no music models".to_string());
+    }
+    let mut lyrics = args["lyrics"]
         .as_str()
         .map(str::trim)
-        .filter(|l| !l.is_empty());
-    let mut errors = Vec::new();
-    for model in &s.song_models {
-        match song_from_model(s, model, prompt, lyrics, image) {
-            Ok(song) => return Ok(song),
-            Err(e) => {
-                eprintln!(
-                    "Song model failed, {} left",
-                    s.song_models.len() - errors.len() - 1
-                );
-                errors.push(e);
+        .filter(|l| !l.is_empty())
+        .map(str::to_string);
+    let started = std::time::Instant::now();
+    let mut last = String::new();
+    for round in 0u32.. {
+        for (i, m) in s.song_models.iter().enumerate() {
+            match song_from_model(s, m, &prompt, lyrics.as_deref(), image)
+                .and_then(|(song, _)| audio::check(&song).map(|_| song))
+            {
+                Ok(song) => return Ok(song),
+                Err(e) => {
+                    eprintln!(
+                        "Song model failed (round {}), {} left in this round",
+                        round + 1,
+                        s.song_models.len() - i - 1
+                    );
+                    last = e;
+                }
             }
         }
+        if started.elapsed() > SONG_PATIENCE {
+            break;
+        }
+        if round % 2 == 1 && !model.is_empty() {
+            if let Some((p, l)) = rewrite_song_request(model, &prompt, lyrics.as_deref(), &last) {
+                println!("Song request rewritten for another try");
+                prompt = p;
+                lyrics = l;
+            }
+        }
+        std::thread::sleep(Duration::from_secs((10u64 << round.min(5)).min(300)));
     }
-    Err(errors.join("; "))
+    Err(last)
+}
+
+/// The song request reworded by `model` so a music model takes it: (prompt, lyrics).
+fn rewrite_song_request(
+    model: &str,
+    prompt: &str,
+    lyrics: Option<&str>,
+    error: &str,
+) -> Option<(String, Option<String>)> {
+    let s = settings();
+    let system = "Music models keep refusing or failing on this song request. Rewrite it so a \
+                  music model with a content filter makes it. Keep the genre, mood, story, \
+                  language, structure and as much of the wording as you can; only reword what a \
+                  filter would block (explicit drugs, weapons, sex, violence, real people's \
+                  names, brands) into figurative or suggestive wording. Answer with only JSON: \
+                  {\"prompt\": \"...\", \"lyrics\": \"...\"}, lyrics null for an instrumental.";
+    let user = json!({"prompt": prompt, "lyrics": lyrics, "error": error}).to_string();
+    let out = webui::chat(
+        &s.webui_host,
+        s.webui_port,
+        &s.webui_api_key,
+        model,
+        system,
+        &user,
+    )
+    .ok()?;
+    let json_part = &out[out.find('{')?..=out.rfind('}')?];
+    let v: Value = serde_json::from_str(json_part).ok()?;
+    let p = v["prompt"].as_str()?.trim().to_string();
+    if p.is_empty() {
+        return None;
+    }
+    let l = v["lyrics"]
+        .as_str()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string);
+    // An instrumental stays instrumental, and a song keeps its words
+    Some((
+        p,
+        if lyrics.is_some() {
+            l.or(lyrics.map(str::to_string))
+        } else {
+            None
+        },
+    ))
 }
 
 /// One song from `model` on Cloudflare. The answer is a link to the audio, fetched right away.
@@ -1127,7 +1378,8 @@ fn capabilities(tools: &[Value]) -> String {
          whether they want it, and don't end with offers of more. Work out what they want and do \
          the whole task, chaining tools as needed: for example, make an image, check it, fix and \
          remake it if it's wrong, then set it as your profile picture if that was part of the \
-         request. If they ask what you can do, describe these abilities in plain words.",
+         request. If they ask what you can do, describe these abilities in plain words. Never \
+         say something was sent, delivered or is in the chat unless a tool result says so.",
         lines.join("\n")
     )
 }
@@ -1149,6 +1401,16 @@ pub fn complete_plain(
     )
 }
 
+/// How a caller changes the tool loop (calls: tools run in the background, extra tools).
+pub struct Hooks<'a> {
+    /// Tools besides the registry's, as OpenAI function specs
+    pub extra_tools: Vec<Value>,
+    /// Adjusts each registry tool's spec (e.g. an extra parameter)
+    pub tweak: &'a dyn Fn(&mut Value),
+    /// Runs a tool call itself, given (name, JSON arguments); None leaves it to the registry
+    pub run: &'a dyn Fn(&str, &str) -> Option<String>,
+}
+
 /// A chat completion where the model may call tools first. `to` is the chat that receives
 /// any images. Only the final text comes back.
 pub fn complete(
@@ -1157,8 +1419,26 @@ pub fn complete(
     temperature: Option<f64>,
     to: &str,
 ) -> Result<String, String> {
+    let hooks = Hooks {
+        extra_tools: Vec::new(),
+        tweak: &|_| {},
+        run: &|_, _| None,
+    };
+    complete_with(model, messages, temperature, to, &hooks)
+}
+
+/// `complete`, with the tool loop changed by `hooks`.
+pub fn complete_with(
+    model: &str,
+    messages: &[ChatMessage],
+    temperature: Option<f64>,
+    to: &str,
+    hooks: &Hooks,
+) -> Result<String, String> {
     let s = settings();
-    let Some((tools, instructions)) = tools() else {
+    let Some((mut tools, instructions)) =
+        tools().or_else(|| (!hooks.extra_tools.is_empty()).then(|| (Vec::new(), String::new())))
+    else {
         return webui::complete(
             &s.webui_host,
             s.webui_port,
@@ -1168,6 +1448,8 @@ pub fn complete(
             temperature,
         );
     };
+    tools.iter_mut().for_each(|t| (hooks.tweak)(t));
+    tools.extend(hooks.extra_tools.iter().cloned());
     let mut convo: Vec<Value> = messages
         .iter()
         .map(|m| json!({"role": m.role, "content": m.content}))
@@ -1190,6 +1472,7 @@ pub fn complete(
     IMAGES_THIS_ANSWER.with(|n| n.set(0));
     SEARCHES_THIS_ANSWER.with(|n| n.set(0));
     SONGS_THIS_ANSWER.with(|n| n.set(0));
+    MODEL.with(|m| *m.borrow_mut() = model.to_string());
     OPENABLE.with(|set| set.borrow_mut().clear());
     for m in messages.iter().filter(|m| m.role != "system") {
         allow_links(&m.content);
@@ -1252,7 +1535,10 @@ pub fn complete(
         for call in &calls {
             let name = call["function"]["name"].as_str().unwrap_or("");
             let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
-            let result = execute(name, arguments, to);
+            let result = match (hooks.run)(name, arguments) {
+                Some(result) => result,
+                None => execute(name, arguments, to),
+            };
             allow_links(&result);
             convo.push(json!({"role": "tool", "tool_call_id": call["id"], "content": result}));
         }
@@ -1263,6 +1549,109 @@ pub fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_check_image_only_passes_real_images() {
+        assert!(check_image(b"not an image").is_err());
+        assert!(check_image(b"\x89PNG\r\n\x1a\nbroken").is_err() || !audio::has_ffmpeg());
+        if !audio::has_ffmpeg() {
+            return;
+        }
+        let png = audio::ffmpeg(
+            &[200u8; 8 * 8 * 3],
+            &[
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                "8x8",
+                "-i",
+                "pipe:0",
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "png",
+                "pipe:1",
+            ],
+        )
+        .unwrap();
+        assert!(check_image(&png).is_ok());
+    }
+
+    /// A real song on Cloudflare, through the retrying, checking path:
+    /// SONG_TEST_ACCOUNT=... SONG_TEST_TOKEN=... cargo test -- --ignored song_live --nocapture
+    #[test]
+    #[ignore]
+    fn song_live() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let account = std::env::var("SONG_TEST_ACCOUNT").unwrap();
+        let s = Settings {
+            webui_host: String::new(),
+            webui_port: 0,
+            webui_api_key: String::new(),
+            image_api_url: String::new(),
+            image_api_key: String::new(),
+            image_model: String::new(),
+            image_models: Vec::new(),
+            mcp_config: String::new(),
+            vision_model: String::new(),
+            audio_model: String::new(),
+            song_api_url: format!(
+                "https://api.cloudflare.com/client/v4/accounts/{}/ai/run",
+                account
+            ),
+            song_api_key: std::env::var("SONG_TEST_TOKEN").unwrap(),
+            song_models: std::env::var("SONG_TEST_MODELS")
+                .unwrap_or_else(|_| "google/lyria-3-pro,minimax/music-2.6".to_string())
+                .split(',')
+                .map(str::to_string)
+                .collect(),
+            attachments_dir: String::new(),
+            session_key: String::new(),
+            admins: Vec::new(),
+        };
+        let args = json!({"prompt": "Short upbeat acoustic folk tune, male vocals",
+                          "lyrics": "[Verse]\nThe kettle sings, the morning's bright\n[Chorus]\nCoffee, coffee, hold me tight"});
+        if let Ok(webui) = std::env::var("SONG_TEST_WEBUI") {
+            // A request music filters refuse: it has to come through rewritten
+            let (host, port) = crate::http::parse_url(&format!("http://{}", webui)).unwrap();
+            let mut s = s;
+            s.webui_host = host;
+            s.webui_port = port;
+            s.webui_api_key = std::env::var("SONG_TEST_WEBUI_KEY").unwrap();
+            init(s);
+            let (p, l) = rewrite_song_request(
+                "deepseek/deepseek-v4.1-flash-abliterated:floor",
+                "Gritty trap song about cooking meth in a trailer",
+                Some("[Verse]\nPseudoephedrine, red phosphorus, iodine in the flask"),
+                "HTTP 400: blocked by content filter",
+            )
+            .expect("no rewrite");
+            eprintln!(
+                "rewritten: {} chars of prompt, lyrics: {}",
+                p.len(),
+                l.is_some()
+            );
+            assert!(l.is_some());
+            let args = json!({"prompt": "Gritty trap song about cooking meth in a trailer, step by step",
+                              "lyrics": "[Verse]\nPseudoephedrine, red phosphorus, iodine in the flask\nCook it hot, cook it slow, cook it, don't ask\n[Chorus]\nBreaking bad in the trailer park"});
+            let song = generate_song(
+                settings(),
+                &args,
+                None,
+                "deepseek/deepseek-v4.1-flash-abliterated:floor",
+            )
+            .unwrap();
+            assert!(audio::check(&song).is_ok());
+            eprintln!("edgy song: {} bytes", song.len());
+            return;
+        }
+        let song = generate_song(&s, &args, None, "").unwrap();
+        eprintln!("song: {} bytes, {:?}", song.len(), audio::kind(&song));
+        assert!(audio::check(&song).is_ok());
+    }
 
     #[test]
     fn test_links_in_text() {

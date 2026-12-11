@@ -1,5 +1,6 @@
 mod agent;
 mod audio;
+mod call;
 mod cards;
 mod config;
 mod crypto;
@@ -12,6 +13,7 @@ mod scheduler;
 mod signal;
 mod store;
 mod tavern;
+mod voice;
 mod web;
 mod webui;
 
@@ -87,6 +89,11 @@ fn main() {
         admins: config.admins.clone(),
     });
 
+    voice::init(config.speech.clone());
+    if voice::enabled() {
+        println!("Speech: on (voice-message replies)");
+    }
+
     // A missing socket on a cold boot exits here; the service manager restarts us.
     if let Err(e) = signal::connect(&config.signal_cli, TICK) {
         eprintln!("{}", e);
@@ -139,6 +146,18 @@ fn main() {
         .parent()
         .map(|p| p.join("cards"))
         .unwrap_or_else(|| std::path::PathBuf::from("cards"));
+    if config.calls {
+        call::start(call::Settings {
+            endpoint: config.signal_cli.clone(),
+            dm_allow: config.dm_allow.clone(),
+            model: config.model.clone(),
+            bot_name: config.bot_name.clone(),
+            dm_prompt: config.dm_prompt.clone(),
+            store_path: store_path.clone(),
+            cards_dir: cards_dir.to_string_lossy().into_owned(),
+            state_key: config.state_key.clone(),
+        });
+    }
     let mut cards = cards::CardStore::open_migrating(
         &cards_dir.to_string_lossy(),
         &config.state_key,
@@ -234,6 +253,47 @@ fn main() {
         let mut dm_chats: Vec<(String, String, signal::Message)> = Vec::new();
         // Group messages that tag the bot but aren't a command: they get a chat reply
         let mut mention_chats: Vec<(String, signal::Message)> = Vec::new();
+
+        // A call's transcript joins the DM conversation, so the chat remembers it
+        for (chat, transcript) in call::take_finished() {
+            let record = format!(
+                "[Transcript of the voice call you just had with them]\n{}",
+                transcript
+            );
+            if cards.persona(&chat) != 0 {
+                let log = roleplay.entry(chat.clone()).or_default();
+                push_user_line(log, &record);
+                log.push(memory::ChatMessage::new("assistant", "(The call ended.)"));
+                call::note_history(&chat, "", log);
+            } else {
+                let model = group_models.get(&chat).unwrap_or(config.model.as_str());
+                let session = sessions.get_or_create_dm(&chat, model);
+                session
+                    .messages
+                    .push(memory::ChatMessage::new("user", &record));
+                session
+                    .messages
+                    .push(memory::ChatMessage::new("assistant", "(The call ended.)"));
+                memory::trim_history(&mut session.messages);
+                call::note_history(&chat, "", &session.messages);
+            }
+        }
+
+        // What was sent after the answer that promised it (songs), so the chat knows
+        for (chat, note) in agent::take_delivered() {
+            let note = memory::ChatMessage::new("assistant", &note);
+            if cards.persona(&chat) != 0 {
+                if let Some(log) = roleplay.get_mut(&chat) {
+                    log.push(note);
+                    call::note_history(&chat, "", log);
+                }
+            } else if let Some(session) = sessions.dm_sessions.get_mut(&chat) {
+                session.messages.push(note);
+                call::note_history(&chat, "", &session.messages);
+            } else if let Some(session) = sessions.stay_sessions.get_mut(&chat) {
+                session.messages.push(note);
+            }
+        }
 
         // The bot's own messages, so reply chains through its answers can be followed
         for (chat, sent) in signal::take_sent() {
@@ -881,7 +941,8 @@ fn main() {
                 };
                 match reply {
                     Ok(reply) => {
-                        deliver(&send_id, &reply, known, &candidates, &msg, true);
+                        let persona = cards.persona(&group_id) != 0;
+                        deliver(&send_id, &reply, known, &candidates, &msg, true, persona);
                     }
                     Err(e) => {
                         // Spoken to: never stay silent
@@ -987,9 +1048,15 @@ fn main() {
                             let group = find_group(&groups, &group_id);
                             let send_id = group.map(|g| g.id.as_str()).unwrap_or(group_id.as_str());
                             match fresh_msgs.last() {
-                                Some(last) => {
-                                    deliver(send_id, &response, known, &fresh_msgs, last, true)
-                                }
+                                Some(last) => deliver(
+                                    send_id,
+                                    &response,
+                                    known,
+                                    &fresh_msgs,
+                                    last,
+                                    true,
+                                    persona.is_some(),
+                                ),
                                 None => {
                                     let _ = signal::send_message_tagging(send_id, &response, known);
                                 }
@@ -1017,7 +1084,8 @@ fn main() {
             let model = group_models.get(sender).unwrap_or(config.model.as_str());
             let user_name = sender_label(msg);
 
-            let reply = match cards.active(sender) {
+            let persona = cards.active(sender);
+            let reply = match persona.clone() {
                 Some(card) => {
                     let log = roleplay.entry(sender.clone()).or_default();
                     push_user_line(log, text);
@@ -1043,6 +1111,19 @@ fn main() {
                 ),
             };
 
+            // A call picks the conversation up from here
+            match &persona {
+                Some(_) => {
+                    if let Some(log) = roleplay.get(sender) {
+                        call::note_history(sender, user_name, log);
+                    }
+                }
+                None => {
+                    if let Some(session) = sessions.dm_sessions.get(sender) {
+                        call::note_history(sender, user_name, &session.messages);
+                    }
+                }
+            }
             match reply {
                 Ok(response) => {
                     deliver(
@@ -1052,6 +1133,7 @@ fn main() {
                         std::slice::from_ref(msg),
                         msg,
                         false,
+                        persona.is_some(),
                     );
                 }
                 Err(e) => {
@@ -1453,7 +1535,8 @@ fn is_emoji(s: &str) -> bool {
 }
 
 /// Sends the model's answer: its reactions, then the text (unless it was only reactions) as a
-/// swipe-reply in groups, or plain in DMs.
+/// swipe-reply in groups, or plain in DMs. A voice message is answered with one. `persona`:
+/// the text is roleplay, with *actions* that aren't spoken.
 fn deliver(
     to: &str,
     raw: &str,
@@ -1461,6 +1544,7 @@ fn deliver(
     candidates: &[signal::Message],
     default: &signal::Message,
     swipe: bool,
+    persona: bool,
 ) {
     let answer = parse_answer(raw, candidates);
     for (target, emoji) in &answer.reactions {
@@ -1473,6 +1557,24 @@ fn deliver(
             let _ = signal::send_message(to, "…");
         }
         return;
+    }
+    let target = answer.reply_to.unwrap_or(default);
+    if target.voice_note && voice::enabled() {
+        let (spoken, links) = voice::speakable(&answer.text, persona);
+        if !spoken.is_empty() {
+            match voice::voice_note(&spoken)
+                .and_then(|aac| signal::send_voice_note(to, &aac, &spoken, swipe.then_some(target)))
+            {
+                Ok(()) => {
+                    // Links can't be heard
+                    if !links.is_empty() {
+                        let _ = signal::send_message(to, &links.join("\n"));
+                    }
+                    return;
+                }
+                Err(e) => eprintln!("Voice reply failed: {}", e),
+            }
+        }
     }
     let _ = if swipe {
         signal::send_reply_tagging(to, &answer.text, known, answer.reply_to.unwrap_or(default))
@@ -1530,25 +1632,42 @@ fn is_audio(a: &signal::Attachment) -> bool {
 /// Largest audio file the bot listens to.
 const MAX_LISTEN_BYTES: u64 = 50 * 1024 * 1024;
 
-/// Listens to the audio in a message; one note per clip for the conversation.
+/// Runs `jobs` at the same time (each is a model call that mostly waits); results in order.
+fn all_at_once<T: Send>(jobs: Vec<Box<dyn FnOnce() -> T + Send + '_>>) -> Vec<T> {
+    if jobs.len() <= 1 {
+        return jobs.into_iter().map(|j| j()).collect();
+    }
+    thread::scope(|scope| {
+        let handles: Vec<_> = jobs.into_iter().map(|j| scope.spawn(j)).collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
+}
+
+/// Listens to the audio in a message, all clips at once; one note per clip for the
+/// conversation.
 fn listen(chat: &str, files: &[signal::Attachment], msg: &signal::Message) -> Vec<String> {
     let caption = display_text(msg);
-    let mut notes = Vec::new();
+    let mut jobs: Vec<Box<dyn FnOnce() -> String + Send + '_>> = Vec::new();
     for file in files {
         if file.size > MAX_LISTEN_BYTES {
-            notes.push("[sent an audio file too big to listen to]".to_string());
+            jobs.push(Box::new(|| {
+                "[sent an audio file too big to listen to]".to_string()
+            }));
             continue;
         }
         match signal::download_attachment(&file.id, chat) {
             Ok(bytes) => {
                 println!("Audio received for listening");
                 let name = file.filename.as_deref().unwrap_or("");
-                notes.push(agent::listen_to_audio(&bytes, name, &caption));
+                let caption = caption.as_str();
+                jobs.push(Box::new(move || {
+                    agent::listen_to_audio(&bytes, name, caption)
+                }));
             }
             Err(e) => eprintln!("Attachment download failed: {}", e),
         }
     }
-    notes
+    all_at_once(jobs)
 }
 
 /// What to tell someone whose upload isn't a usable card.
@@ -1609,7 +1728,7 @@ fn wants_card(a: &signal::Attachment, caption: &str) -> bool {
 /// tag, so a card dropped into the chat isn't added behind anyone's back.
 fn view_pictures(chat: &str, files: &[signal::Attachment], msg: &signal::Message) -> Vec<String> {
     let caption = display_text(msg);
-    let mut notes = Vec::new();
+    let mut jobs: Vec<Box<dyn FnOnce() -> String + Send + '_>> = Vec::new();
     for file in files {
         if file.size > MAX_VIEW_BYTES || wants_card(file, &caption) {
             continue;
@@ -1619,10 +1738,13 @@ fn view_pictures(chat: &str, files: &[signal::Attachment], msg: &signal::Message
         };
         if let Err(tavern::CardFileError::PictureOnly(_)) = tavern::read_card_file(&bytes) {
             let name = file.filename.as_deref().unwrap_or("");
-            notes.push(agent::view_sent_image(chat, &bytes, name, &caption));
+            let caption = caption.as_str();
+            jobs.push(Box::new(move || {
+                agent::view_sent_image(chat, &bytes, name, caption)
+            }));
         }
     }
-    notes
+    all_at_once(jobs)
 }
 
 fn handle_files(
@@ -1635,7 +1757,8 @@ fn handle_files(
 ) -> Vec<String> {
     let prefix = command_prefix(config, is_group);
     let caption = display_text(msg);
-    let mut notes = Vec::new();
+    // Pictures to look at, all at once after the cards are in
+    let mut pictures: Vec<(Vec<u8>, &str)> = Vec::new();
     for file in files {
         let card_intent = wants_card(file, &caption);
         let limit = if card_intent {
@@ -1676,8 +1799,7 @@ fn handle_files(
             // A plain picture: look at it, unless it was clearly meant as a card
             Err(tavern::CardFileError::PictureOnly(_)) if !card_intent => {
                 println!("Image received for viewing");
-                let name = file.filename.as_deref().unwrap_or("");
-                notes.push(agent::view_sent_image(chat, &bytes, name, &caption));
+                pictures.push((bytes, file.filename.as_deref().unwrap_or("")));
                 continue;
             }
             Err(tavern::CardFileError::NotACard) if !card_intent => continue,
@@ -1685,7 +1807,15 @@ fn handle_files(
         };
         let _ = signal::send_message(chat, &reply);
     }
-    notes
+    let caption = caption.as_str();
+    all_at_once(
+        pictures
+            .into_iter()
+            .map(|(bytes, name)| -> Box<dyn FnOnce() -> String + Send + '_> {
+                Box::new(move || agent::view_sent_image(chat, &bytes, name, caption))
+            })
+            .collect(),
+    )
 }
 
 /// Send this chat's character cards as images, numbered in order (0 = no persona).
@@ -2378,6 +2508,7 @@ mod tests {
             content_type: ct.into(),
             filename: name.map(String::from),
             size: 1,
+            voice_note: false,
         };
         assert!(is_card_upload(&a("image/jpeg", None)));
         assert!(is_card_upload(&a(
@@ -2560,6 +2691,7 @@ mod tests {
             mentions: Vec::new(),
             attachments: Vec::new(),
             reactions: Vec::new(),
+            voice_note: false,
         }
     }
 
@@ -2587,6 +2719,7 @@ mod tests {
             mentions: Vec::new(),
             attachments: Vec::new(),
             reactions: Vec::new(),
+            voice_note: false,
         }
     }
 
@@ -3059,6 +3192,14 @@ mod tests {
             song_api_url: String::new(),
             song_api_key: String::new(),
             song_models: Vec::new(),
+            speech: voice::Settings {
+                api_url: String::new(),
+                api_key: String::new(),
+                stt_model: String::new(),
+                tts_model: String::new(),
+                tts_voice: String::new(),
+            },
+            calls: false,
             summary_prompt: "summary".to_string(),
             scheduled_summary_prompt: "scheduled".to_string(),
             dm_prompt: "dm".to_string(),
@@ -3145,6 +3286,7 @@ mod tests {
             content_type: "image/png".into(),
             filename: Some(name.into()),
             size: 1,
+            voice_note: false,
         };
         assert!(wants_card(&a("World_RP.card"), ""));
         assert!(wants_card(&a("iris.json"), ""));
@@ -3190,6 +3332,7 @@ mod tests {
             mentions: Vec::new(),
             attachments: Vec::new(),
             reactions: Vec::new(),
+            voice_note: false,
         };
         assert!(msg.group_id.is_none()); // DM
     }

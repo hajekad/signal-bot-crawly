@@ -45,6 +45,11 @@ pub struct Config {
     pub song_api_key: String,
     /// Music models in order: the first that makes the song wins (SONG_MODELS, comma separated)
     pub song_models: Vec<String>,
+    /// Speech (voice-message replies, calls) on OpenRouter with zero data retention; off
+    /// without a key (OPENROUTER_API_KEY)
+    pub speech: crate::voice::Settings,
+    /// Answer Signal calls (CALLS, default on when speech is)
+    pub calls: bool,
     pub scheduled_summary_prompt: String,
     pub dm_prompt: String,
     pub search_prompt: String,
@@ -163,6 +168,34 @@ impl Config {
         if song_models.is_empty() {
             song_models.push("google/lyria-3-pro".to_string());
         }
+        let pick = |name: &str, default: &str| {
+            env::var(name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| default.to_string())
+        };
+        let speech = crate::voice::Settings {
+            api_url: pick("OPENROUTER_URL", "https://openrouter.ai/api/v1")
+                .trim_end_matches('/')
+                .to_string(),
+            api_key: env::var("OPENROUTER_API_KEY")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            stt_model: pick("STT_MODEL", "mistralai/voxtral-mini-transcribe-3-0"),
+            tts_model: pick("TTS_MODEL", "elevenlabs/eleven-flash-v2.5"),
+            tts_voice: pick("TTS_VOICE", "adam"),
+        };
+        let calls = !speech.api_key.is_empty()
+            && !matches!(
+                env::var("CALLS")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_lowercase()
+                    .as_str(),
+                "false" | "0" | "no" | "off"
+            );
         let mcp_config = env::var("MCP_CONFIG").unwrap_or_else(|_| {
             let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
             format!("{}/.config/signal-bot-crawly/mcp.json", home)
@@ -360,6 +393,8 @@ impl Config {
             song_api_url,
             song_api_key,
             song_models,
+            speech,
+            calls,
             scheduled_summary_prompt,
             dm_prompt,
             search_prompt,

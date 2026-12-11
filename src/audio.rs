@@ -1,7 +1,7 @@
 //! Audio files: what format a clip is in, and conversion through ffmpeg when it's installed.
 //! Conversion runs over pipes, so no audio touches the disk.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 /// Longest stretch of a received clip the model hears, in seconds.
@@ -30,8 +30,7 @@ pub fn kind(bytes: &[u8]) -> Option<(&'static str, &'static str, &'static str)> 
 }
 
 /// Raw 16-bit little-endian PCM wrapped in a WAV header.
-#[cfg(test)]
-fn wav_from_pcm16(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+pub fn wav_from_pcm16(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
     let data_len = pcm.len() as u32;
     let byte_rate = sample_rate * channels as u32 * 2;
     let mut out = Vec::with_capacity(44 + pcm.len());
@@ -54,10 +53,18 @@ fn wav_from_pcm16(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
 /// `input` re-encoded as MP3 by ffmpeg with the given output options; None when ffmpeg is
 /// missing or fails.
 fn ffmpeg_mp3(input: &[u8], options: &[&str]) -> Option<Vec<u8>> {
+    let mut args = vec!["-i", "pipe:0", "-vn"];
+    args.extend_from_slice(options);
+    args.extend_from_slice(&["-f", "mp3", "pipe:1"]);
+    ffmpeg(input, &args)
+}
+
+/// ffmpeg with `args` (input and output included), `input` on stdin; its stdout, or None when
+/// ffmpeg is missing or fails.
+pub fn ffmpeg(input: &[u8], args: &[&str]) -> Option<Vec<u8>> {
     let mut child = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vn"])
-        .args(options)
-        .args(["-f", "mp3", "pipe:1"])
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -72,6 +79,140 @@ fn ffmpeg_mp3(input: &[u8], options: &[&str]) -> Option<Vec<u8>> {
     let out = child.wait_with_output().ok()?;
     let _ = writer.join();
     (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+}
+
+/// Whether ffmpeg can be run here.
+pub fn has_ffmpeg() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+/// Whether `bytes` really is playable audio: a known format that ffmpeg (when installed)
+/// decodes from start to end into at least a second of sound that isn't silence.
+pub fn check(bytes: &[u8]) -> Result<(), String> {
+    if kind(bytes).is_none() {
+        return Err("not an audio file".to_string());
+    }
+    if !has_ffmpeg() {
+        return Ok(());
+    }
+    let pcm = ffmpeg(
+        bytes,
+        &[
+            "-i", "pipe:0", "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+        ],
+    )
+    .ok_or("the audio doesn't decode")?;
+    if pcm.len() < 8000 * 2 {
+        return Err("the audio is shorter than a second".to_string());
+    }
+    let peak = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|s| i16::from_le_bytes(*s).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    if peak < 100 {
+        return Err("the audio is silent".to_string());
+    }
+    Ok(())
+}
+
+/// Any audio as call audio: 48 kHz mono 16-bit PCM.
+pub fn to_call_pcm(bytes: &[u8]) -> Option<Vec<u8>> {
+    ffmpeg(
+        bytes,
+        &[
+            "-i", "pipe:0", "-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1",
+        ],
+    )
+}
+
+/// Speech as a Signal voice message: AAC in ADTS frames, like the apps record.
+pub fn to_voice_note(bytes: &[u8]) -> Option<Vec<u8>> {
+    ffmpeg(
+        bytes,
+        &[
+            "-i", "pipe:0", "-vn", "-ac", "1", "-ar", "44100", "-c:a", "aac", "-b:a", "64k", "-f",
+            "adts", "pipe:1",
+        ],
+    )
+}
+
+/// Audio streamed from `source` (any format ffmpeg reads) decoded to call audio as it
+/// arrives; `on_pcm` gets each chunk and returns false to stop early. False when ffmpeg
+/// couldn't run or decoded nothing.
+pub fn stream_to_call_pcm(
+    mut source: Box<dyn Read + Send>,
+    mut on_pcm: impl FnMut(&[u8]) -> bool,
+) -> bool {
+    let Ok(mut child) = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vn"])
+        .args(["-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        return false;
+    };
+    let feeder = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut source, &mut stdin);
+    });
+    let mut any = false;
+    let mut chunk = vec![0u8; 9600];
+    // Whole samples only
+    let mut carry: Vec<u8> = Vec::new();
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                carry.extend_from_slice(&chunk[..n]);
+                let whole = carry.len() & !1;
+                if whole == 0 {
+                    continue;
+                }
+                any = true;
+                let keep_going = on_pcm(&carry[..whole]);
+                carry.drain(..whole);
+                if !keep_going {
+                    let _ = child.kill();
+                    break;
+                }
+            }
+        }
+    }
+    let _ = child.wait();
+    let _ = feeder.join();
+    any
+}
+
+/// Call audio (48 kHz) as a 16 kHz WAV for speech recognition.
+pub fn call_pcm_to_wav16k(pcm: &[u8]) -> Vec<u8> {
+    let samples: Vec<i16> = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+    let mut out = Vec::with_capacity(samples.len() / 3 * 2);
+    for three in samples.as_chunks::<3>().0 {
+        let avg = (three[0] as i32 + three[1] as i32 + three[2] as i32) / 3;
+        out.extend_from_slice(&(avg as i16).to_le_bytes());
+    }
+    wav_from_pcm16(&out, 16_000, 1)
 }
 
 /// A received clip in a form the listening model takes: MP3, capped at `MAX_LISTEN_SECS`.
@@ -123,6 +264,52 @@ mod tests {
         assert_eq!((mime, ext), ("audio/mpeg", "mp3"));
         assert_eq!(kind(&mp3).map(|k| k.1), Some("mp3"));
         assert_eq!(for_listening(&mp3).map(|l| l.1), Some("mp3"));
+        assert!(check(&mp3).is_ok());
+        let silent = wav_from_pcm16(&vec![0u8; 48000 * 4], 48000, 2);
+        assert!(check(&silent).is_err());
+        let mut broken = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+        broken.extend(std::iter::repeat_n(0x55u8, 4000));
+        assert!(check(&broken).is_err());
+        assert!(check(b"%PDF-1.7 not audio").is_err());
+    }
+
+    #[test]
+    fn test_call_audio_downsamples_to_16k_wav() {
+        let pcm: Vec<u8> = [100i16, 200, 300, -3, -3, -3]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let wav = call_pcm_to_wav16k(&pcm);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16000);
+        assert_eq!(&wav[44..], &[200u8, 0, 0xFD, 0xFF]);
+    }
+
+    #[test]
+    fn test_speech_becomes_voice_note_and_call_audio_when_ffmpeg_installed() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let pcm: Vec<u8> = (0..48000u32)
+            .flat_map(|i| (((i as f32 * 0.05).sin() * 8000.0) as i16).to_le_bytes())
+            .collect();
+        let wav = wav_from_pcm16(&pcm, 48000, 1);
+        let aac = to_voice_note(&wav).unwrap();
+        assert_eq!(kind(&aac).map(|k| k.1), Some("aac"));
+        let back = to_call_pcm(&aac).unwrap();
+        assert!(
+            back.len() > 90_000 && back.len() < 110_000,
+            "{}",
+            back.len()
+        );
+        let mut got = 0;
+        assert!(stream_to_call_pcm(
+            Box::new(std::io::Cursor::new(aac)),
+            |c| {
+                got += c.len();
+                true
+            }
+        ));
+        assert!(got > 90_000);
     }
 
     #[test]

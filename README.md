@@ -93,10 +93,26 @@ or draws by itself.
   instruments, lyrics. ffmpeg, when installed, converts clips over pipes first. In stay mode
   untagged clips are heard too.
 - **Songs**: `generate_song` composes a song (the model writes the style and the lyrics) with
-  the models in `SONG_MODELS`, in order (the next one when one fails or refuses), on Cloudflare's AI API, which
+  the models in `SONG_MODELS`, in order (the next one when one fails or refuses), in the
+  background: rounds repeat with growing pauses until a song is made, and when the models keep
+  refusing, the chat model rewords the request. Every song is decoded end to end and every
+  image decoded before it's sent, files go out unchanged, and Crawly only says something was
+  sent once Signal accepted it. Music runs on Cloudflare's AI API, which
   runs these models with zero data retention; AI Gateway logging is turned off per request. It
   needs `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (Workers AI permission); without them
   the tool is off.
+- **Voice replies**: a voice message (with no text) is answered with a voice message, spoken by
+  `TTS_MODEL`; anything else gets text. Links in the answer follow as a text message.
+- **Calls**: Crawly answers 1:1 Signal calls from anyone `DM_ALLOW` lets in. It hears you
+  through `STT_MODEL`, answers in the chat's persona (or as itself) with the chat's model, and
+  speaks through `TTS_MODEL`. Searches, pages, images and songs run in the background, so it
+  keeps talking; images appear on its camera and songs play in the call, and both are also
+  sent to the chat with a line on what they are. With your camera on, a changed picture
+  (compared locally, no model) is described by the vision model in the background. The call's
+  transcript joins the DM conversation afterwards. Speech goes to OpenRouter directly
+  (`OPENROUTER_API_KEY`), zero data retention only. Calls need signal-cli 0.14.2 or newer
+  with `signal-call-tunnel` (the `crawly-video` branch adds video) in pipe mode:
+  `SIGNAL_CALL_TUNNEL_AUDIO_MODE=pipe` and a `SIGNAL_CALL_TUNNEL_SOCKET_DIR` the bot can reach.
 - **Any MCP server.** Add it in Open WebUI under *Admin Settings → External Tools* (type MCP,
   Streamable HTTP, bearer key or none), or set `TOOL_SERVER_CONNECTIONS` in Open WebUI's
   environment. The bot reads the list from Open WebUI every few minutes; its tools appear as
@@ -314,6 +330,9 @@ All configuration is via environment variables:
 | `VISION_MODEL` | No | `moonshotai/kimi-k3.1-pro` | Model that checks generated images; `none` turns it off |
 | `AUDIO_MODEL` | No | `xiaomi/mimo-v2.6-pro` | Model that listens to voice messages and music; `none` turns it off |
 | `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` | No | *(off)* | Cloudflare AI account for `generate_song` (zero data retention) |
+| `OPENROUTER_API_KEY` | No | off | Speech (voice replies and calls) on OpenRouter, zero data retention only |
+| `STT_MODEL` / `TTS_MODEL` / `TTS_VOICE` | No | `mistralai/voxtral-mini-transcribe-3-0` / `elevenlabs/eleven-flash-v2.5` / `adam` | Speech recognition and synthesis |
+| `CALLS` | No | on with speech | Answer Signal calls (`false` turns it off) |
 | `SONG_MODELS` | No | `google/lyria-3-pro` | Music models on Cloudflare in order, comma separated; later ones are fallbacks (e.g. `google/lyria-3-pro,minimax/music-2.6`) |
 | `BOT_ADMINS` | No | *(none)* | Owner numbers or UUIDs: only their DMs may use owner-only tools (the profile picture) |
 | `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |

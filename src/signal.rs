@@ -40,6 +40,8 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     /// Emoji reactions others put on it: (who, their name, emoji), one per person like in Signal
     pub reactions: Vec<(String, Option<String>, String)>,
+    /// Only a voice message, no text: the bot answers it with one
+    pub voice_note: bool,
 }
 
 /// Someone reacting to a message with an emoji (or taking the reaction back).
@@ -121,6 +123,8 @@ pub struct Attachment {
     pub content_type: String,
     pub filename: Option<String>,
     pub size: u64,
+    /// Recorded with the microphone button, not a file someone picked
+    pub voice_note: bool,
 }
 
 /// Someone tagged in a received message.
@@ -265,7 +269,9 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
         })
         .collect();
     mentions.sort_by_key(|(start, _)| *start);
+    let voice_note = text.is_empty() && attachments.iter().any(|a| a.voice_note);
     Some(Message {
+        voice_note,
         sender,
         sender_name: first_str(env, &["sourceName"]),
         text,
@@ -318,6 +324,7 @@ fn parse_attachments(list: &Value) -> Vec<Attachment> {
                 content_type: a["contentType"].as_str().unwrap_or("").to_string(),
                 filename: a["filename"].as_str().map(str::to_string),
                 size: a["size"].as_u64().unwrap_or(0),
+                voice_note: a["isVoiceNote"].as_bool().unwrap_or(false),
             })
         })
         .collect()
@@ -588,6 +595,16 @@ static SENT: Mutex<Vec<(String, Message)>> = Mutex::new(Vec::new());
 
 fn send_and_record(to: &str, params: Value, quote: Option<Quote>) -> Result<(), String> {
     let text = params["message"].as_str().unwrap_or("").to_string();
+    send_and_record_as(to, params, quote, text)
+}
+
+/// Like `send_and_record`, archiving `text` as what the message says.
+fn send_and_record_as(
+    to: &str,
+    params: Value,
+    quote: Option<Quote>,
+    text: String,
+) -> Result<(), String> {
     let res = call("send", params)?;
     if let Some(timestamp) = res["timestamp"].as_i64().filter(|_| !text.is_empty()) {
         let (uuid, name) = crate::bot_identity();
@@ -608,6 +625,7 @@ fn send_and_record(to: &str, params: Value, quote: Option<Quote>) -> Result<(), 
                 mentions: Vec::new(),
                 attachments: Vec::new(),
                 reactions: Vec::new(),
+                voice_note: false,
             },
         ));
     }
@@ -658,6 +676,40 @@ pub fn send_files(
     let mut params = send_params(to, caption, &[]);
     params["attachments"] = json!(attachments);
     call("send", params).map(|_| ())
+}
+
+/// A voice message (AAC), as a swipe-reply to `reply_to` when given. `spoken` is what it
+/// says, kept for the reply-chain archive.
+pub fn send_voice_note(
+    to: &str,
+    aac: &[u8],
+    spoken: &str,
+    reply_to: Option<&Message>,
+) -> Result<(), String> {
+    use base64::prelude::*;
+    let mut params = target(to, json!({}));
+    params["attachments"] = json!([format!(
+        "data:audio/aac;filename=voice.aac;base64,{}",
+        BASE64_STANDARD.encode(aac)
+    )]);
+    params["voiceNote"] = json!(true);
+    let quote = reply_to.map(|r| {
+        let author = r.sender_uuid.clone().unwrap_or_else(|| r.sender.clone());
+        params["quoteTimestamp"] = json!(r.timestamp);
+        params["quoteAuthor"] = json!(author);
+        params["quoteMessage"] = json!(r.text.chars().take(200).collect::<String>());
+        Quote {
+            id: r.timestamp,
+            text: r.text.clone(),
+            author,
+        }
+    });
+    send_and_record_as(to, params, quote, format!("[voice message] {}", spoken))
+}
+
+/// End a Signal call.
+pub fn hangup_call(call_id: i64) -> Result<(), String> {
+    call("hangupCall", json!({ "callId": call_id })).map(|_| ())
 }
 
 /// Best effort: Signal clears the indicator after about 15 seconds on its own.
@@ -1002,7 +1054,8 @@ mod tests {
                 id: "Ab12_x.png".into(),
                 content_type: "image/png".into(),
                 filename: Some("iris.png".into()),
-                size: 2048
+                size: 2048,
+                voice_note: false,
             }],
             "ids that could leave the attachment directory are dropped"
         );
