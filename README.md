@@ -130,6 +130,7 @@ Tag the bot using Signal's native @mention in any group chat:
 | `@bot models` | List available LLM models |
 | `@bot use <model>` | Switch the LLM for this group |
 | `@bot stay` / `@bot shut` | Join the conversation and listen / leave and forget it |
+| `@bot reset` | Forget the conversation so far and start fresh (also `/reset`, `forget`, `new chat`) |
 | Reply + `@bot is this true?` | Fact-check the replied-to thread |
 | `@bot list characters` | Send this chat's character cards, numbered (0 = no persona) |
 | `@bot persona <n>` | Speak as character *n* (by number or name); `0` turns it off. Survives restarts |

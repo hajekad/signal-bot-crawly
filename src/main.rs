@@ -147,6 +147,8 @@ fn main() {
     }
     // Persona conversations per chat (in memory only)
     let mut roleplay: HashMap<String, Vec<memory::ChatMessage>> = HashMap::new();
+    // Chats reset with `reset`: messages before this timestamp no longer count as context
+    let mut reset_at: HashMap<String, i64> = HashMap::new();
     // Message archive for following reply chains, per chat
     let mut archive = Archive::default();
     // Ephemeral conversation sessions — backed by Open WebUI chats, wiped on restart
@@ -402,6 +404,7 @@ fn main() {
                              *{}use <model>* — Switch LLM\n\
                              *{}stay* — Join the conversation and listen\n\
                              *{}shut* — Leave and wipe session memory\n\
+                             *{}reset* — Forget the conversation and start fresh\n\
                              {}\
                              *{}list characters* — Show this chat's character cards\n\
                              *{}persona <n>* — Speak as character n (0 = plain me)\n\
@@ -410,6 +413,7 @@ fn main() {
                              _To add a character, send its card PNG{} (on desktop, renamed to .card)._\n\
                              *{}help* — Show this help message\n\n\
                              _Current model: {}_\n_Persona: {}_{}",
+                            prefix,
                             prefix,
                             prefix,
                             prefix,
@@ -622,6 +626,20 @@ fn main() {
                         }
                     }
                 }
+                Command::Reset => {
+                    roleplay.remove(target_id);
+                    sessions.end_dm(target_id);
+                    sessions.reset_stay_history(target_id);
+                    if let Some(s) = sessions.stay_sessions.get_mut(target_id) {
+                        s.processed = store.get(target_id).map_or(0, Vec::len);
+                    }
+                    reset_at.insert(target_id.clone(), scheduler::now_timestamp() as i64 * 1000);
+                    println!("Conversation reset");
+                    let _ = signal::send_message(
+                        send_id,
+                        "Fresh start: I've forgotten our conversation so far.",
+                    );
+                }
                 Command::Shut => {
                     if sessions.is_stay_active(target_id) {
                         sessions.end_stay(target_id);
@@ -754,7 +772,11 @@ fn main() {
                 }
                 send_typing(&config, &send_id);
                 let model = group_models.get(&group_id).unwrap_or(config.model.as_str());
-                let (candidates, context) = recent_context(store.get(&group_id), 20);
+                let (candidates, context) = recent_context(
+                    store.get(&group_id),
+                    20,
+                    reset_at.get(&group_id).copied().unwrap_or(0),
+                );
                 let mut candidates = candidates.to_vec();
                 candidates.push(msg.clone());
                 let name = sender_label(&msg);
@@ -1264,9 +1286,14 @@ fn tagging_hint(known: &[(String, String)]) -> String {
 
 /// The last `n` stored group messages, as the slice and as numbered "#N name: text" lines
 /// the model can pick a message to reply to from.
-fn recent_context(stored: Option<&Vec<signal::Message>>, n: usize) -> (&[signal::Message], String) {
+fn recent_context(
+    stored: Option<&Vec<signal::Message>>,
+    n: usize,
+    since: i64,
+) -> (&[signal::Message], String) {
     let msgs = stored.map(|v| v.as_slice()).unwrap_or(&[]);
-    let window = &msgs[msgs.len().saturating_sub(n)..];
+    let after_reset = msgs.partition_point(|m| m.timestamp < since);
+    let window = &msgs[msgs.len().saturating_sub(n).max(after_reset)..];
     if window.is_empty() {
         (window, "(none)".to_string())
     } else {
@@ -1669,6 +1696,7 @@ fn persona_reply(
     notes: &str,
     to: &str,
 ) -> Result<String, String> {
+    memory::compact(log, model);
     let setting = tavern::Setting { user, group, notes };
     let messages = card.build_messages(&setting, log);
     let reply = agent::complete(model, &messages, None, to)?;
@@ -1710,6 +1738,7 @@ enum Command {
     Use(String),
     Stay,
     Shut,
+    Reset,
     Help,
     ListCharacters,
     /// `persona` (show) or `persona <number|name>` (pick)
@@ -1775,6 +1804,11 @@ fn extract_command(text: &str, quote: &Option<signal::Quote>) -> Command {
         Command::Stay
     } else if lower == "shut" || lower == "leave" || lower == "stop" {
         Command::Shut
+    } else if matches!(
+        lower.trim_start_matches('/').trim_end_matches(['.', '!']),
+        "reset" | "forget" | "clear" | "new chat" | "start over" | "forget everything"
+    ) {
+        Command::Reset
     } else if let Some(model) = strip_command_prefix(&lower, cleaned, "use") {
         Command::Use(model)
     } else if let Some(query) = strip_command_prefix(&lower, cleaned, "search") {
@@ -2309,10 +2343,10 @@ mod tests {
             },
         ];
         assert_eq!(display_text(&msg), "@someone entertain @Cat");
-        let known = vec![("Karel".to_string(), msg.mentions[0].uuid.clone())];
+        let known = vec![("Dana".to_string(), msg.mentions[0].uuid.clone())];
         let mut named = msg.clone();
         name_mentions(&known, &mut named);
-        assert_eq!(display_text(&named), "@Karel entertain @Cat");
+        assert_eq!(display_text(&named), "@Dana entertain @Cat");
         assert_eq!(sender_label(&msg), "Someone");
         assert_eq!(
             person_name(Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")),
@@ -2396,6 +2430,23 @@ mod tests {
     fn test_cmd_help() {
         assert!(matches!(extract_command("help", &None), Command::Help));
         assert!(matches!(extract_command("  help  ", &None), Command::Help));
+        for reset in [
+            "reset",
+            "/reset",
+            "\u{FFFC} /reset",
+            "Forget everything!",
+            "new chat",
+        ] {
+            assert!(
+                matches!(extract_command(reset, &None), Command::Reset),
+                "{}",
+                reset
+            );
+        }
+        assert!(matches!(
+            extract_command("reset my router", &None),
+            Command::Unknown
+        ));
     }
 
     #[test]

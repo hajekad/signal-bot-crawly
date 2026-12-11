@@ -904,6 +904,23 @@ fn capabilities(tools: &[Value]) -> String {
     )
 }
 
+/// A plain chat completion, no tools (for bookkeeping like compaction).
+pub fn complete_plain(
+    model: &str,
+    messages: &[ChatMessage],
+    temperature: Option<f64>,
+) -> Result<String, String> {
+    let s = settings();
+    webui::complete(
+        &s.webui_host,
+        s.webui_port,
+        &s.webui_api_key,
+        model,
+        messages,
+        temperature,
+    )
+}
+
 /// A chat completion where the model may call tools first. `to` is the chat that receives
 /// any images. Only the final text comes back.
 pub fn complete(

@@ -149,6 +149,7 @@ pub fn chat_in_session(
     session
         .messages
         .push(ChatMessage::new("user", user_message));
+    compact(&mut session.messages, &session.model);
 
     let mut messages = Vec::with_capacity(session.messages.len() + 1);
     messages.push(ChatMessage::new("system", system_prompt));
@@ -169,6 +170,63 @@ pub fn chat_in_session(
     }
     trim_history(&mut session.messages);
     result
+}
+
+/// History this long (about 12k tokens) gets its older part summarized.
+const COMPACT_AT_CHARS: usize = 48_000;
+/// The newest turns, kept word for word when compacting.
+const KEEP_RECENT: usize = 10;
+
+const COMPACT_PROMPT: &str = "Summarize this chat conversation so it can continue without the \
+     full transcript. Keep who said what, facts, decisions, open questions, promises, running \
+     jokes and the tone; drop filler. Write in the conversation's language, as compact notes. \
+     Output only the summary.";
+
+/// When the history balloons, replace its older part with a summary written by `model`
+/// (through the same ZDR path as every request), keeping the newest turns verbatim. On failure
+/// it is left as is and `trim_history` still caps it.
+pub fn compact(messages: &mut Vec<ChatMessage>, model: &str) {
+    let Some(split) = compact_split(messages) else {
+        return;
+    };
+    let transcript: String = messages[..split]
+        .iter()
+        .map(|m| format!("{}: {}", m.role, m.content))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let prompt = [
+        ChatMessage::new("system", COMPACT_PROMPT),
+        ChatMessage::new("user", &transcript),
+    ];
+    match crate::agent::complete_plain(model, &prompt, Some(0.2)) {
+        Ok(summary) if !summary.trim().is_empty() => apply_summary(messages, split, &summary),
+        Ok(_) => eprintln!("Compaction returned nothing"),
+        Err(e) => eprintln!("Compaction failed: {}", e),
+    }
+}
+
+/// Where to cut for compaction, if it's due: the kept part starts on a user turn, so turns
+/// still alternate once the summary is folded into it.
+fn compact_split(messages: &[ChatMessage]) -> Option<usize> {
+    let size: usize = messages.iter().map(|m| m.content.len()).sum();
+    if size <= COMPACT_AT_CHARS || messages.len() <= KEEP_RECENT {
+        return None;
+    }
+    let mut split = messages.len() - KEEP_RECENT;
+    while split > 0 && messages[split].role != "user" {
+        split -= 1;
+    }
+    (split > 0).then_some(split)
+}
+
+fn apply_summary(messages: &mut Vec<ChatMessage>, split: usize, summary: &str) {
+    messages.drain(..split);
+    let first = &mut messages[0];
+    first.content = format!(
+        "[Summary of the conversation so far]\n{}\n\n[Latest messages]\n{}",
+        summary.trim(),
+        first.content
+    );
 }
 
 /// Drop the oldest turns beyond `MAX_SESSION_MESSAGES`.
@@ -327,5 +385,31 @@ mod tests {
         assert_eq!(parse_stay_decision("SILENT"), None);
         assert_eq!(parse_stay_decision("I'll stay silent."), None);
         assert_eq!(parse_stay_decision("Hello"), Some("Hello".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+
+    #[test]
+    fn test_compaction_keeps_recent_turns_alternating() {
+        let mut msgs: Vec<ChatMessage> = (0..30)
+            .map(|i| {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                ChatMessage::new(role, &format!("{} {}", i, "x".repeat(2000)))
+            })
+            .collect();
+        let split = compact_split(&msgs).expect("over the limit");
+        assert_eq!(msgs[split].role, "user");
+        apply_summary(&mut msgs, split, "they talked about x");
+        assert!(msgs.len() <= KEEP_RECENT + 1);
+        assert_eq!(msgs[0].role, "user");
+        assert!(msgs[0]
+            .content
+            .starts_with("[Summary of the conversation so far]\nthey talked"));
+        assert!(msgs.last().unwrap().content.starts_with("29 "));
+        let small = vec![ChatMessage::new("user", "hi"); 30];
+        assert!(compact_split(&small).is_none(), "small histories stay");
     }
 }
