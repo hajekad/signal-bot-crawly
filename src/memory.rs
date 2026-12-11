@@ -238,66 +238,23 @@ pub fn trim_history(messages: &mut Vec<ChatMessage>) {
 }
 
 pub const STAY_SYSTEM_PROMPT: &str =
-    "You are a member of this group chat, hanging out with friends. You have been asked to stay. \
-     Join in the way a sharp, funny friend would: banter, react to memes and pictures, answer \
-     questions, add something useful, fix mistakes. Not every message needs you, but a group \
-     that shares a meme or a joke usually gets a reaction or a quip. Never send greetings, \
-     acknowledgments or filler. When someone speaks to you directly, always answer. Be short \
-     and natural, like a person in a chat, not an assistant.";
+    "You are in a Signal group chat with stay mode on: you get every message and respond to them.";
 
 /// Stay-mode rules appended to a character's definition when a persona is active.
-pub const STAY_PERSONA_RULES: &str = "You have been asked to stay in this group chat and listen. \
-     Join in whenever you, in character, would: banter, react to memes and pictures, answer, \
-     tease. When someone speaks to you directly, always answer.";
+pub const STAY_PERSONA_RULES: &str =
+    "Stay mode is on in this group chat: you get every message and respond to them.";
 
-/// Ask the LLM if it should respond to the current conversation.
-/// Returns Some(response) if it decides to speak, None if it stays silent.
-#[allow(clippy::too_many_arguments)]
+/// Stay mode: the newest messages go to the model and its answer comes back.
 pub fn should_respond(
     session: &mut Session,
     recent_messages: &str,
-    addressed: bool,
     system_prompt: &str,
     host: &str,
     port: u16,
     api_key: &str,
     tools_for: Option<&str>,
 ) -> Result<Option<String>, String> {
-    if addressed {
-        let prompt = format!(
-            "New messages in the group:\n{}\n\n\
-             Someone in these messages spoke to you directly. Reply to them now: \
-             start your message with RESPOND: followed by your reply.",
-            recent_messages
-        );
-        let response = chat_in_session(
-            session,
-            &prompt,
-            system_prompt,
-            host,
-            port,
-            api_key,
-            tools_for,
-        )?;
-        let reply = response
-            .strip_prefix("RESPOND:")
-            .unwrap_or(&response)
-            .trim();
-        return Ok(Some(reply.to_string()));
-    }
-
-    let prompt = format!(
-        "New messages in the group:\n{}\n\n\
-         Would a friend in this group chime in here? Memes, pictures, jokes and hot takes \
-         usually deserve a reaction (an emoji like [react #N 😂]), a quip, or both; questions, \
-         mistakes and things you know something about deserve an answer. Small talk that \
-         doesn't involve you can pass.\n\n\
-         To chime in, start your message with RESPOND: followed by your message (a reaction \
-         alone is fine).\n\
-         To pass, reply with just: SILENT",
-        recent_messages
-    );
-
+    let prompt = format!("New messages in the group:\n{}", recent_messages);
     let response = chat_in_session(
         session,
         &prompt,
@@ -307,19 +264,8 @@ pub fn should_respond(
         api_key,
         tools_for,
     )?;
-    Ok(parse_stay_decision(&response))
-}
-
-/// Interpret a stay-mode answer: "RESPOND: ..." speaks, "SILENT" doesn't.
-fn parse_stay_decision(response: &str) -> Option<String> {
-    if let Some(stripped) = response.strip_prefix("RESPOND:") {
-        Some(stripped.trim().to_string())
-    } else if response.to_uppercase().contains("SILENT") {
-        None
-    } else {
-        // LLM didn't follow the format; treat it as a response
-        Some(response.to_string())
-    }
+    let reply = response.trim();
+    Ok((!reply.is_empty()).then(|| reply.to_string()))
 }
 
 #[cfg(test)]
@@ -375,17 +321,6 @@ mod tests {
         trim_history(&mut msgs);
         assert_eq!(msgs.len(), MAX_SESSION_MESSAGES);
         assert_eq!(msgs[0].content, "10");
-    }
-
-    #[test]
-    fn test_parse_stay_decision() {
-        assert_eq!(
-            parse_stay_decision("RESPOND: Canberra, not Sydney."),
-            Some("Canberra, not Sydney.".to_string())
-        );
-        assert_eq!(parse_stay_decision("SILENT"), None);
-        assert_eq!(parse_stay_decision("I'll stay silent."), None);
-        assert_eq!(parse_stay_decision("Hello"), Some("Hello".to_string()));
     }
 }
 

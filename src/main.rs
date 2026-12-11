@@ -645,14 +645,14 @@ fn main() {
                                     });
                                     session.messages.push(memory::ChatMessage {
                                         role: "assistant".to_string(),
-                                        content: "Got it, I've reviewed the conversation. I'll listen and only speak when I can genuinely help.".to_string(),
+                                        content: "Got it.".to_string(),
                                     });
                                 }
                             }
 
                             println!("Stay mode activated");
                             let _ = signal::send_message(send_id,
-                                "I'm listening. I'll chime in when I have something useful to add. Use *@bot shut* to dismiss me.",
+                                "Stay mode on: I'll respond to what happens here. *@bot shut* turns it off.",
                             );
                         }
                     }
@@ -935,7 +935,6 @@ fn main() {
                     match memory::should_respond(
                         session,
                         &recent,
-                        addressed,
                         &system_prompt,
                         &config.webui_host,
                         config.webui_port,
