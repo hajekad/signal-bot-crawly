@@ -303,6 +303,26 @@ fn main() {
                     }
                     continue;
                 }
+                // Pictures are part of the conversation: with stay on the bot looks at them,
+                // otherwise the context at least shows one was sent
+                if !images.is_empty() {
+                    let notes = if sessions.is_stay_active(&group_id) {
+                        view_pictures(&group_id, &images, &msg)
+                    } else {
+                        Vec::new()
+                    };
+                    let notes = if notes.is_empty() {
+                        vec!["[sent a picture]".to_string()]
+                    } else {
+                        notes
+                    };
+                    for note in notes {
+                        if !msg.text.is_empty() {
+                            msg.text.push_str("\n\n");
+                        }
+                        msg.text.push_str(&note);
+                    }
+                }
                 if msg.text.is_empty() {
                     continue;
                 }
@@ -1520,6 +1540,26 @@ fn wants_card(a: &signal::Attachment, caption: &str) -> bool {
 
 /// Files someone sent the bot. Character cards are saved (and confirmed); other pictures are
 /// looked at, and come back as notes for the conversation.
+/// Looks at plain pictures sent without a tag (stay mode). Never imports cards: that takes a
+/// tag, so a card dropped into the chat isn't added behind anyone's back.
+fn view_pictures(chat: &str, files: &[signal::Attachment], msg: &signal::Message) -> Vec<String> {
+    let caption = display_text(msg);
+    let mut notes = Vec::new();
+    for file in files {
+        if file.size > MAX_VIEW_BYTES || wants_card(file, &caption) {
+            continue;
+        }
+        let Ok(bytes) = signal::download_attachment(&file.id, chat) else {
+            continue;
+        };
+        if let Err(tavern::CardFileError::PictureOnly(_)) = tavern::read_card_file(&bytes) {
+            let name = file.filename.as_deref().unwrap_or("");
+            notes.push(agent::view_sent_image(chat, &bytes, name, &caption));
+        }
+    }
+    notes
+}
+
 fn handle_files(
     config: &config::Config,
     cards: &mut cards::CardStore,
