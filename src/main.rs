@@ -145,6 +145,14 @@ fn main() {
              Open WebUI API key. Set BOT_STATE_KEY to a long random secret (it takes over automatically)."
         );
     }
+    // Stay mode survives restarts (only the flag; the conversation itself is in memory only)
+    let mut sessions = memory::SessionManager::new();
+    for g in &groups {
+        if group_models.get(&stay_key(&g.id)).is_some() {
+            let model = group_models.get(&g.id).unwrap_or(config.model.as_str());
+            sessions.start_stay(&g.id, model, 0);
+        }
+    }
     // Persona conversations per chat (in memory only)
     let mut roleplay: HashMap<String, Vec<memory::ChatMessage>> = HashMap::new();
     // Chats reset with `reset`: messages before this timestamp no longer count as context
@@ -152,7 +160,6 @@ fn main() {
     // Message archive for following reply chains, per chat
     let mut archive = Archive::default();
     // Ephemeral conversation sessions — backed by Open WebUI chats, wiped on restart
-    let mut sessions = memory::SessionManager::new();
     let mut next_scheduled = scheduler::next_run_timestamp(config.schedule);
     let mut groups = groups;
     let mut last_group_refresh: u64 = 0;
@@ -246,10 +253,12 @@ fn main() {
             {
                 continue;
             }
-            // Signal often gives a tag only a number for a name: use the name we know them by
+            // Signal often gives only a number for a name: use the name we know them by, or
+            // an alias that still works as a tag
             if let Some(g) = &msg.group_id {
-                learn_people(people.entry(g.clone()).or_default(), &msg, &bot_uuid);
-                name_mentions(&people[g], &mut msg);
+                let known = people.entry(g.clone()).or_default();
+                learn_people(known, &msg, &bot_uuid);
+                name_mentions(known, &mut msg, &bot_uuid);
             }
             // Archive every message for reply chain lookups
             if !msg.text.is_empty() {
@@ -586,6 +595,7 @@ fn main() {
                         let model = group_models.get(target_id).unwrap_or(config.model.as_str());
                         let already_seen = store.get(target_id.as_str()).map_or(0, |m| m.len());
                         sessions.start_stay(target_id, model, already_seen);
+                        group_models.set(&stay_key(target_id), "1");
                         {
                             // Seed with recent messages from archive
                             let recent: String = archive
@@ -643,6 +653,7 @@ fn main() {
                 Command::Shut => {
                     if sessions.is_stay_active(target_id) {
                         sessions.end_stay(target_id);
+                        group_models.remove(&stay_key(target_id));
                         println!("Stay mode deactivated");
                         let _ = signal::send_message(
                             send_id,
@@ -743,6 +754,7 @@ fn main() {
             // Auto-shutdown idle stay sessions (3 min timeout)
             let expired = sessions.expire_idle_stays();
             for id in &expired {
+                group_models.remove(&stay_key(id));
                 let group = find_group(&groups, id);
                 let send_id = group.map(|g| g.id.as_str()).unwrap_or(id.as_str());
                 println!("Stay mode auto-expired (idle timeout)");
@@ -1240,13 +1252,34 @@ fn text_with_quote(msg: &signal::Message, archive: &Archive) -> String {
 }
 
 /// Remembers the sender and everyone tagged in a group message (except the bot).
-/// Tags whose name is only a number or UUID get the name the person goes by in the group.
-fn name_mentions(known: &[(String, String)], msg: &mut signal::Message) {
-    for m in msg.mentions.iter_mut().filter(|m| is_identifier(&m.name)) {
-        if let Some((name, _)) = known.iter().find(|(_, u)| u.eq_ignore_ascii_case(&m.uuid)) {
-            m.name = name.clone();
+/// Tags and senders whose name is only a number or UUID (or missing) get the name the person
+/// goes by in the group, or else an alias like "Member2". The alias joins `known`, so the model
+/// writing "@Member2" becomes a real tag of that person, and no number reaches the model.
+fn name_mentions(known: &mut Vec<(String, String)>, msg: &mut signal::Message, bot_uuid: &str) {
+    for m in msg.mentions.iter_mut() {
+        if is_identifier(&m.name) && !m.uuid.eq_ignore_ascii_case(bot_uuid) {
+            m.name = name_or_alias(known, &m.uuid);
         }
     }
+    let unnamed = msg
+        .sender_name
+        .as_deref()
+        .is_none_or(|n| n.trim().is_empty() || is_identifier(n));
+    if let (true, Some(uuid)) = (unnamed, msg.sender_uuid.clone()) {
+        msg.sender_name = Some(name_or_alias(known, &uuid));
+    }
+}
+
+fn name_or_alias(known: &mut Vec<(String, String)>, uuid: &str) -> String {
+    if let Some((name, _)) = known.iter().find(|(_, u)| u.eq_ignore_ascii_case(uuid)) {
+        return name.clone();
+    }
+    let alias = (1..)
+        .map(|n| format!("Member{}", n))
+        .find(|a| !known.iter().any(|(name, _)| name == a))
+        .expect("a free alias");
+    known.push((alias.clone(), uuid.to_string()));
+    alias
 }
 
 fn learn_people(known: &mut Vec<(String, String)>, msg: &signal::Message, bot_uuid: &str) {
@@ -1891,6 +1924,11 @@ fn send_id_for<'a>(groups: &'a [signal::Group], id: &'a str) -> &'a str {
     find_group(groups, id).map(|g| g.id.as_str()).unwrap_or(id)
 }
 
+/// Settings key marking a group's stay mode, so a restart doesn't end it.
+fn stay_key(chat: &str) -> String {
+    format!("stay:{}", chat)
+}
+
 fn find_group<'a>(groups: &'a [signal::Group], msg_group_id: &str) -> Option<&'a signal::Group> {
     groups.iter().find(|g| g.id == msg_group_id)
 }
@@ -2343,10 +2381,27 @@ mod tests {
             },
         ];
         assert_eq!(display_text(&msg), "@someone entertain @Cat");
-        let known = vec![("Dana".to_string(), msg.mentions[0].uuid.clone())];
+        let mut known = vec![("Dana".to_string(), msg.mentions[0].uuid.clone())];
         let mut named = msg.clone();
-        name_mentions(&known, &mut named);
+        name_mentions(&mut known, &mut named, "bot");
         assert_eq!(display_text(&named), "@Dana entertain @Cat");
+        // Nobody knows the name: an alias, which is then taggable
+        let mut known = Vec::new();
+        let mut aliased = msg.clone();
+        aliased.sender_uuid = Some("00000000-0000-0000-0000-000000000002".into());
+        name_mentions(&mut known, &mut aliased, "bot");
+        assert_eq!(display_text(&aliased), "@Member1 entertain @Cat");
+        assert_eq!(aliased.sender_name.as_deref(), Some("Member2"));
+        assert!(known
+            .iter()
+            .any(|(n, u)| n == "Member1" && u.ends_with("0001")));
+        let mut again = msg.clone();
+        name_mentions(&mut known, &mut again, "bot");
+        assert_eq!(
+            display_text(&again),
+            "@Member1 entertain @Cat",
+            "aliases are stable"
+        );
         assert_eq!(sender_label(&msg), "Someone");
         assert_eq!(
             person_name(Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")),
