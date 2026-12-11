@@ -30,7 +30,8 @@ pub fn kind(bytes: &[u8]) -> Option<(&'static str, &'static str, &'static str)> 
 }
 
 /// Raw 16-bit little-endian PCM wrapped in a WAV header.
-pub fn wav_from_pcm16(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+#[cfg(test)]
+fn wav_from_pcm16(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
     let data_len = pcm.len() as u32;
     let byte_rate = sample_rate * channels as u32 * 2;
     let mut out = Vec::with_capacity(44 + pcm.len());

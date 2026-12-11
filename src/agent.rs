@@ -47,8 +47,8 @@ pub struct Settings {
     pub vision_model: String,
     /// Model that listens to audio people send (empty: none)
     pub audio_model: String,
-    /// OpenAI-compatible API for generate_song, called directly: no music model has a
-    /// zero-data-retention endpoint, and Open WebUI adds ZDR to every request. Off without a key.
+    /// Cloudflare's AI endpoint for generate_song: it runs music models with zero data
+    /// retention, which OpenRouter can't. Off without a URL and token.
     pub song_api_url: String,
     pub song_api_key: String,
     pub song_model: String,
@@ -294,7 +294,7 @@ fn build() -> Registry {
         image_tool_schema(&image_models),
         Route::GenerateImage,
     );
-    if !s.song_api_key.is_empty() {
+    if !s.song_api_url.is_empty() && !s.song_api_key.is_empty() {
         reg.add(
             "generate_song",
             "Compose and produce a song or piece of music and send it to the chat as an audio \
@@ -815,104 +815,75 @@ pub fn listen_to_audio(clip: &[u8], file_name: &str, caption: &str) -> String {
     }
 }
 
-/// (song bytes, any text the model wrote) from the music model. Asked for audio output over a
-/// stream, the way OpenRouter delivers it; a plain JSON answer is read too.
+/// (song bytes, notes) from the music model on Cloudflare. The answer is a link to the audio,
+/// fetched right away. Gateway logging is off for the request.
 fn generate_song(s: &Settings, args: &Value) -> Result<(Vec<u8>, String), String> {
-    use base64::prelude::*;
     let prompt = args["prompt"].as_str().unwrap_or("").trim();
     if prompt.is_empty() {
         return Err("no prompt".to_string());
     }
-    let mut ask = prompt.to_string();
-    if let Some(lyrics) = args["lyrics"].as_str().filter(|l| !l.trim().is_empty()) {
-        ask.push_str(&format!("\n\nLyrics:\n{}", lyrics.trim()));
-    }
-    let body = json!({
-        "model": s.song_model,
-        "messages": [{"role": "user", "content": webui::redact_phone_numbers(&ask)}],
-        "modalities": ["text", "audio"],
-        "stream": true,
-    });
+    let lyrics = args["lyrics"]
+        .as_str()
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    let input = song_input(&s.song_model, prompt, lyrics);
+    let body = json!({"model": s.song_model, "input": input});
     let agent = mcp::http_agent(Duration::from_secs(600));
-    let url = format!("{}/chat/completions", s.song_api_url.trim_end_matches('/'));
     let mut resp = agent
-        .post(&url)
+        .post(&s.song_api_url)
         .header("Authorization", &format!("Bearer {}", s.song_api_key))
+        .header("cf-aig-collect-log", "false")
         .send_json(&body)
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let raw = resp
+    let v: Value = resp
         .body_mut()
         .with_config()
-        .limit(256 * 1024 * 1024)
-        .read_to_string()
+        .limit(16 * 1024 * 1024)
+        .read_json()
         .map_err(|e| e.to_string())?;
-    let (b64, text) = song_from_response(&raw);
-    if status != 200 || b64.is_empty() {
-        let msg = serde_json::from_str::<Value>(raw.trim())
-            .ok()
-            .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
-            .or_else(|| {
-                raw.lines()
-                    .filter_map(|l| l.strip_prefix("data:"))
-                    .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
-                    .find_map(|v| v["error"]["message"].as_str().map(str::to_string))
-            })
-            .unwrap_or_else(|| "no audio in the response".to_string());
+    let url = v["result"]["audio"]
+        .as_str()
+        .filter(|u| u.starts_with("https://"));
+    let Some(url) = url.filter(|_| status == 200) else {
+        let msg = v["errors"][0]["message"]
+            .as_str()
+            .or(v["error"]["message"].as_str())
+            .or(v["error"].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("no song in the answer (state: {})", v["state"]));
         return Err(format!("HTTP {}: {}", status, msg));
-    }
-    let b64 = b64.split_once("base64,").map_or(b64.as_str(), |(_, d)| d);
-    let bytes = BASE64_STANDARD
-        .decode(b64.trim())
-        .map_err(|e| e.to_string())?;
-    // Raw samples come as 16-bit PCM; Lyria makes 48 kHz stereo
-    let bytes = if audio::kind(&bytes).is_none() {
-        audio::wav_from_pcm16(&bytes, 48000, 2)
-    } else {
-        bytes
     };
-    Ok((bytes, text.trim().to_string()))
+    let mut audio = agent.get(url).call().map_err(|e| e.to_string())?;
+    let bytes = audio
+        .body_mut()
+        .with_config()
+        .limit(128 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| e.to_string())?;
+    if audio::kind(&bytes).is_none() {
+        return Err("the song link didn't give an audio file".to_string());
+    }
+    Ok((bytes, String::new()))
 }
 
-/// (base64 audio, text) from a chat completion: SSE chunks with `delta.audio.data`, or one JSON
-/// object with `message.audio.data`.
-fn song_from_response(raw: &str) -> (String, String) {
-    let mut audio = String::new();
-    let mut text = String::new();
-    let mut take = |part: &Value| {
-        let a = &part["audio"];
-        if let Some(d) = a["data"].as_str() {
-            audio.push_str(d);
+/// The music model's input: Lyria takes everything in one prompt, MiniMax has a lyrics field.
+fn song_input(model: &str, prompt: &str, lyrics: Option<&str>) -> Value {
+    let prompt = webui::redact_phone_numbers(prompt).into_owned();
+    let lyrics = lyrics.map(|l| webui::redact_phone_numbers(l).into_owned());
+    if model.starts_with("minimax/") {
+        let mut input = json!({"prompt": prompt, "is_instrumental": lyrics.is_none(),
+                               "lyrics_optimizer": false, "format": "mp3"});
+        if let Some(l) = lyrics {
+            input["lyrics"] = json!(l);
         }
-        for item in a.as_array().into_iter().flatten() {
-            if let Some(d) = item["data"].as_str().or(item["audio"]["data"].as_str()) {
-                audio.push_str(d);
-            }
-        }
-        if let Some(t) = a["transcript"].as_str() {
-            text.push_str(t);
-        }
-        if let Some(t) = part["content"].as_str() {
-            text.push_str(t);
-        }
-    };
-    let trimmed = raw.trim_start();
-    if trimmed.starts_with('{') {
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            take(&v["choices"][0]["message"]);
-        }
+        input
     } else {
-        for line in raw.lines() {
-            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-                continue;
-            };
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                take(&v["choices"][0]["delta"]);
-                take(&v["choices"][0]["message"]);
-            }
+        match lyrics {
+            Some(l) => json!({"prompt": format!("{}\n\nLyrics:\n{}", prompt, l)}),
+            None => json!({"prompt": format!("{}\n\nInstrumental, no vocals.", prompt)}),
         }
     }
-    (audio, text)
 }
 
 /// What the vision model sees in an image, judged against the `request` it was made for.
@@ -1268,18 +1239,12 @@ mod tests {
     }
 
     #[test]
-    fn test_song_from_stream_and_json() {
-        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Verse \"}}]}\n\n\
-                   data: {\"choices\":[{\"delta\":{\"audio\":{\"data\":\"AAEC\"}}}]}\n\n\
-                   : keep-alive\n\
-                   data: {\"choices\":[{\"delta\":{\"audio\":{\"data\":\"AwQF\",\"transcript\":\"one\"}}}]}\n\n\
-                   data: [DONE]\n";
-        assert_eq!(
-            song_from_response(sse),
-            ("AAECAwQF".to_string(), "Verse one".to_string())
-        );
-        let json = r#"{"choices":[{"message":{"content":"","audio":{"data":"SUQz"}}}]}"#;
-        assert_eq!(song_from_response(json).0, "SUQz");
+    fn test_song_input_per_model() {
+        let lyria = song_input("google/lyria-3-pro", "punk", Some("[Chorus]\nhey"));
+        assert_eq!(lyria, json!({"prompt": "punk\n\nLyrics:\n[Chorus]\nhey"}));
+        let minimax = song_input("minimax/music-2.6", "lofi", None);
+        assert_eq!(minimax["is_instrumental"], json!(true));
+        assert!(minimax.get("lyrics").is_none());
     }
 
     #[test]

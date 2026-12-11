@@ -40,7 +40,7 @@ pub struct Config {
     pub vision_model: String,
     /// Model that listens to audio people send (AUDIO_MODEL; "none" turns it off)
     pub audio_model: String,
-    /// OpenAI-compatible API the agent's generate_song uses; the tool is off without a key
+    /// Cloudflare AI endpoint and token for generate_song (zero data retention); off without them
     pub song_api_url: String,
     pub song_api_key: String,
     pub song_model: String,
@@ -141,18 +141,22 @@ impl Config {
             Ok(m) if !m.trim().is_empty() => m.trim().to_string(),
             _ => "xiaomi/mimo-v2.6-pro".to_string(),
         };
-        let song_api_url = env::var("SONG_API_URL")
-            .ok()
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string());
-        let song_api_key = env::var("SONG_API_KEY")
+        // Songs: Cloudflare's AI API, which runs the music models with zero data retention
+        let song_api_url = match env::var("CLOUDFLARE_ACCOUNT_ID") {
+            Ok(id) if !id.trim().is_empty() => format!(
+                "https://api.cloudflare.com/client/v4/accounts/{}/ai/run",
+                id.trim()
+            ),
+            _ => String::new(),
+        };
+        let song_api_key = env::var("CLOUDFLARE_API_TOKEN")
             .unwrap_or_default()
             .trim()
             .to_string();
         let song_model = env::var("SONG_MODEL")
             .ok()
             .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| "google/lyria-3-pro-preview".to_string());
+            .unwrap_or_else(|| "google/lyria-3-pro".to_string());
         let mcp_config = env::var("MCP_CONFIG").unwrap_or_else(|_| {
             let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
             format!("{}/.config/signal-bot-crawly/mcp.json", home)

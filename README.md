@@ -93,9 +93,10 @@ or draws by itself.
   instruments, lyrics. ffmpeg, when installed, converts clips over pipes first. In stay mode
   untagged clips are heard too.
 - **Songs**: `generate_song` composes a song (the model writes the style and the lyrics) with
-  `SONG_MODEL` (Lyria 3 Pro by default) and sends it as an audio file. It calls
-  `SONG_API_URL` (OpenRouter) directly with `SONG_API_KEY`, **without ZDR**: no music model has
-  a zero-data-retention endpoint. Without a key the tool is off.
+  `SONG_MODEL` (Lyria 3 Pro by default, or `minimax/music-2.6`) on Cloudflare's AI API, which
+  runs these models with zero data retention; AI Gateway logging is turned off per request. It
+  needs `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (Workers AI permission); without them
+  the tool is off.
 - **Any MCP server.** Add it in Open WebUI under *Admin Settings → External Tools* (type MCP,
   Streamable HTTP, bearer key or none), or set `TOOL_SERVER_CONNECTIONS` in Open WebUI's
   environment. The bot reads the list from Open WebUI every few minutes; its tools appear as
@@ -312,8 +313,8 @@ All configuration is via environment variables:
 | `IMAGE_MODELS` | No | *(all)* | Comma-separated image models the agent may choose from |
 | `VISION_MODEL` | No | `moonshotai/kimi-k3.1-pro` | Model that checks generated images; `none` turns it off |
 | `AUDIO_MODEL` | No | `xiaomi/mimo-v2.6-pro` | Model that listens to voice messages and music; `none` turns it off |
-| `SONG_API_KEY` | No | *(off)* | Key for `generate_song`; requests go there without ZDR |
-| `SONG_API_URL` / `SONG_MODEL` | No | `https://openrouter.ai/api/v1` / `google/lyria-3-pro-preview` | Where songs are made |
+| `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` | No | *(off)* | Cloudflare AI account for `generate_song` (zero data retention) |
+| `SONG_MODEL` | No | `google/lyria-3-pro` | Music model on Cloudflare (`minimax/music-2.6` also works) |
 | `BOT_ADMINS` | No | *(none)* | Owner numbers or UUIDs: only their DMs may use owner-only tools (the profile picture) |
 | `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
 | `REQUIRE_ZDR` | No | `true` | Ask the provider router (OpenRouter, allmodels.io) for zero-data-retention providers only. `false` for backends that reject the field |
