@@ -356,13 +356,7 @@ impl Config {
             Err(_) => 300,
         };
 
-        // Substitute {bot_name} in all prompts
-        let summary_prompt = summary_prompt.replace("{bot_name}", &bot_name);
-        let scheduled_summary_prompt = scheduled_summary_prompt.replace("{bot_name}", &bot_name);
-        let dm_prompt = dm_prompt.replace("{bot_name}", &bot_name);
-        let search_prompt = search_prompt.replace("{bot_name}", &bot_name);
-        let fact_check_prompt = fact_check_prompt.replace("{bot_name}", &bot_name);
-
+        // {bot_name} in the prompts is filled in by set_bot_name, once the profile name is known
         Ok(Config {
             signal_cli,
             bot_uuid,
@@ -399,5 +393,19 @@ impl Config {
             search_prompt,
             fact_check_prompt,
         })
+    }
+
+    /// The bot's name (its Signal profile name, else BOT_NAME), filled into the prompts.
+    pub fn set_bot_name(&mut self, name: &str) {
+        self.bot_name = name.to_string();
+        for prompt in [
+            &mut self.summary_prompt,
+            &mut self.scheduled_summary_prompt,
+            &mut self.dm_prompt,
+            &mut self.search_prompt,
+            &mut self.fact_check_prompt,
+        ] {
+            *prompt = prompt.replace("{bot_name}", name);
+        }
     }
 }

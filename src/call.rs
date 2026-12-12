@@ -862,21 +862,25 @@ impl Call {
             .collect()
     }
 
-    /// Whether words heard in a group call are for Crawly: its name (or the persona's), a
+    /// Whether words heard in a group call are for Crawly: the persona's name or its own, a
     /// one-on-one in practice, or a follow-up from the person it just answered.
     fn for_me(&self, text: &str, who: Option<&str>, persona: Option<&str>) -> bool {
         if self.present.lock().unwrap_or_else(|e| e.into_inner()).len() <= 1 {
             return true;
         }
         let lower = text.to_lowercase();
-        let mut names = vec!["crawl", "krawl", "crowly", "krol"];
-        let own = self.settings.bot_name.to_lowercase();
-        if own.len() >= 3 {
-            names.push(&own);
-        }
+        let mut names: Vec<&str> = Vec::new();
         let persona = persona.map(str::to_lowercase).unwrap_or_default();
-        if let Some(first) = persona.split_whitespace().next().filter(|n| n.len() >= 3) {
+        if let Some(first) = persona
+            .split_whitespace()
+            .next()
+            .filter(|n| n.chars().count() >= 3)
+        {
             names.push(first);
+        }
+        let own = self.settings.bot_name.to_lowercase();
+        if own.chars().count() >= 3 {
+            names.push(&own);
         }
         if names.iter().any(|n| lower.contains(n)) {
             return true;

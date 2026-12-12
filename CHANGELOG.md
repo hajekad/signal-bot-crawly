@@ -28,6 +28,8 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
   the Docker image builds both.
 
 ### Changed
+- The bot's name is the one on its Signal profile (`BOT_NAME` only if that has none); with a
+  persona, the persona's name. Being called by name in stay mode and group calls follows it.
 - `TTS_VOICE` names a voice from the list (default `jessica`); `TTS_MODEL` is gone.
 
 ## [0.3.0] 2026-12-11

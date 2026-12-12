@@ -851,6 +851,24 @@ pub fn profile_details(person: &str) -> Vec<(&'static str, String)> {
     .collect()
 }
 
+/// The name on an account's own Signal profile (`me` is its number), if it has one.
+pub fn own_profile_name(me: &str) -> Option<String> {
+    let found = call(
+        "listContacts",
+        json!({ "recipient": [me], "allRecipients": true }),
+    )
+    .ok()?;
+    let p = &found.as_array()?.first()?["profile"];
+    let name = [p["givenName"].as_str(), p["familyName"].as_str()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!name.is_empty()).then_some(name)
+}
+
 /// A group's name and description.
 pub fn group_details(group: &str) -> Vec<(&'static str, String)> {
     let Ok(Value::Array(found)) = call("listGroups", json!({ "groupId": [group] })) else {

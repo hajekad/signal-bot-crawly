@@ -47,6 +47,7 @@ cargo clippy
 | `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
 | `OPEN_WEBUI_URL` | No | `http://open-webui:8080` | Open WebUI endpoint |
 | `OLLAMA_MODEL` | No | `gpt-oss:20b` | Default LLM model |
+| `BOT_NAME` | No | its Signal profile name | Only when the bot's profile has no name. With a persona, the persona's name comes first |
 | `SCHEDULE` | No | `weekly` | Summary frequency: daily/weekly/monthly |
 | `SUMMARY_PROMPT` | No | built-in | Custom system prompt for summarization |
 | `DM_PROMPT` | No | built-in | Custom system prompt for DM chat responses |

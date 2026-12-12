@@ -73,7 +73,6 @@ fn main() {
             images
         );
     }
-    println!("Bot name: {}", config.bot_name);
     println!("Schedule: {:?}", config.schedule);
     println!("Model: {}", config.model);
     println!("Open WebUI: {}:{}", config.webui_host, config.webui_port);
@@ -111,6 +110,12 @@ fn main() {
         Ok(()) => println!("Subscribed to messages (manual receive mode)"),
         Err(e) => println!("Not subscribing ({}); assuming --receive-mode=on-start", e),
     }
+
+    // Its name is the one on its own Signal profile (people see and tag that); BOT_NAME only
+    // when the profile has none
+    let name = signal::own_profile_name(&config.signal_phone).unwrap_or(config.bot_name.clone());
+    config.set_bot_name(&name);
+    println!("Bot name: {}", config.bot_name);
 
     // The bot's UUID, for mention detection
     if config.bot_uuid.is_empty() {
@@ -1094,11 +1099,27 @@ fn main() {
                 session.processed = stored.len();
                 let fresh_msgs = fresh.to_vec();
 
+                // Called by name: the persona's first (that's who it is here), or its own
+                let persona_name = match cards.persona(&group_id) {
+                    0 => None,
+                    n => cards.card(&group_id, n).ok().and_then(|c| {
+                        c.name
+                            .split_whitespace()
+                            .next()
+                            .map(str::to_lowercase)
+                            .filter(|f| f.chars().count() >= 3)
+                    }),
+                };
+                let names: Vec<&str> = persona_name
+                    .as_deref()
+                    .into_iter()
+                    .chain(Some(bot_name_lower.as_str()).filter(|n| !n.is_empty()))
+                    .collect();
                 let addressed = tagged_in.contains(&group_id)
-                    || (!bot_name_lower.is_empty()
-                        && fresh
-                            .iter()
-                            .any(|m| m.text.to_lowercase().contains(&bot_name_lower)));
+                    || fresh.iter().any(|m| {
+                        let text = m.text.to_lowercase();
+                        names.iter().any(|n| text.contains(n))
+                    });
                 let recent = numbered_lines(fresh);
                 let known = people.get(&group_id).map(|p| p.as_slice()).unwrap_or(&[]);
                 if let Some(last) = fresh.last() {
