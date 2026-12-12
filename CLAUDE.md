@@ -113,7 +113,7 @@ messages, `call.rs` for calls); move toward that shape when touching them.
   build: `./gradlew nativeCompile`.
 - `vendor/signal-call-tunnel` (branch `crawly-video`): pipe audio, video over `<socket>.video`
   (`V`, `F`, `P` participants), relay-only media (`SIGNAL_CALL_TUNNEL_HIDE_IP=1`), group calls
-  on the SFU (HTTPS with webpki roots). Build/test: `./build.sh` / `./build.sh test` in a
+  on the SFU (HTTPS pinned to Signal's root CA). Build/test: `./build.sh` / `./build.sh test` in a
   Debian trixie container; don't set `CARGO_TARGET_DIR` (the nested cubeb build deadlocks).
 - Clone with `--recursive`; commit inside the submodule, then the new pointer here.
 
