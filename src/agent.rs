@@ -177,86 +177,23 @@ fn schedule_call(chat: &str, args: &Value) -> String {
     if due > now + 14 * 86400 {
         return "No call scheduled: that's more than two weeks away.".to_string();
     }
-    let (asker_id, asker_name) = REQUESTER.with(|r| r.borrow().clone());
-    let asker_id = if is_dm_chat(chat) {
-        chat.to_string()
-    } else {
-        asker_id
+    let (asker_id, asker_name) = asker(chat);
+    let target = match resolve_who(chat, args["who"].as_str().unwrap_or("me")) {
+        Ok(t) => t,
+        Err(e) => return format!("No call scheduled: {}", e),
     };
-    let asker_name = if asker_name.is_empty() {
-        "someone".to_string()
-    } else {
-        asker_name
+    // Nobody gets flooded with calls
+    let planned = crate::call::planned();
+    let target_id = match &target {
+        Target::Person { id, .. } | Target::Group { id, .. } => id.clone(),
     };
-    let who = args["who"]
-        .as_str()
-        .unwrap_or("me")
-        .trim()
-        .trim_start_matches('@');
-    let lower = who.to_lowercase();
-    let group_words = [
-        "this group",
-        "the group",
-        "group",
-        "us",
-        "everyone",
-        "all",
-        "everybody",
-        "skupina",
-        "skupinu",
-        "tuhle skupinu",
-        "nás",
-        "nas",
-        "všechny",
-        "vsechny",
-    ];
-    let me_words = ["me", "myself", "", "mě", "me.", "mne", "mně"];
-    let target =
-        if me_words.contains(&lower.as_str()) {
-            if asker_id.is_empty() {
-                return "No call scheduled: I don't know who's asking.".to_string();
-            }
-            Target::Person {
-                id: asker_id.clone(),
-                name: asker_name.clone(),
-            }
-        } else if group_words.contains(&lower.as_str()) {
-            if is_dm_chat(chat) {
-                return "No call scheduled: this is a direct chat, not a group; ask in the group."
-                    .to_string();
-            }
-            let name = signal::list_groups()
-                .ok()
-                .and_then(|g| g.into_iter().find(|g| g.id == chat).map(|g| g.name))
-                .unwrap_or_else(|| "the group".to_string());
-            Target::Group {
-                id: chat.to_string(),
-                name,
-            }
-        } else {
-            let people = crate::call::people(chat);
-            let found = people
-                .iter()
-                .find(|(name, _)| name.to_lowercase() == lower)
-                .or_else(|| {
-                    people.iter().find(|(name, _)| {
-                        name.to_lowercase().contains(&lower) || lower.contains(&name.to_lowercase())
-                    })
-                });
-            match found {
-                Some((name, id)) => Target::Person {
-                    id: id.clone(),
-                    name: name.clone(),
-                },
-                None => {
-                    return format!(
-                    "No call scheduled: I don't know who \"{}\" is in this chat. People here: {}.",
-                    who,
-                    people.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
-                )
-                }
-            }
-        };
+    let for_target = planned
+        .iter()
+        .filter(|p| matches!(&p.target, Target::Person { id, .. } | Target::Group { id, .. } if *id == target_id))
+        .count();
+    if for_target >= 3 || planned.len() >= 20 {
+        return "No call scheduled: there are already enough calls planned for them.".to_string();
+    }
     let whom = match &target {
         Target::Person { id, name } if *id == asker_id => format!("{} (who asked)", name),
         Target::Person { name, .. } | Target::Group { name, .. } => name.clone(),
@@ -277,6 +214,97 @@ fn schedule_call(chat: &str, args: &Value) -> String {
         crate::scheduler::local_time(due),
         3
     )
+}
+
+/// Who is asking in `chat`: (number or UUID, name).
+fn asker(chat: &str) -> (String, String) {
+    let (asker_id, asker_name) = REQUESTER.with(|r| r.borrow().clone());
+    let asker_id = if is_dm_chat(chat) {
+        chat.to_string()
+    } else {
+        asker_id
+    };
+    let asker_name = if asker_name.is_empty() {
+        "someone".to_string()
+    } else {
+        asker_name
+    };
+    (asker_id, asker_name)
+}
+
+/// The person or group `who` means in `chat`: "me" (who's asking), "this group", or a
+/// member's name.
+fn resolve_who(chat: &str, who: &str) -> Result<crate::call::Target, String> {
+    use crate::call::Target;
+    let (asker_id, asker_name) = asker(chat);
+    let who = who.trim().trim_start_matches('@');
+    let lower = who.to_lowercase();
+    let group_words = [
+        "this group",
+        "the group",
+        "group",
+        "us",
+        "everyone",
+        "all",
+        "everybody",
+        "skupina",
+        "skupinu",
+        "tuhle skupinu",
+        "nás",
+        "nas",
+        "všechny",
+        "vsechny",
+    ];
+    let me_words = ["me", "myself", "", "mě", "me.", "mne", "mně"];
+    let target = if me_words.contains(&lower.as_str()) {
+        if asker_id.is_empty() {
+            return Err("I don't know who's asking.".to_string());
+        }
+        Target::Person {
+            id: asker_id.clone(),
+            name: asker_name.clone(),
+        }
+    } else if group_words.contains(&lower.as_str()) {
+        if is_dm_chat(chat) {
+            return Err("this is a direct chat, not a group; ask in the group.".to_string());
+        }
+        let name = signal::list_groups()
+            .ok()
+            .and_then(|g| g.into_iter().find(|g| g.id == chat).map(|g| g.name))
+            .unwrap_or_else(|| "the group".to_string());
+        Target::Group {
+            id: chat.to_string(),
+            name,
+        }
+    } else {
+        let people = crate::call::people(chat);
+        let found = people
+            .iter()
+            .find(|(name, _)| name.to_lowercase() == lower)
+            .or_else(|| {
+                people.iter().find(|(name, _)| {
+                    name.to_lowercase().contains(&lower) || lower.contains(&name.to_lowercase())
+                })
+            });
+        match found {
+            Some((name, id)) => Target::Person {
+                id: id.clone(),
+                name: name.clone(),
+            },
+            None => {
+                return Err(format!(
+                    "I don't know who \"{}\" is in this chat. People here: {}.",
+                    who,
+                    people
+                        .iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            }
+        }
+    };
+    Ok(target)
 }
 
 /// Note that something was (or wasn't) sent to `chat` after its answer.
@@ -351,6 +379,7 @@ struct ImageModel {
 }
 
 enum Route {
+    ViewAvatar,
     WebSearch,
     ReadPage,
     GenerateImage,
@@ -545,6 +574,18 @@ fn build() -> Registry {
             json!({"type": "object", "properties": {"question": {"type": "string",
                    "description": "What to check, e.g. how many legs, is the face right"}}}),
             Route::ViewImage,
+        );
+    }
+    if !s.vision_model.is_empty() {
+        reg.add(
+            "view_avatar",
+            "Look at someone's Signal profile picture or this group's picture, when they ask \
+             about it.",
+            json!({"type": "object", "properties": {
+                "who": {"type": "string", "description": "\"me\" (who's asking), \"this group\", or a member's name"},
+                "question": {"type": "string", "description": "What they want to know about it"}},
+                "required": ["who"]}),
+            Route::ViewAvatar,
         );
     }
     reg.add(
@@ -845,6 +886,7 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
             }
             None => "There's no image in this chat since the last restart.".to_string(),
         },
+        Route::ViewAvatar => view_avatar(s, to, &args),
         Route::SetProfilePicture if !ADMIN_CHAT.with(|a| a.get()) => {
             "Only the bot's owner can change its profile picture, in a direct message.".to_string()
         }
@@ -1074,6 +1116,8 @@ pub fn view_sent_image(chat: &str, image: &[u8], file_name: &str, caption: &str)
     let s = settings();
     let label = if file_name.is_empty() {
         "an image".to_string()
+    } else if file_name == "sticker" {
+        "a sticker".to_string()
     } else {
         format!("an image named \"{}\"", file_name)
     };
@@ -1364,6 +1408,32 @@ fn look(s: &Settings, png: &[u8], request: &str, question: &str) -> Option<Strin
         ask.push_str(&format!("\n\nAlso answer: {}", question.trim()));
     }
     ask_vision(s, png, &ask)
+}
+
+/// A member's profile picture or the group's picture, described by the vision model.
+fn view_avatar(s: &Settings, chat: &str, args: &Value) -> String {
+    use crate::call::Target;
+    let (whose, picture) = match resolve_who(chat, args["who"].as_str().unwrap_or("me")) {
+        Ok(Target::Person { id, name }) => (name, signal::avatar(Some(&id), None)),
+        Ok(Target::Group { id, name }) => (name, signal::avatar(None, Some(&id))),
+        Err(e) => return e,
+    };
+    let Ok(image) = picture else {
+        return format!("{} has no picture (or it couldn't be loaded).", whose);
+    };
+    if image_kind(&image).is_none() {
+        return format!("{}'s picture is in a format you can't open.", whose);
+    }
+    remember_image(chat, &image, &format!("{}'s Signal picture", whose));
+    let mut ask = format!(
+        "This is {}'s Signal profile picture. Describe it in detail: who and what is in it, \
+         any text (quote it exactly), style and setting.",
+        whose
+    );
+    if let Some(q) = args["question"].as_str().filter(|q| !q.trim().is_empty()) {
+        ask.push_str(&format!("\n\nAlso answer: {}", q.trim()));
+    }
+    ask_vision(s, &image, &ask).unwrap_or_else(|| "Looking at the picture failed.".to_string())
 }
 
 /// The bot's Signal avatar from `png`. The file goes where signal-cli can read it, and is
@@ -1760,7 +1830,7 @@ mod tests {
         )
         .contains("couldn't read"));
         assert!(schedule_call(group, &json!({"who": "me", "purpose": "x"})).contains("give a time"));
-        let planned = crate::call::planned_for_tests();
+        let planned = crate::call::planned();
         let petr = planned
             .iter()
             .find(|p| matches!(&p.target, Target::Person { id, .. } if id == "uuid-petr"))

@@ -17,8 +17,7 @@ ExecStartPre=/usr/bin/mkdir -p -m 0700 %t/signal-calls
 # subscribes, so a bot restart loses nothing.
 ExecStart=/usr/bin/env signal-cli -a ${SIGNAL_PHONE_NUMBER} daemon \
     --socket %t/signal-cli/socket \
-    --receive-mode=manual \
-    --ignore-avatars --ignore-stickers
+    --receive-mode=manual
 Restart=always
 RestartSec=5
 

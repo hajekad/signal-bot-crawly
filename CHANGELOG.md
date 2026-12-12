@@ -6,6 +6,11 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
 ## [Unreleased]
 
 ### Added
+- Stickers people send are seen like pictures; `view_avatar` looks at a member's profile
+  picture or the group's when asked. signal-cli keeps downloading avatars and sticker packs.
+- Startup deletes generated images older versions left in Open WebUI (its account's
+  `generated-image…` files). The README lists a one-time cleanup of what older versions left
+  on disk (free space, Open WebUI caches, logs).
 - Voices: 30 zero-data-retention voices, young women first (`voices`, `voice <name>`,
   `voice auto`), one per chat and per persona. A persona without a chosen voice gets one
   picked by the chat model to fit its card. Voice messages use the expressive model, calls
@@ -24,7 +29,6 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
 
 ### Changed
 - `TTS_VOICE` names a voice from the list (default `jessica`); `TTS_MODEL` is gone.
-- signal-cli runs with `--ignore-avatars --ignore-stickers`.
 
 ## [0.3.0] 2026-12-11
 

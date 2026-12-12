@@ -70,7 +70,7 @@ signal-cli pushes each message to the bot over JSON-RPC (a unix socket, or TCP o
 - **Zero data retention**: OpenRouter and allmodels.io honor the `provider.zdr` field and fail instead of falling back to a retaining provider. OpenUncensored has no such option yet and ignores it.
 - **No server-side chat history**: sessions are kept in the bot's memory and sent in full with each request; no chats are created in Open WebUI. Generated images are deleted from Open WebUI after download.
 - **No identifiers to the model**: phone numbers and UUIDs are replaced by display names (or "Someone"), and any number left in a prompt is redacted before it is sent.
-- **Received files**: Crawly's signal-cli fork stores every received file encrypted as it streams in (AES-256-GCM in chunks), with a key that exists only in its memory: no plaintext ever reaches the disk, and after a restart the files are unreadable (and wiped on start). The bot deletes each one after use and sweeps the directory for leftovers. With Docker the directory is also a tmpfs volume. Avatars and sticker packs are never downloaded (`--ignore-avatars --ignore-stickers`).
+- **Received files**: Crawly's signal-cli fork stores every received file encrypted as it streams in (AES-256-GCM in chunks), with a key that exists only in its memory: no plaintext ever reaches the disk, and after a restart the files are unreadable (and wiped on start). The bot deletes each one after use and sweeps the directory for leftovers. With Docker the directory is also a tmpfs volume. Profile and group pictures and sticker packs are kept unencrypted (Crawly looks at stickers people send and at profile pictures when asked); keep signal-cli's data directory on an encrypted volume (below).
 - **Signal's encryption ends at the device.** Signal's protocol (and the safety numbers that verify it) protects messages between devices; on the device that runs the bot they're plaintext once received. signal-cli keeps its account (keys, contacts, groups) unencrypted in its data directory, and the bot's state key sits next to it. Keep both on an encrypted volume whose key isn't stored on the same disk (for example LUKS unlocked over SSH after boot); the author's deployment does that. While the machine runs, its keys are in memory, so whoever controls the host can still read them.
 
 ## Tools, MCP and skills
@@ -87,7 +87,9 @@ or draws by itself.
   negative prompt in that model's style, picks portrait or landscape, and the picture arrives in
   the chat. A vision model (`VISION_MODEL`, Kimi K3.1 Pro by default) then looks at the result
   and reports anatomy errors and mismatches, so the bot can fix the prompt and try again (at most
-  3 images per answer); `view_image` lets it look again when someone complains, and
+  3 images per answer); `view_image` lets it look again when someone complains, `view_avatar`
+  looks at someone's profile picture or the group's when asked, stickers people send are seen
+  like pictures, and
   `set_profile_picture` makes its last image the bot's Signal avatar. Images are kept in memory
   only. `imagine <prompt>` still sends your exact prompt straight to txt2img.
 - **Audio**: voice messages and music people send go to an audio model (`AUDIO_MODEL`, MiMo
@@ -199,13 +201,35 @@ Scheduled summaries also run automatically at 09:00 UTC (configurable as daily, 
 
 ## Upgrading from earlier versions
 
-Nothing to do by hand, but read this once:
+Read this once. Most is automatic; the cleanup below is by hand, once.
+
+### One-time cleanup of what older versions left on disk
+
+Earlier versions (and plain signal-cli) left things in the clear that this version no longer
+writes. The bot and its signal-cli fork remove what they can find at startup: old received
+files (overwritten, then deleted), Open WebUI chats titled with numbers or group ids, and
+generated images in Open WebUI. Deleted files can still sit in the disk's free space, and a few
+places are outside the bot's reach, so once, with the bot and signal-cli stopped:
+
+1. **Move signal-cli's data directory and the bot's state to an encrypted volume** whose key
+   isn't on the same disk (see Privacy, "Signal's encryption ends at the device").
+2. **Overwrite the free space** of every disk that held them, so deleted attachments, images
+   and the old state are gone: `dd if=/dev/zero of=<mount>/wipe bs=4M; rm <mount>/wipe; sync`
+   (and `fstrim <mount>` on SSDs). Copy-on-write or snapshotted filesystems (btrfs, ZFS, LVM
+   snapshots, VPS backups) keep old blocks: delete those snapshots and backups too.
+3. **Open WebUI**: delete everything in `<DATA_DIR>/cache/image/generations/` (where older
+   Open WebUI versions kept generated images), and set `BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL=true`
+   so web searches aren't stored in its vector database; then empty it by deleting the
+   collections under `<DATA_DIR>/vector_db/` (Admin, Documents, Reset vector storage).
+4. **Logs**: versions before December 2026 logged phone numbers in errors. Clear the bot's
+   and signal-cli's logs: `journalctl --rotate && journalctl --vacuum-time=1s` (all of the
+   journal), or `docker compose down && docker compose up -d` recreates containers and their logs.
+
 
 - **signal-cli and the call tunnel are now built from `vendor/`** (Crawly's forks, as git submodules): run `git submodule update --init --recursive` after pulling. Docker builds them (the native image needs about 8 GB RAM); without Docker see Setup, step 4.
-- **Add `--ignore-avatars --ignore-stickers`** to your signal-cli daemon command, and delete signal-cli's `avatars/` and `stickers/` directories: they held everyone's profile and group pictures unencrypted.
 
 - **Set `BOT_STATE_KEY`** to a long random secret (`openssl rand -hex 32`). On first start the bot reads the old state file (encrypted with the API key) and rewrites it with the new key. If you upgrade first and set the key later, that also works: whatever is still under the API key is re-encrypted. Without it, the bot keeps using the API key and warns at startup.
-- **Old Open WebUI chats are deleted.** Earlier versions created a chat in Open WebUI per DM (`DM-<phone number>`) and per stay session (`Stay-<group id>`), and left them behind on every restart. The bot now deletes chats with exactly those titles from its Open WebUI account at startup. Images generated by earlier versions stay in Open WebUI's files; delete them in the admin UI if you care.
+- **Old Open WebUI chats are deleted.** Earlier versions created a chat in Open WebUI per DM (`DM-<phone number>`) and per stay session (`Stay-<group id>`), and left them behind on every restart. The bot now deletes chats with exactly those titles from its Open WebUI account at startup. Images generated by earlier versions (named `generated-image…` in its account's files) are deleted at startup too, so give the bot its own Open WebUI account.
 - **Zero data retention is on by default.** If your backend rejects the extra `provider` request field (e.g. the OpenAI API directly), set `REQUIRE_ZDR=false`. If a model has no ZDR provider, its requests now fail instead of going to a provider that keeps data.
 - **Docker:** `docker-compose.yml` no longer publishes any Signal port (before: port 8080 on every interface, so anyone who could reach it could use your bot's Signal account), and keeps the bot's state in the `bot-data` volume.
 - **Received files are deleted** from signal-cli's storage once the bot has handled them. Don't share the bot's signal-cli with anything else that needs attachments.
@@ -302,8 +326,7 @@ Start the daemon in manual receive mode, so messages wait on Signal's servers wh
 ```bash
 SIGNAL_CALL_TUNNEL_AUDIO_MODE=pipe SIGNAL_CALL_TUNNEL_SOCKET_DIR="$XDG_RUNTIME_DIR/signal-calls" \
 signal-cli -a "$(cat ~/.config/signal-bot-crawly/phone_number)" daemon \
-    --socket "$XDG_RUNTIME_DIR/signal-cli/socket" --receive-mode=manual \
-    --ignore-avatars --ignore-stickers
+    --socket "$XDG_RUNTIME_DIR/signal-cli/socket" --receive-mode=manual
 ```
 
 Then, in another shell:

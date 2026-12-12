@@ -335,6 +335,36 @@ pub fn delete_legacy_bot_chats(host: &str, port: u16, api_key: &str) -> usize {
     deleted
 }
 
+/// Delete the generated images older bot versions left in Open WebUI's files (its own
+/// account's files named like Open WebUI names generated images). Returns how many.
+pub fn delete_leftover_images(host: &str, port: u16, api_key: &str) -> usize {
+    let path = "/api/v1/files/user/search?filename=generated-image*&content=false&limit=1000";
+    let Ok((200, body)) = http::request("GET", host, port, path, None, Some(api_key), 60) else {
+        return 0;
+    };
+    let Ok(serde_json::Value::Array(files)) = serde_json::from_slice::<serde_json::Value>(&body)
+    else {
+        return 0;
+    };
+    files
+        .iter()
+        .filter(|f| {
+            f["filename"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("generated-image"))
+        })
+        .filter_map(|f| f["id"].as_str())
+        .filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .filter(|id| {
+            let path = format!("/api/v1/files/{}", id);
+            matches!(
+                http::request("DELETE", host, port, &path, None, Some(api_key), 30),
+                Ok((200, _))
+            )
+        })
+        .count()
+}
+
 /// List available models from Open WebUI.
 /// Returns a list of (id, name) pairs, filtering out embedding models.
 pub fn list_models(host: &str, port: u16, api_key: &str) -> Result<Vec<String>, String> {

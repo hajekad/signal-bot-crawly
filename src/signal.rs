@@ -42,6 +42,8 @@ pub struct Message {
     pub reactions: Vec<(String, Option<String>, String)>,
     /// Only a voice message, no text: the bot answers it with one
     pub voice_note: bool,
+    /// A sticker: (pack id, sticker id)
+    pub sticker: Option<(String, i64)>,
 }
 
 /// Someone reacting to a message with an emoji (or taking the reaction back).
@@ -177,7 +179,7 @@ fn call(method: &str, params: Value) -> Result<Value, String> {
 }
 
 /// signal-cli's errors can name recipients; they end up in logs, so numbers and UUIDs go.
-fn redact_ids(text: &str) -> String {
+pub fn redact_ids(text: &str) -> String {
     static IDS: OnceLock<regex::Regex> = OnceLock::new();
     let re = IDS.get_or_init(|| {
         regex::Regex::new(
@@ -231,7 +233,12 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
     }
     let text = dm["message"].as_str().unwrap_or("").trim().to_string();
     let attachments = parse_attachments(&dm["attachments"]);
-    if text.is_empty() && attachments.is_empty() {
+    let sticker = dm["sticker"]["packId"]
+        .as_str()
+        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_hexdigit()))
+        .zip(dm["sticker"]["stickerId"].as_i64())
+        .map(|(p, i)| (p.to_string(), i));
+    if text.is_empty() && attachments.is_empty() && sticker.is_none() {
         return None;
     }
     // With phone number privacy, sourceNumber is null and the UUID is all there is.
@@ -292,6 +299,7 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
         mentions: mentions.into_iter().map(|(_, m)| m).collect(),
         attachments,
         reactions: Vec::new(),
+        sticker,
     })
 }
 
@@ -626,6 +634,7 @@ fn send_and_record_as(
                 attachments: Vec::new(),
                 reactions: Vec::new(),
                 voice_note: false,
+                sticker: None,
             },
         ));
     }
@@ -779,6 +788,45 @@ pub fn purge_attachments(dir: &str, max_age: Duration) -> usize {
         }
     }
     removed
+}
+
+/// A received sticker's image. signal-cli fetches a new pack in the background, so this
+/// waits a moment for it.
+pub fn sticker(pack_id: &str, sticker_id: i64) -> Result<Vec<u8>, String> {
+    let mut last = String::new();
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        match call(
+            "getSticker",
+            json!({ "packId": pack_id, "stickerId": sticker_id }),
+        )
+        .and_then(|r| base64_data(&r))
+        {
+            Ok(b) => return Ok(b),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// A person's profile picture (by number or UUID) or a group's picture (by group id).
+pub fn avatar(person: Option<&str>, group: Option<&str>) -> Result<Vec<u8>, String> {
+    let params = match (person, group) {
+        (Some(p), _) => json!({ "profile": p }),
+        (None, Some(g)) => json!({ "groupId": g }),
+        (None, None) => return Err("nobody given".to_string()),
+    };
+    call("getAvatar", params).and_then(|r| base64_data(&r))
+}
+
+fn base64_data(res: &Value) -> Result<Vec<u8>, String> {
+    use base64::prelude::*;
+    let data = res["data"].as_str().or(res.as_str()).ok_or("no data")?;
+    BASE64_STANDARD
+        .decode(data)
+        .map_err(|e| format!("data: {}", e))
 }
 
 /// Set the account's profile picture from an image file signal-cli can read.
@@ -1087,6 +1135,18 @@ mod tests {
             }],
             "ids that could leave the attachment directory are dropped"
         );
+    }
+
+    #[test]
+    fn test_sticker_message() {
+        let m = parse_envelope(
+            &env(r#"{"source":"+1","timestamp":5,"dataMessage":{"sticker":{"packId":"0a1B","stickerId":3}}}"#),
+            &OWN,
+        )
+        .unwrap();
+        assert_eq!(m.sticker, Some(("0a1B".to_string(), 3)));
+        let odd = r#"{"source":"+1","dataMessage":{"sticker":{"packId":"../x","stickerId":3}}}"#;
+        assert!(parse_envelope(&env(odd), &OWN).is_none());
     }
 
     #[test]

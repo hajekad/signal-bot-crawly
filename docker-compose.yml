@@ -6,9 +6,8 @@ services:
       dockerfile: deploy/signal-cli.Dockerfile
     restart: unless-stopped
     # JSON-RPC on the compose network only. It is unauthenticated: never publish this port.
-    # Avatars and sticker packs are never downloaded (not needed, and they'd sit on disk)
     command: ["-a", "${SIGNAL_PHONE_NUMBER}", "daemon", "--tcp", "0.0.0.0:7583",
-              "--receive-mode=manual", "--ignore-avatars", "--ignore-stickers"]
+              "--receive-mode=manual"]
     volumes:
       - ./signal-cli-config:/data
       # Received files live in memory only, stored encrypted with a key only signal-cli's

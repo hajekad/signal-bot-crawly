@@ -65,6 +65,14 @@ fn main() {
             cleaned
         );
     }
+    let images =
+        webui::delete_leftover_images(&config.webui_host, config.webui_port, &config.webui_api_key);
+    if images > 0 {
+        println!(
+            "Deleted {} image(s) older versions left in Open WebUI",
+            images
+        );
+    }
     println!("Bot name: {}", config.bot_name);
     println!("Schedule: {:?}", config.schedule);
     println!("Model: {}", config.model);
@@ -376,6 +384,9 @@ fn main() {
                     let mut viewed =
                         handle_files(&config, &mut cards, &group_id, &images, true, &msg);
                     viewed.extend(listen(&group_id, &sounds, &msg));
+                    if msg.sticker.is_some() {
+                        viewed.push(see_sticker(&group_id, &msg));
+                    }
                     for note in &viewed {
                         msg.text.push_str("\n\n");
                         msg.text.push_str(note);
@@ -431,6 +442,17 @@ fn main() {
                         msg.text.push_str(&note);
                     }
                 }
+                if msg.sticker.is_some() {
+                    let note = if sessions.is_stay_active(&group_id) {
+                        see_sticker(&group_id, &msg)
+                    } else {
+                        "[sent a sticker]".to_string()
+                    };
+                    if !msg.text.is_empty() {
+                        msg.text.push_str("\n\n");
+                    }
+                    msg.text.push_str(&note);
+                }
                 if msg.text.is_empty() {
                     continue;
                 }
@@ -465,6 +487,13 @@ fn main() {
                     }
                 }
                 for note in listen(&sender, &sounds, &msg) {
+                    if !msg.text.is_empty() {
+                        msg.text.push_str("\n\n");
+                    }
+                    msg.text.push_str(&note);
+                }
+                if msg.sticker.is_some() {
+                    let note = see_sticker(&sender, &msg);
                     if !msg.text.is_empty() {
                         msg.text.push_str("\n\n");
                     }
@@ -1867,6 +1896,17 @@ fn view_pictures(chat: &str, files: &[signal::Attachment], msg: &signal::Message
     all_at_once(jobs)
 }
 
+/// What a received sticker shows, as a note for the conversation.
+fn see_sticker(chat: &str, msg: &signal::Message) -> String {
+    let Some((pack, id)) = &msg.sticker else {
+        return String::new();
+    };
+    match signal::sticker(pack, *id) {
+        Ok(bytes) => agent::view_sent_image(chat, &bytes, "sticker", ""),
+        Err(_) => "[sent a sticker]".to_string(),
+    }
+}
+
 fn handle_files(
     config: &config::Config,
     cards: &mut cards::CardStore,
@@ -2826,6 +2866,7 @@ mod tests {
             attachments: Vec::new(),
             reactions: Vec::new(),
             voice_note: false,
+            sticker: None,
         }
     }
 
@@ -2854,6 +2895,7 @@ mod tests {
             attachments: Vec::new(),
             reactions: Vec::new(),
             voice_note: false,
+            sticker: None,
         }
     }
 
@@ -3475,6 +3517,7 @@ mod tests {
             attachments: Vec::new(),
             reactions: Vec::new(),
             voice_note: false,
+            sticker: None,
         };
         assert!(msg.group_id.is_none()); // DM
     }

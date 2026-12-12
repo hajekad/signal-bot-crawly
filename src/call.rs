@@ -123,8 +123,8 @@ pub fn plan(call: Planned) {
     planned.sort_by_key(|p| p.due);
 }
 
-#[cfg(test)]
-pub fn planned_for_tests() -> Vec<Planned> {
+/// The calls waiting to be placed.
+pub fn planned() -> Vec<Planned> {
     PLANNED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -192,7 +192,7 @@ pub fn start(settings: Settings) {
     let settings = Arc::new(settings);
     thread::spawn(move || loop {
         if let Err(e) = serve(&settings) {
-            eprintln!("Calls: {}", e);
+            eprintln!("Calls: {}", signal::redact_ids(&e));
         }
         thread::sleep(Duration::from_secs(10));
     });
@@ -270,6 +270,21 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                 // Time for a call someone asked for
                 if current.is_none() {
                     if let Some(planned) = take_due(crate::scheduler::now_timestamp()) {
+                        // Crawly only calls people it would take calls from
+                        if let Target::Person { id, .. } = &planned.target {
+                            if !s
+                                .dm_allow
+                                .iter()
+                                .any(|a| a == "*" || a.eq_ignore_ascii_case(id))
+                            {
+                                eprintln!("Not placing a call to someone outside DM_ALLOW");
+                                let _ = signal::send_message(
+                                    &planned.report_to,
+                                    "I can't call them: they're not on my list of people I talk to.",
+                                );
+                                continue;
+                            }
+                        }
                         match place(&mut rpc, &planned) {
                             Ok((id, socket)) => {
                                 println!("Placing a planned call");
@@ -291,7 +306,7 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                                 });
                             }
                             Err(e) => {
-                                eprintln!("Placing a call failed: {}", e);
+                                eprintln!("Placing a call failed: {}", signal::redact_ids(&e));
                                 not_reached(planned);
                             }
                         }
@@ -358,7 +373,7 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                             },
                         });
                     }
-                    Err(e) => eprintln!("Accepting a call failed: {}", e),
+                    Err(e) => eprintln!("Accepting a call failed: {}", signal::redact_ids(&e)),
                 }
             }
             "CONNECTED" => {
