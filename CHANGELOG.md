@@ -28,6 +28,7 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
   the Docker image builds both.
 
 ### Changed
+- License: MPL-2.0 (was AGPL-3.0), with the contributors' agreement.
 - Calls speak at once: the answer streams from the model and each sentence goes to speech
   synthesis as soon as it's written; the opening is made while the call rings and plays the
   moment it's picked up; a persona's voice is picked when the persona is, never holding up a

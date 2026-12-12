@@ -460,4 +460,6 @@ cargo build --release
 
 ## License
 
-[AGPLv3](LICENSE)
+[Mozilla Public License 2.0](LICENSE). The forks in `vendor/` keep their own licenses:
+signal-cli is GPL-3.0, signal-call-tunnel and RingRTC are AGPL-3.0; they run as separate
+programs the bot talks to over sockets.
