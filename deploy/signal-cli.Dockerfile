@@ -15,9 +15,7 @@ WORKDIR /src
 RUN test -f third-party/ringrtc/src/rust/Cargo.toml \
        || { echo "vendor/signal-call-tunnel/third-party/ringrtc is empty: git submodule update --init --recursive" >&2; exit 1; } \
     && cd third-party/ringrtc \
-    && git apply ../../signal-call-tunnel/patches/ringrtc-disable-vpio.patch \
-    && git apply ../../signal-call-tunnel/patches/ringrtc-custom-audio-backend.patch \
-    && git apply ../../signal-call-tunnel/patches/ringrtc-default-video-codec.patch
+    && git apply ../../signal-call-tunnel/patches/ringrtc-custom-audio-backend.patch
 # The prebuilt WebRTC download is checked against ringrtc's pinned checksums.
 RUN cd signal-call-tunnel && cargo build --release --locked
 
