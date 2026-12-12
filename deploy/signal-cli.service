@@ -13,9 +13,17 @@ Environment=SIGNAL_CALL_TUNNEL_SOCKET_DIR=%t/signal-calls
 # Media only through Signal's relays: the other side never sees this machine's IP
 Environment=SIGNAL_CALL_TUNNEL_HIDE_IP=1
 ExecStartPre=/usr/bin/mkdir -p -m 0700 %t/signal-calls
+# What signal-cli downloads (attachments, avatars, sticker packs) goes to the runtime dir, in
+# memory: each folder in its data dir becomes a link there. A real folder left from before is
+# deleted (wipe the disk's free space once afterwards, see the README).
+ExecStartPre=/bin/sh -c 'for d in attachments avatars stickers; do \
+    mkdir -p -m 0700 "%t/signal-cli-media/$$d"; \
+    f="%h/.local/share/signal-cli/$$d"; \
+    [ -L "$$f" ] || { rm -rf "$$f"; ln -s "%t/signal-cli-media/$$d" "$$f"; }; done'
 # manual receive mode: messages stay on Signal's servers until the bot
 # subscribes, so a bot restart loses nothing.
-ExecStart=/usr/bin/env signal-cli -a ${SIGNAL_PHONE_NUMBER} daemon \
+# --disable-send-log: otherwise sent messages stay in signal-cli's database for a day.
+ExecStart=/usr/bin/env signal-cli -a ${SIGNAL_PHONE_NUMBER} --disable-send-log daemon \
     --socket %t/signal-cli/socket \
     --receive-mode=manual
 Restart=always

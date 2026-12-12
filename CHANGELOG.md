@@ -38,6 +38,11 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
 - The bot's name is the one on its Signal profile (`BOT_NAME` only if that has none); with a
   persona, the persona's name. Being called by name in stay mode and group calls follows it.
 - `TTS_VOICE` names a voice from the list (default `jessica`); `TTS_MODEL` is gone.
+- Nothing signal-cli downloads touches the disk: avatars and sticker packs join attachments
+  in memory (tmpfs volumes in Docker, the runtime directory under systemd), signal-cli runs
+  with `--disable-send-log`, and both containers have read-only root filesystems. Docker
+  logs are capped at 1 MB.
+- CI builds the signal-cli image too (set `SUBMODULES_TOKEN` while the forks are private).
 
 ## [0.3.0] 2026-12-11
 

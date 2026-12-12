@@ -70,7 +70,7 @@ signal-cli pushes each message to the bot over JSON-RPC (a unix socket, or TCP o
 - **Zero data retention**: OpenRouter and allmodels.io honor the `provider.zdr` field and fail instead of falling back to a retaining provider. OpenUncensored has no such option yet and ignores it.
 - **No server-side chat history**: sessions are kept in the bot's memory and sent in full with each request; no chats are created in Open WebUI. Generated images are deleted from Open WebUI after download.
 - **No identifiers to the model**: phone numbers and UUIDs are replaced by display names (or "Someone"), and any number left in a prompt is redacted before it is sent.
-- **Received files**: Crawly's signal-cli fork stores every received file encrypted as it streams in (AES-256-GCM in chunks), with a key that exists only in its memory: no plaintext ever reaches the disk, and after a restart the files are unreadable (and wiped on start). The bot deletes each one after use and sweeps the directory for leftovers. With Docker the directory is also a tmpfs volume. Profile and group pictures and sticker packs are kept unencrypted (Crawly looks at stickers people send and at profile pictures when asked); keep signal-cli's data directory on an encrypted volume (below).
+- **Received files**: Crawly's signal-cli fork stores every received file encrypted as it streams in (AES-256-GCM in chunks), with a key that exists only in its memory: no plaintext ever reaches the disk, and after a restart the files are unreadable (and wiped on start). The bot deletes each one after use and sweeps the directory for leftovers. With Docker the directory is also a tmpfs volume. Profile and group pictures and sticker packs (Crawly looks at stickers people send and at profile pictures when asked) live in memory too: tmpfs volumes with Docker, the runtime directory with the systemd unit, fetched again after a restart. signal-cli runs with `--disable-send-log`, so sent messages aren't kept in its database, and both containers have read-only root filesystems, so the only things on disk are signal-cli's account and the bot's encrypted settings. Memory can still reach disk through swap: use zram or encrypted swap, or none.
 - **Signal's encryption ends at the device.** Signal's protocol (and the safety numbers that verify it) protects messages between devices; on the device that runs the bot they're plaintext once received. signal-cli keeps its account (keys, contacts, groups) unencrypted in its data directory, and the bot's state key sits next to it. Keep both on an encrypted volume whose key isn't stored on the same disk (for example LUKS unlocked over SSH after boot); the author's deployment does that. While the machine runs, its keys are in memory, so whoever controls the host can still read them.
 
 ## Tools, MCP and skills
@@ -214,15 +214,19 @@ places are outside the bot's reach, so once, with the bot and signal-cli stopped
 
 1. **Move signal-cli's data directory and the bot's state to an encrypted volume** whose key
    isn't on the same disk (see Privacy, "Signal's encryption ends at the device").
-2. **Overwrite the free space** of every disk that held them, so deleted attachments, images
+2. **Delete signal-cli's old download folders.** With Docker, the memory-only volumes hide
+   them but don't remove them: `rm -rf signal-cli-config/attachments signal-cli-config/avatars
+   signal-cli-config/stickers` with the containers stopped. The systemd unit replaces them
+   itself on first start.
+3. **Overwrite the free space** of every disk that held them, so deleted attachments, images
    and the old state are gone: `dd if=/dev/zero of=<mount>/wipe bs=4M; rm <mount>/wipe; sync`
    (and `fstrim <mount>` on SSDs). Copy-on-write or snapshotted filesystems (btrfs, ZFS, LVM
    snapshots, VPS backups) keep old blocks: delete those snapshots and backups too.
-3. **Open WebUI**: delete everything in `<DATA_DIR>/cache/image/generations/` (where older
+4. **Open WebUI**: delete everything in `<DATA_DIR>/cache/image/generations/` (where older
    Open WebUI versions kept generated images), and set `BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL=true`
    so web searches aren't stored in its vector database; then empty it by deleting the
    collections under `<DATA_DIR>/vector_db/` (Admin, Documents, Reset vector storage).
-4. **Logs**: versions before December 2026 logged phone numbers in errors. Clear the bot's
+5. **Logs**: versions before December 2026 logged phone numbers in errors. Clear the bot's
    and signal-cli's logs: `journalctl --rotate && journalctl --vacuum-time=1s` (all of the
    journal), or `docker compose down && docker compose up -d` recreates containers and their logs.
 
