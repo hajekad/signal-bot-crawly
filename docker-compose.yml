@@ -11,6 +11,8 @@ services:
       - ./signal-cli-config:/data
       # Received files live in memory only, and the bot deletes them after use
       - attachments:/data/attachments
+      # Call audio sockets, one per call; the bot connects to them at the same path
+      - call-sockets:/run/signal-calls
 
   signal-bot:
     build: .
@@ -27,10 +29,13 @@ services:
       # Encrypts settings and character cards. Generate once: openssl rand -hex 32
       - BOT_STATE_KEY=  # Set a long random secret
       - BOT_STORE_PATH=/data/state.enc
+      # Speech for voice replies and calls (OpenRouter, zero data retention); empty = off
+      - OPENROUTER_API_KEY=
     volumes:
       # Settings, character cards and the picked personas survive container rebuilds
       - bot-data:/data
       - attachments:/signal-attachments
+      - call-sockets:/run/signal-calls
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -39,6 +44,11 @@ services:
 volumes:
   bot-data:
   attachments:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=1000,gid=1000,mode=0700"
+  call-sockets:
     driver_opts:
       type: tmpfs
       device: tmpfs

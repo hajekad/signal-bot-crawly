@@ -6,6 +6,11 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/signal-bot-crawly/env
+# Calls: signal-call-tunnel (a build with pipe audio mode) on PATH serves each call's audio
+# on a socket here, in the runtime dir, which is memory only.
+Environment=SIGNAL_CALL_TUNNEL_AUDIO_MODE=pipe
+Environment=SIGNAL_CALL_TUNNEL_SOCKET_DIR=%t/signal-calls
+ExecStartPre=/usr/bin/mkdir -p -m 0700 %t/signal-calls
 # manual receive mode: messages stay on Signal's servers until the bot
 # subscribes, so a bot restart loses nothing.
 ExecStart=/usr/bin/env signal-cli -a ${SIGNAL_PHONE_NUMBER} daemon \

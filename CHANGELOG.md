@@ -1,0 +1,61 @@
+# Changelog
+
+Still 0.x: the environment variables, the Docker layout and the call tunnel it depends on
+are still changing, and calls rely on a third-party signal-call-tunnel fork.
+
+## [0.3.0] 2026-12-11
+
+### Added
+- Agent tools: web search, `read_page`, art-directed images checked by a vision model,
+  Open WebUI skills and any MCP server (`IMAGE_MODELS`, `VISION_MODEL`, `MCP_CONFIG`).
+- Audio: voice messages and music are heard (`AUDIO_MODEL`); voice messages get voice
+  replies; `generate_song` on Cloudflare's AI API (`SONG_MODELS`).
+- Signal calls: 1:1 calls with speech in and out, background tools and the camera
+  (`OPENROUTER_API_KEY`, `CALLS`).
+- Groups: swipe-replies, emoji reactions, reply chains and quotes reach the model, stable
+  aliases for unnamed people, a `reset` command, compaction of long histories.
+- Docker: ffmpeg in the bot image; the signal-cli image builds a pipe-mode call tunnel and
+  shares its socket directory with the bot on a tmpfs volume.
+
+### Changed
+- Stay mode joins in on every new burst, looks at pictures, times out after 6 minutes and
+  survives restarts (only the on/off flag is stored).
+- Prompt caching: each chat keeps a sticky session id.
+
+### Fixed
+- Reply chains, fact-checks and summaries only look up messages in the same chat.
+- `read_page` only opens links from the conversation or search results, and only public
+  addresses, checked in the resolver it connects with.
+- Only `BOT_ADMINS` can change the profile picture.
+
+### Dependencies
+- ureq and rustls (ring) for HTTPS. Together with the rest, the lockfile grew from 41 to
+  115 crates.
+
+### Still cannot
+- Video in calls: it needs the `crawly-video` tunnel branch, which isn't public.
+- Calls have not been tested end to end with a live Signal call.
+
+## [0.2.0] 2026-12-06
+
+Shipped as PR #8 and the commits before it without a version bump; recorded here after
+the fact.
+
+### Added
+- Character personas from Tavern cards (V1/V2/V3, `.card` files and card JSON).
+- Zero data retention on every LLM request (`REQUIRE_ZDR`).
+- `DM_ALLOW`, `READ_RECEIPTS`, `BOT_UUID`, `SIGNAL_CLI_SOCKET`, `SIGNAL_CLI_TCP`.
+
+### Changed
+- signal-cli daemon over JSON-RPC (unix socket or TCP) in manual receive mode replaces
+  polling signal-cli-rest-api, so messages sent while the bot is down are kept.
+- State is encrypted with XChaCha20-Poly1305 under `BOT_STATE_KEY`; old files migrate.
+- Phone numbers and UUIDs are kept away from the model.
+
+### Removed
+- `SIGNAL_API_URL` and `POLL_INTERVAL`.
+- Open WebUI chats for DMs and stay mode; old ones are deleted at startup.
+
+### Dependencies
+- serde_json, RustCrypto (chacha20poly1305, hkdf, sha2), regex and base64 replace the
+  hand-written parsers and crypto: 41 crates locked, from none.
