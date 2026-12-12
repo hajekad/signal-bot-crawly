@@ -3,7 +3,8 @@
 
 use crate::{audio, mcp, webui};
 use serde_json::{json, Value};
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -13,8 +14,313 @@ pub struct Settings {
     /// Empty: no speech
     pub api_key: String,
     pub stt_model: String,
-    pub tts_model: String,
+    /// The catalog voice to use when nothing else picks one
     pub tts_voice: String,
+}
+
+/// A voice Crawly can speak in: on OpenRouter, zero data retention.
+pub struct Voice {
+    pub name: &'static str,
+    /// Model for voice messages (quality first)
+    model: &'static str,
+    /// Model for calls (fast first audio)
+    call_model: &'static str,
+    id: &'static str,
+    call_id: &'static str,
+    pub female: bool,
+    /// Language it speaks well: "any" or one (e.g. "en", "cs")
+    lang: &'static str,
+    pub about: &'static str,
+}
+
+const fn eleven(name: &'static str, female: bool, about: &'static str) -> Voice {
+    Voice {
+        name,
+        model: "elevenlabs/eleven-v3",
+        call_model: "elevenlabs/eleven-flash-v2.5",
+        id: name,
+        call_id: name,
+        female,
+        lang: "any",
+        about,
+    }
+}
+
+const fn single(
+    name: &'static str,
+    model: &'static str,
+    id: &'static str,
+    female: bool,
+    lang: &'static str,
+    about: &'static str,
+) -> Voice {
+    Voice {
+        name,
+        model,
+        call_model: model,
+        id,
+        call_id: id,
+        female,
+        lang,
+        about,
+    }
+}
+
+/// Every voice, young women first.
+pub static VOICES: &[Voice] = &[
+    eleven(
+        "jessica",
+        true,
+        "young woman, American, playful, bright, warm",
+    ),
+    eleven("laura", true, "young woman, American, enthusiastic, quirky"),
+    eleven(
+        "sarah",
+        true,
+        "young woman, American, soft, confident, reassuring",
+    ),
+    single(
+        "delia",
+        "deepgram/aura-2",
+        "aura-2-delia-en",
+        true,
+        "en",
+        "young woman, American, casual, cheerful, breathy",
+    ),
+    single(
+        "luna",
+        "deepgram/aura-2",
+        "aura-2-luna-en",
+        true,
+        "en",
+        "young woman, American, friendly, natural",
+    ),
+    single(
+        "iris",
+        "deepgram/aura-2",
+        "aura-2-iris-en",
+        true,
+        "en",
+        "young woman, American, cheerful, positive",
+    ),
+    single(
+        "cordelia",
+        "deepgram/aura-2",
+        "aura-2-cordelia-en",
+        true,
+        "en",
+        "young woman, American, warm, polite",
+    ),
+    single(
+        "amalthea",
+        "deepgram/aura-2",
+        "aura-2-amalthea-en",
+        true,
+        "en",
+        "young woman, Filipino accent, engaging, cheerful",
+    ),
+    single(
+        "heart",
+        "hexgrad/kokoro-82m",
+        "af_heart",
+        true,
+        "en",
+        "young woman, American, warm, sweet",
+    ),
+    single(
+        "nicole",
+        "hexgrad/kokoro-82m",
+        "af_nicole",
+        true,
+        "en",
+        "young woman, American, soft, whispery",
+    ),
+    single(
+        "sky",
+        "hexgrad/kokoro-82m",
+        "af_sky",
+        true,
+        "en",
+        "young woman, American, light, airy",
+    ),
+    single(
+        "emma",
+        "hexgrad/kokoro-82m",
+        "bf_emma",
+        true,
+        "en",
+        "young woman, British, gentle",
+    ),
+    Voice {
+        name: "harper",
+        model: "microsoft/mai-voice-2.1",
+        call_model: "microsoft/mai-voice-2.1-flash",
+        id: "cs-CZ-Harper:MAI-Voice-2.1",
+        call_id: "cs-CZ-Harper:MAI-Voice-2.1-Flash",
+        female: true,
+        lang: "cs",
+        about: "woman, native Czech, natural, friendly",
+    },
+    eleven("bella", true, "woman, American, bright, warm, professional"),
+    eleven("lily", true, "woman, British, velvety, actress"),
+    eleven("alice", true, "woman, British, clear, engaging"),
+    eleven("matilda", true, "woman, American, knowledgeable, calm"),
+    eleven("liam", false, "young man, American, energetic, social"),
+    eleven("will", false, "young man, American, relaxed, optimistic"),
+    eleven(
+        "charlie",
+        false,
+        "young man, Australian, deep, confident, energetic",
+    ),
+    eleven("harry", false, "young man, American, fierce, intense"),
+    eleven("chris", false, "man, American, charming, down-to-earth"),
+    eleven("roger", false, "man, American, laid-back, casual"),
+    eleven("callum", false, "man, husky, mischievous trickster"),
+    eleven("eric", false, "man, American, smooth, trustworthy"),
+    eleven("brian", false, "man, American, deep, resonant, comforting"),
+    eleven("george", false, "man, British, warm storyteller"),
+    eleven("daniel", false, "man, British, steady broadcaster"),
+    eleven("adam", false, "man, American, deep, firm, dominant"),
+    eleven("bill", false, "old man, American, wise, mature"),
+];
+
+/// A voice by name.
+pub fn find(name: &str) -> Option<&'static Voice> {
+    let name = name.trim().to_lowercase();
+    VOICES.iter().find(|v| v.name == name)
+}
+
+/// The voice when nothing picks one.
+pub fn default_voice() -> &'static Voice {
+    settings()
+        .and_then(|s| find(&s.tts_voice))
+        .unwrap_or(&VOICES[0])
+}
+
+/// The catalog, one voice per line, for people and for the model picking one.
+pub fn catalog() -> String {
+    VOICES
+        .iter()
+        .map(|v| {
+            let lang = match v.lang {
+                "any" => "",
+                "cs" => " (speaks Czech)",
+                _ => " (English only)",
+            };
+            format!("{}: {}{}", v.name, v.about, lang)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Where a chat's chosen voice is kept in the settings store: one per persona, one without.
+pub fn key(chat: &str, persona: Option<&str>) -> String {
+    format!("voice:{}:{}", chat, persona.unwrap_or(""))
+}
+
+/// Voices the model picked for personas, by (chat, persona name).
+static PICKED: Mutex<Option<HashMap<(String, String), &'static str>>> = Mutex::new(None);
+
+/// The voice for a chat: the one they chose (`chosen`), else with a persona the voice that
+/// fits the character, picked once by `model` from its card, else the default.
+pub fn choose(
+    chat: &str,
+    chosen: Option<&str>,
+    persona: Option<&crate::tavern::Card>,
+    model: &str,
+) -> &'static Voice {
+    if let Some(v) = chosen.and_then(find) {
+        return v;
+    }
+    let Some(card) = persona else {
+        return default_voice();
+    };
+    let key = (chat.to_string(), card.name.clone());
+    if let Some(v) = PICKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .get(&key)
+    {
+        return find(v).unwrap_or(default_voice());
+    }
+    let picked = pick_for(card, model).unwrap_or(default_voice());
+    PICKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(key, picked.name);
+    picked
+}
+
+/// The voice that fits a character: gender, age, accent and temperament, judged by `model`.
+fn pick_for(card: &crate::tavern::Card, model: &str) -> Option<&'static Voice> {
+    let about: String = format!(
+        "Name: {}\nDescription: {}\nPersonality: {}\nScenario: {}",
+        card.name, card.description, card.personality, card.scenario
+    )
+    .replace("{{char}}", &card.name)
+    .chars()
+    .take(3000)
+    .collect();
+    let system = format!(
+        "Pick the voice that best fits this character when they speak: first their gender and \
+         age, then accent, then temperament and tone. Answer with only the voice's name.\n\n\
+         Voices:\n{}",
+        catalog()
+    );
+    let out = crate::agent::complete_plain(
+        model,
+        &[
+            crate::memory::ChatMessage::new("system", &system),
+            crate::memory::ChatMessage::new("user", &about),
+        ],
+        Some(0.2),
+    )
+    .map_err(|e| eprintln!("Picking the persona's voice failed: {}", e))
+    .ok()?;
+    let picked = out.split(|c: char| !c.is_alphanumeric()).find_map(find);
+    if let Some(v) = picked {
+        println!("Persona voice: {}", v.name);
+    }
+    picked
+}
+
+/// Whether text reads as Czech or Slovak (diacritics, or common words when typed without).
+fn looks_czech(text: &str) -> bool {
+    if text
+        .chars()
+        .any(|c| "ěščřžýáíéůúťďňĚŠČŘŽÝÁÍÉŮÚŤĎŇ".contains(c))
+    {
+        return true;
+    }
+    const WORDS: &[&str] = &[
+        "je", "se", "na", "to", "ze", "jsem", "jsi", "ale", "jak", "co", "ahoj", "neni", "taky",
+        "mas", "muzes", "dobre", "proc", "kde", "tak", "uz", "jo", "ne", "mi", "ti", "bych",
+    ];
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let hits = words.iter().filter(|w| WORDS.contains(&w.as_str())).count();
+    hits >= 2 && hits * 6 >= words.len()
+}
+
+/// `voice` unless it can't speak the language of `text`: then a multilingual voice of the
+/// same gender.
+fn able(voice: &'static Voice, text: &str) -> &'static Voice {
+    let czech = looks_czech(text);
+    let fits = match voice.lang {
+        "any" => true,
+        "cs" => czech,
+        _ => !czech,
+    };
+    if fits {
+        voice
+    } else {
+        find(if voice.female { "jessica" } else { "liam" }).unwrap_or(voice)
+    }
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
@@ -70,12 +376,23 @@ pub fn transcribe(wav: &[u8]) -> Result<String, String> {
     Ok(v["text"].as_str().unwrap_or("").trim().to_string())
 }
 
-/// The speech request for `text`; its body is the audio, streamed as it's made.
-fn speech_request(text: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
+/// The speech request for `text` in `voice` (its call model when `call`); its body is the
+/// audio, streamed as it's made.
+fn speech_request(
+    text: &str,
+    voice: &'static Voice,
+    call: bool,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
     let s = settings().ok_or("speech is off")?;
+    let voice = able(voice, text);
+    let (model, id) = if call {
+        (voice.call_model, voice.call_id)
+    } else {
+        (voice.model, voice.id)
+    };
     let body = json!({
-        "model": s.tts_model,
-        "voice": s.tts_voice,
+        "model": model,
+        "voice": id,
         "input": webui::redact_phone_numbers(text),
         "response_format": "mp3",
         "provider": private(),
@@ -99,8 +416,8 @@ fn speech_request(text: &str) -> Result<ureq::http::Response<ureq::Body>, String
 }
 
 /// `text` spoken, as a Signal voice message (AAC).
-pub fn voice_note(text: &str) -> Result<Vec<u8>, String> {
-    let mut resp = speech_request(text)?;
+pub fn voice_note(text: &str, voice: &'static Voice) -> Result<Vec<u8>, String> {
+    let mut resp = speech_request(text, voice, false)?;
     let mp3 = resp
         .body_mut()
         .with_config()
@@ -112,8 +429,12 @@ pub fn voice_note(text: &str) -> Result<Vec<u8>, String> {
 
 /// `text` spoken into a call: `on_pcm` gets call audio as soon as it's synthesized, and
 /// returns false to cut it off (they started talking).
-pub fn speak(text: &str, on_pcm: impl FnMut(&[u8]) -> bool) -> Result<(), String> {
-    let resp = speech_request(text)?;
+pub fn speak(
+    text: &str,
+    voice: &'static Voice,
+    on_pcm: impl FnMut(&[u8]) -> bool,
+) -> Result<(), String> {
+    let resp = speech_request(text, voice, true)?;
     let reader = resp.into_body().into_reader();
     if audio::stream_to_call_pcm(Box::new(reader), on_pcm) {
         Ok(())
@@ -187,27 +508,108 @@ mod tests {
             api_url: "https://openrouter.ai/api/v1".to_string(),
             api_key: std::env::var("OPENROUTER_API_KEY").unwrap(),
             stt_model: "mistralai/voxtral-mini-transcribe-3-0".to_string(),
-            tts_model: "elevenlabs/eleven-flash-v2.5".to_string(),
-            tts_voice: "adam".to_string(),
+            tts_voice: "jessica".to_string(),
         });
-        let aac = voice_note("Dobrý den, tady je hlasová zpráva.").unwrap();
+        let aac = voice_note("Dobrý den, tady je hlasová zpráva.", default_voice()).unwrap();
         assert_eq!(audio::kind(&aac).map(|k| k.1), Some("aac"));
-        let started = std::time::Instant::now();
-        let mut first = None;
-        let mut pcm = Vec::new();
-        speak("Hello, this is a call.", |c| {
-            first.get_or_insert(started.elapsed());
-            pcm.extend_from_slice(c);
-            true
-        })
+        // Every voice, as a voice message and in a call
+        for v in VOICES {
+            let text = if v.lang == "cs" {
+                "Ahoj, tohle je hovor."
+            } else {
+                "Hello, this is a call."
+            };
+            let aac = voice_note(text, v).unwrap_or_else(|e| panic!("{}: {}", v.name, e));
+            assert!(audio::check(&aac).is_ok(), "{}", v.name);
+            let started = std::time::Instant::now();
+            let mut first = None;
+            let mut pcm = Vec::new();
+            speak(text, v, |c| {
+                first.get_or_insert(started.elapsed());
+                pcm.extend_from_slice(c);
+                true
+            })
+            .unwrap_or_else(|e| panic!("{} in a call: {}", v.name, e));
+            let heard = transcribe(&audio::call_pcm_to_wav16k(&pcm)).unwrap();
+            eprintln!(
+                "{}: first call audio after {:?}, heard {:?}",
+                v.name,
+                first.unwrap(),
+                heard
+            );
+            assert!(!heard.is_empty(), "{}", v.name);
+        }
+    }
+
+    /// A persona's voice picked by the real model:
+    /// VOICE_TEST_WEBUI=127.0.0.1:13000 VOICE_TEST_WEBUI_KEY=... cargo test -- --ignored persona_voice
+    #[test]
+    #[ignore]
+    fn persona_voice_live() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (host, port) = crate::http::parse_url(&format!(
+            "http://{}",
+            std::env::var("VOICE_TEST_WEBUI").unwrap()
+        ))
         .unwrap();
-        eprintln!(
-            "first audio after {:?}, {} bytes",
-            first.unwrap(),
-            pcm.len()
+        crate::agent::init(crate::agent::Settings {
+            webui_host: host,
+            webui_port: port,
+            webui_api_key: std::env::var("VOICE_TEST_WEBUI_KEY").unwrap(),
+            image_api_url: String::new(),
+            image_api_key: String::new(),
+            image_model: String::new(),
+            image_models: Vec::new(),
+            mcp_config: "/nonexistent".to_string(),
+            vision_model: String::new(),
+            audio_model: String::new(),
+            song_api_url: String::new(),
+            song_api_key: String::new(),
+            song_models: Vec::new(),
+            attachments_dir: String::new(),
+            session_key: String::new(),
+            admins: Vec::new(),
+        });
+        let model = "deepseek/deepseek-v4.1-flash-abliterated:floor";
+        for (desc, female, young) in [
+            ("{{char}} is a 19-year-old bubbly college girl from California who loves boba and gossip.", true, true),
+            ("{{char}} is a shy, soft-spoken 22-year-old woman, a bookish librarian who whispers.", true, true),
+            ("{{char}} is a grumpy old pirate captain, seventy years at sea.", false, false),
+            ("{{char}} is a cheeky young Aussie surfer dude, 20, always stoked.", false, true),
+        ] {
+            let card = crate::tavern::Card {
+                name: "Kim".to_string(),
+                description: desc.to_string(),
+                ..Default::default()
+            };
+            let v = choose(desc, None, Some(&card), model);
+            eprintln!("{} -> {} ({})", desc, v.name, v.about);
+            assert_eq!(v.female, female, "{}", desc);
+            assert_eq!(v.about.starts_with("young"), young, "{}", desc);
+        }
+    }
+
+    #[test]
+    fn test_voices_are_unique_and_language_fallback() {
+        let mut names: Vec<&str> = VOICES.iter().map(|v| v.name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), VOICES.len());
+        assert!(VOICES[..12].iter().all(|v| v.female));
+        let luna = find("Luna").unwrap();
+        assert_eq!(able(luna, "Hey, how are you doing?").name, "luna");
+        assert_eq!(able(luna, "Ahoj, jak se máš?").name, "jessica");
+        assert_eq!(able(luna, "ahoj jak se mas, je to dobre?").name, "jessica");
+        let harper = find("harper").unwrap();
+        assert_eq!(able(harper, "Ahoj, jak se máš?").name, "harper");
+        assert_eq!(able(harper, "Hey there, what's up?").name, "jessica");
+        assert_eq!(able(find("will").unwrap(), "Čau").name, "will");
+        assert_eq!(choose("c", Some("delia"), None, "m").name, "delia");
+        assert_eq!(
+            choose("c", Some("nobody"), None, "m").name,
+            default_voice().name
         );
-        let heard = transcribe(&audio::call_pcm_to_wav16k(&pcm)).unwrap();
-        assert!(heard.to_lowercase().contains("call"), "{}", heard);
     }
 
     #[test]

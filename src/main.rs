@@ -524,6 +524,7 @@ fn main() {
                              *{}imagine <prompt>* — Generate an image\n\
                              *{}models* — List available LLMs\n\
                              *{}use <model>* — Switch LLM\n\
+                             *{}voices* — List voices; *{}voice <name>* — Pick one\n\
                              *{}stay* — Join the conversation and listen\n\
                              *{}shut* — Leave and wipe session memory\n\
                              *{}reset* — Forget the conversation and start fresh\n\
@@ -535,6 +536,8 @@ fn main() {
                              _To add a character, send its card PNG{} (on desktop, renamed to .card)._\n\
                              *{}help* — Show this help message\n\n\
                              _Current model: {}_\n_Persona: {}_{}",
+                            prefix,
+                            prefix,
                             prefix,
                             prefix,
                             prefix,
@@ -594,6 +597,59 @@ fn main() {
                             let _ = signal::send_message(
                                 send_id,
                                 &format!("Failed to list models: {}", e),
+                            );
+                        }
+                    }
+                }
+                Command::Voices => {
+                    let prefix = if group.is_none() { "" } else { "@bot " };
+                    let key = voice::key(target_id, persona.as_ref().map(|c| c.name.as_str()));
+                    let current = match group_models.get(&key).and_then(voice::find) {
+                        Some(v) => format!("*{}* (chosen)", v.name),
+                        None if persona.is_some() => "picked to fit the persona".to_string(),
+                        None => format!("*{}* (default)", voice::default_voice().name),
+                    };
+                    let _ = signal::send_message(
+                        send_id,
+                        &format!(
+                            "**Voices** (for voice messages and calls)\n\n{}\n\nNow: {}\n\n\
+                             _{}voice <name> picks one{}; {}voice auto goes back._",
+                            voice::catalog(),
+                            current,
+                            prefix,
+                            if persona.is_some() {
+                                " for this persona"
+                            } else {
+                                ""
+                            },
+                            prefix
+                        ),
+                    );
+                }
+                Command::Voice(name) => {
+                    let key = voice::key(target_id, persona.as_ref().map(|c| c.name.as_str()));
+                    if name == "auto" || name == "default" {
+                        group_models.remove(&key);
+                        let _ = signal::send_message(
+                            send_id,
+                            if persona.is_some() {
+                                "Voice back to the one that fits the persona."
+                            } else {
+                                "Voice back to the default."
+                            },
+                        );
+                    } else if let Some(v) = voice::find(name) {
+                        println!("Voice switched");
+                        group_models.set(&key, v.name);
+                        let sample =
+                            format!("Hi, I'm {}. This is how I'll sound from now on.", v.name);
+                        let sent = voice::voice_note(&sample, v)
+                            .and_then(|aac| signal::send_voice_note(send_id, &aac, &sample, None));
+                        if let Err(e) = sent {
+                            eprintln!("Voice sample failed: {}", e);
+                            let _ = signal::send_message(
+                                send_id,
+                                &format!("Voice switched to *{}*.", v.name),
                             );
                         }
                     }
@@ -941,8 +997,10 @@ fn main() {
                 };
                 match reply {
                     Ok(reply) => {
-                        let persona = cards.persona(&group_id) != 0;
-                        deliver(&send_id, &reply, known, &candidates, &msg, true, persona);
+                        let persona = cards.active(&group_id);
+                        let speech =
+                            speech_for(&config, &group_models, &group_id, persona.as_ref());
+                        deliver(&send_id, &reply, known, &candidates, &msg, true, &speech);
                     }
                     Err(e) => {
                         // Spoken to: never stay silent
@@ -1055,7 +1113,12 @@ fn main() {
                                     &fresh_msgs,
                                     last,
                                     true,
-                                    persona.is_some(),
+                                    &speech_for(
+                                        &config,
+                                        &group_models,
+                                        &group_id,
+                                        persona.as_ref(),
+                                    ),
                                 ),
                                 None => {
                                     let _ = signal::send_message_tagging(send_id, &response, known);
@@ -1133,7 +1196,7 @@ fn main() {
                         std::slice::from_ref(msg),
                         msg,
                         false,
-                        persona.is_some(),
+                        &speech_for(&config, &group_models, sender, persona.as_ref()),
                     );
                 }
                 Err(e) => {
@@ -1537,6 +1600,29 @@ fn is_emoji(s: &str) -> bool {
 /// Sends the model's answer: its reactions, then the text (unless it was only reactions) as a
 /// swipe-reply in groups, or plain in DMs. A voice message is answered with one. `persona`:
 /// the text is roleplay, with *actions* that aren't spoken.
+/// How a chat's answers sound when spoken.
+struct Speech<'a> {
+    chat: &'a str,
+    persona: Option<&'a tavern::Card>,
+    /// The voice they chose for this chat (and persona), if any
+    chosen: Option<&'a str>,
+    model: &'a str,
+}
+
+fn speech_for<'a>(
+    config: &'a config::Config,
+    settings: &'a store::EncryptedStore,
+    chat: &'a str,
+    persona: Option<&'a tavern::Card>,
+) -> Speech<'a> {
+    Speech {
+        chat,
+        persona,
+        chosen: settings.get(&voice::key(chat, persona.map(|c| c.name.as_str()))),
+        model: settings.get(chat).unwrap_or(config.model.as_str()),
+    }
+}
+
 fn deliver(
     to: &str,
     raw: &str,
@@ -1544,8 +1630,9 @@ fn deliver(
     candidates: &[signal::Message],
     default: &signal::Message,
     swipe: bool,
-    persona: bool,
+    speech: &Speech,
 ) {
+    let persona = speech.persona.is_some();
     let answer = parse_answer(raw, candidates);
     for (target, emoji) in &answer.reactions {
         if let Err(e) = signal::send_reaction(to, emoji, target.unwrap_or(default)) {
@@ -1562,7 +1649,8 @@ fn deliver(
     if target.voice_note && voice::enabled() {
         let (spoken, links) = voice::speakable(&answer.text, persona);
         if !spoken.is_empty() {
-            match voice::voice_note(&spoken)
+            let voice = voice::choose(speech.chat, speech.chosen, speech.persona, speech.model);
+            match voice::voice_note(&spoken, voice)
                 .and_then(|aac| signal::send_voice_note(to, &aac, &spoken, swipe.then_some(target)))
             {
                 Ok(()) => {
@@ -2004,6 +2092,10 @@ enum Command {
     FactCheckUsage,
     Models,
     Use(String),
+    /// `voices`, or `voice` (show)
+    Voices,
+    /// `voice <name>` or `voice auto`
+    Voice(String),
     Stay,
     Shut,
     Reset,
@@ -2068,6 +2160,16 @@ fn extract_command(text: &str, quote: &Option<signal::Quote>) -> Command {
         || lower.starts_with("list models")
     {
         Command::Models
+    } else if matches!(
+        lower.trim_end_matches(['?', '.', '!']),
+        "voices" | "voice" | "list voices"
+    ) {
+        Command::Voices
+    } else if let Some(name) = strip_command_prefix(&lower, cleaned, "voice ")
+        .map(|n| n.trim_end_matches(['.', '!']).to_lowercase())
+        .filter(|n| n == "auto" || n == "default" || voice::find(n).is_some())
+    {
+        Command::Voice(name)
     } else if lower == "stay" || lower == "join" {
         Command::Stay
     } else if lower == "shut" || lower == "leave" || lower == "stop" {
@@ -2783,6 +2885,15 @@ mod tests {
 
     #[test]
     fn test_cmd_models() {
+        assert!(matches!(extract_command("voices", &None), Command::Voices));
+        assert!(matches!(extract_command("voice?", &None), Command::Voices));
+        assert!(matches!(extract_command("voice Luna", &None), Command::Voice(v) if v == "luna"));
+        assert!(matches!(extract_command("voice auto", &None), Command::Voice(v) if v == "auto"));
+        // Talking about voice messages is just talking
+        assert!(matches!(
+            extract_command("voice messages are cool", &None),
+            Command::Unknown
+        ));
         assert!(matches!(extract_command("models", &None), Command::Models));
         assert!(matches!(
             extract_command("list-models", &None),
@@ -3196,7 +3307,6 @@ mod tests {
                 api_url: String::new(),
                 api_key: String::new(),
                 stt_model: String::new(),
-                tts_model: String::new(),
                 tts_voice: String::new(),
             },
             calls: false,

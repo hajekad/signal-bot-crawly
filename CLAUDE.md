@@ -40,7 +40,7 @@ cargo clippy
 | `IMAGE_API_URL` / `IMAGE_API_KEY` | No | Open WebUI's engine | OpenAI-compatible image API for the agent's generate_image |
 | `IMAGE_MODEL` / `IMAGE_MODELS` | No | `z-image-turbo` / all | Default image model / allow-list the agent picks from |
 | `AUDIO_MODEL` | No | `xiaomi/mimo-v2.6-pro` | Listens to voice messages and music (`none` turns it off) |
-| `OPENROUTER_API_KEY` / `STT_MODEL` / `TTS_MODEL` / `TTS_VOICE` | No | off / Voxtral / ElevenLabs Flash / `adam` | Speech on OpenRouter (ZDR): voice-message replies and calls |
+| `OPENROUTER_API_KEY` / `STT_MODEL` / `TTS_VOICE` | No | off / Voxtral / `jessica` | Speech on OpenRouter (ZDR): voice-message replies and calls |
 | `CALLS` | No | on with speech | Answer Signal calls through signal-cli's call tunnel |
 | `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` / `SONG_MODELS` | No | off / off / `google/lyria-3-pro` | `generate_song` on Cloudflare's AI API (zero data retention) |
 | `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
@@ -105,7 +105,7 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 ### Bot Commands
 
 Commands are triggered by `@bot` mentions in groups or plain text in DMs:
-`summarize`, `search <query>`, `imagine <prompt>`, `models`, `use <model>`, `help`, `is this true?` (reply-chain fact-check).
+`summarize`, `search <query>`, `imagine <prompt>`, `models`, `use <model>`, `voices`, `voice <name>`, `help`, `is this true?` (reply-chain fact-check).
 
 DMs that are not a command trigger an LLM chat response (only from senders in `DM_ALLOW`, which defaults to everyone).
 

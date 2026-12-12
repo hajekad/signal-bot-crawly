@@ -184,8 +184,7 @@ impl Config {
                 .trim()
                 .to_string(),
             stt_model: pick("STT_MODEL", "mistralai/voxtral-mini-transcribe-3-0"),
-            tts_model: pick("TTS_MODEL", "elevenlabs/eleven-flash-v2.5"),
-            tts_voice: pick("TTS_VOICE", "adam"),
+            tts_voice: pick("TTS_VOICE", "jessica"),
         };
         let calls = !speech.api_key.is_empty()
             && !matches!(

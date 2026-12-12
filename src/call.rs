@@ -272,6 +272,8 @@ struct Call {
     /// Writer for the tunnel's video socket
     video: Mutex<Option<UnixStream>>,
     jobs: AtomicUsize,
+    /// The voice Crawly speaks in (the chat's, or the persona's)
+    voice: Mutex<&'static voice::Voice>,
     song_running: AtomicBool,
     hang_up: AtomicBool,
     /// The call so far, for the conversation afterwards
@@ -288,6 +290,7 @@ impl Call {
             inbox: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
             speaker: Speaker::default(),
+            voice: Mutex::new(voice::default_voice()),
             hearing: AtomicBool::new(false),
             video: Mutex::new(None),
             jobs: AtomicUsize::new(0),
@@ -499,6 +502,15 @@ impl Call {
         let model = self.chat_model();
         let persona = cards::CardStore::open_migrating(&s.cards_dir, &s.state_key, &s.state_key)
             .active(&self.chat);
+        let chosen =
+            store::EncryptedStore::open_migrating(&s.store_path, &s.state_key, &s.state_key)
+                .get(&voice::key(
+                    &self.chat,
+                    persona.as_ref().map(|c| c.name.as_str()),
+                ))
+                .map(str::to_string);
+        *self.voice.lock().unwrap_or_else(|e| e.into_inner()) =
+            voice::choose(&self.chat, chosen.as_deref(), persona.as_ref(), &model);
         let (name, prior) = history(&self.chat);
         let name = if name.is_empty() {
             "them".to_string()
@@ -636,7 +648,8 @@ impl Call {
             return;
         }
         self.speaker.cut.store(false, Ordering::SeqCst);
-        if let Err(e) = voice::speak(text, |pcm| self.speaker.push(pcm) && !self.stopped()) {
+        let voice = *self.voice.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = voice::speak(text, voice, |pcm| self.speaker.push(pcm) && !self.stopped()) {
             eprintln!("Speaking failed: {}", e);
         }
     }
@@ -1246,7 +1259,7 @@ mod end_to_end {
     /// Speech for `text` as call audio.
     fn said(text: &str) -> Vec<u8> {
         let mut pcm = Vec::new();
-        voice::speak(text, |c| {
+        voice::speak(text, voice::default_voice(), |c| {
             pcm.extend_from_slice(c);
             true
         })
@@ -1289,8 +1302,7 @@ mod end_to_end {
             api_url: "https://openrouter.ai/api/v1".to_string(),
             api_key: env("OPENROUTER_API_KEY"),
             stt_model: "mistralai/voxtral-mini-transcribe-3-0".to_string(),
-            tts_model: "elevenlabs/eleven-flash-v2.5".to_string(),
-            tts_voice: "adam".to_string(),
+            tts_voice: "jessica".to_string(),
         });
 
         // Fake signal-cli: call events on the first connection, sends on the second

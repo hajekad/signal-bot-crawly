@@ -101,11 +101,17 @@ or draws by itself.
   runs these models with zero data retention; AI Gateway logging is turned off per request. It
   needs `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (Workers AI permission); without them
   the tool is off.
-- **Voice replies**: a voice message (with no text) is answered with a voice message, spoken by
-  `TTS_MODEL`; anything else gets text. Links in the answer follow as a text message.
+- **Voice replies**: a voice message (with no text) is answered with a voice message; anything
+  else gets text. Links in the answer follow as a text message.
+- **Voices**: 30 voices (`voices` lists them), young women first, all on zero-data-retention
+  speech models (ElevenLabs, Deepgram Aura 2, Kokoro, Microsoft MAI for Czech). `voice <name>`
+  picks one for the chat and sends a sample; with a persona the choice is kept per persona,
+  and until then the chat model picks the voice that fits the character card (gender, age,
+  accent, temperament). Voice messages use the expressive model, calls the fast one. A voice
+  that only speaks English hands Czech text to a multilingual voice of the same gender.
 - **Calls**: Crawly answers 1:1 Signal calls from anyone `DM_ALLOW` lets in. It hears you
   through `STT_MODEL`, answers in the chat's persona (or as itself) with the chat's model, and
-  speaks through `TTS_MODEL`. Searches, pages, images and songs run in the background, so it
+  speaks in the chat's voice. Searches, pages, images and songs run in the background, so it
   keeps talking; images appear on its camera and songs play in the call, and both are also
   sent to the chat with a line on what they are. With your camera on, a changed picture
   (compared locally, no model) is described by the vision model in the background. The call's
@@ -156,6 +162,7 @@ Tag the bot using Signal's native @mention in any group chat:
 | `@bot imagine <prompt>` | Generate an image from a text prompt |
 | `@bot models` | List available LLM models |
 | `@bot use <model>` | Switch the LLM for this group |
+| `@bot voices` / `@bot voice <name>` | List voices / pick one for this chat (or persona); `voice auto` goes back |
 | `@bot stay` / `@bot shut` | Join the conversation and listen / leave and forget it |
 | `@bot reset` | Forget the conversation so far and start fresh (also `/reset`, `forget`, `new chat`) |
 | Reply + `@bot is this true?` | Fact-check the replied-to thread |
@@ -333,7 +340,7 @@ All configuration is via environment variables:
 | `AUDIO_MODEL` | No | `xiaomi/mimo-v2.6-pro` | Model that listens to voice messages and music; `none` turns it off |
 | `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` | No | *(off)* | Cloudflare AI account for `generate_song` (zero data retention) |
 | `OPENROUTER_API_KEY` | No | off | Speech (voice replies and calls) on OpenRouter, zero data retention only |
-| `STT_MODEL` / `TTS_MODEL` / `TTS_VOICE` | No | `mistralai/voxtral-mini-transcribe-3-0` / `elevenlabs/eleven-flash-v2.5` / `adam` | Speech recognition and synthesis |
+| `STT_MODEL` / `TTS_VOICE` | No | `mistralai/voxtral-mini-transcribe-3-0` / `jessica` | Speech recognition, and the default voice (a name from `voices`) |
 | `CALLS` | No | on with speech | Answer Signal calls (`false` turns it off) |
 | `SONG_MODELS` | No | `google/lyria-3-pro` | Music models on Cloudflare in order, comma separated; later ones are fallbacks (e.g. `google/lyria-3-pro,minimax/music-2.6`) |
 | `BOT_ADMINS` | No | *(none)* | Owner numbers or UUIDs: only their DMs may use owner-only tools (the profile picture) |
