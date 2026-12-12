@@ -821,6 +821,54 @@ pub fn avatar(person: Option<&str>, group: Option<&str>) -> Result<Vec<u8>, Stri
     call("getAvatar", params).and_then(|r| base64_data(&r))
 }
 
+/// What someone filled in on their Signal profile: (field, value) pairs, empty ones left out.
+/// Never their number, UUID or username: those reach them, so they stay private.
+pub fn profile_details(person: &str) -> Vec<(&'static str, String)> {
+    let Ok(Value::Array(found)) = call(
+        "listContacts",
+        json!({ "recipient": [person], "allRecipients": true }),
+    ) else {
+        return Vec::new();
+    };
+    let Some(c) = found.first() else {
+        return Vec::new();
+    };
+    let p = &c["profile"];
+    let name = [p["givenName"].as_str(), p["familyName"].as_str()]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    [
+        ("Profile name", Some(name)),
+        ("About", p["about"].as_str().map(str::to_string)),
+        ("About emoji", p["aboutEmoji"].as_str().map(str::to_string)),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.map(|v| (k, v.trim().to_string())))
+    .filter(|(_, v)| !v.is_empty())
+    .collect()
+}
+
+/// A group's name and description.
+pub fn group_details(group: &str) -> Vec<(&'static str, String)> {
+    let Ok(Value::Array(found)) = call("listGroups", json!({ "groupId": [group] })) else {
+        return Vec::new();
+    };
+    let Some(g) = found.iter().find(|g| g["id"].as_str() == Some(group)) else {
+        return Vec::new();
+    };
+    [
+        ("Group name", &g["name"]),
+        ("Description", &g["description"]),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.as_str().map(|v| (k, v.trim().to_string())))
+    .filter(|(_, v)| !v.is_empty())
+    .collect()
+}
+
 fn base64_data(res: &Value) -> Result<Vec<u8>, String> {
     use base64::prelude::*;
     let data = res["data"].as_str().or(res.as_str()).ok_or("no data")?;

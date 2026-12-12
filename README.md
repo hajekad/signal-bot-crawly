@@ -87,8 +87,9 @@ or draws by itself.
   negative prompt in that model's style, picks portrait or landscape, and the picture arrives in
   the chat. A vision model (`VISION_MODEL`, Kimi K3.1 Pro by default) then looks at the result
   and reports anatomy errors and mismatches, so the bot can fix the prompt and try again (at most
-  3 images per answer); `view_image` lets it look again when someone complains, `view_avatar`
-  looks at someone's profile picture or the group's when asked, stickers people send are seen
+  3 images per answer); `view_image` lets it look again when someone complains, `view_profile`
+  reads someone's profile (name, about, and what the picture shows; never their number or
+  username) or the group's when asked, stickers people send are seen
   like pictures, and
   `set_profile_picture` makes its last image the bot's Signal avatar. Images are kept in memory
   only. `imagine <prompt>` still sends your exact prompt straight to txt2img.

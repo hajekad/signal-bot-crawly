@@ -379,7 +379,7 @@ struct ImageModel {
 }
 
 enum Route {
-    ViewAvatar,
+    ViewProfile,
     WebSearch,
     ReadPage,
     GenerateImage,
@@ -576,18 +576,16 @@ fn build() -> Registry {
             Route::ViewImage,
         );
     }
-    if !s.vision_model.is_empty() {
-        reg.add(
-            "view_avatar",
-            "Look at someone's Signal profile picture or this group's picture, when they ask \
-             about it.",
-            json!({"type": "object", "properties": {
-                "who": {"type": "string", "description": "\"me\" (who's asking), \"this group\", or a member's name"},
-                "question": {"type": "string", "description": "What they want to know about it"}},
-                "required": ["who"]}),
-            Route::ViewAvatar,
-        );
-    }
+    reg.add(
+        "view_profile",
+        "Someone's Signal profile (name, about, and what their profile picture shows), \
+         or this group's (name, description, picture), when they ask about it.",
+        json!({"type": "object", "properties": {
+            "who": {"type": "string", "description": "\"me\" (who's asking), \"this group\", or a member's name"},
+            "question": {"type": "string", "description": "What they want to know about it"}},
+            "required": ["who"]}),
+        Route::ViewProfile,
+    );
     reg.add(
         "set_profile_picture",
         "Make the last image in this chat (one you made or one they sent) your Signal profile \
@@ -886,7 +884,7 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
             }
             None => "There's no image in this chat since the last restart.".to_string(),
         },
-        Route::ViewAvatar => view_avatar(s, to, &args),
+        Route::ViewProfile => view_profile(s, to, &args),
         Route::SetProfilePicture if !ADMIN_CHAT.with(|a| a.get()) => {
             "Only the bot's owner can change its profile picture, in a direct message.".to_string()
         }
@@ -1410,21 +1408,51 @@ fn look(s: &Settings, png: &[u8], request: &str, question: &str) -> Option<Strin
     ask_vision(s, png, &ask)
 }
 
-/// A member's profile picture or the group's picture, described by the vision model.
-fn view_avatar(s: &Settings, chat: &str, args: &Value) -> String {
+/// A member's or the group's Signal profile: what they filled in, and their picture as the
+/// vision model sees it.
+fn view_profile(s: &Settings, chat: &str, args: &Value) -> String {
     use crate::call::Target;
-    let (whose, picture) = match resolve_who(chat, args["who"].as_str().unwrap_or("me")) {
-        Ok(Target::Person { id, name }) => (name, signal::avatar(Some(&id), None)),
-        Ok(Target::Group { id, name }) => (name, signal::avatar(None, Some(&id))),
+    // The picture first: fetching it refreshes a stale profile
+    let (whose, picture, details) = match resolve_who(chat, args["who"].as_str().unwrap_or("me")) {
+        Ok(Target::Person { id, name }) => {
+            let picture = signal::avatar(Some(&id), None);
+            (name, picture, signal::profile_details(&id))
+        }
+        Ok(Target::Group { id, name }) => {
+            let picture = signal::avatar(None, Some(&id));
+            (name, picture, signal::group_details(&id))
+        }
         Err(e) => return e,
     };
-    let Ok(image) = picture else {
-        return format!("{} has no picture (or it couldn't be loaded).", whose);
-    };
-    if image_kind(&image).is_none() {
-        return format!("{}'s picture is in a format you can't open.", whose);
+    let mut out = format!("{}'s Signal profile:\n", whose);
+    for (field, value) in &details {
+        out.push_str(&format!("{}: {}\n", field, value));
     }
-    remember_image(chat, &image, &format!("{}'s Signal picture", whose));
+    if details.is_empty() {
+        out.push_str("(nothing filled in)\n");
+    }
+    out.push_str("Picture: ");
+    out.push_str(&match picture {
+        Ok(image) if !s.vision_model.is_empty() => {
+            describe_profile_picture(s, chat, &whose, &image, args)
+        }
+        Ok(_) => "set (no vision model to look at it)".to_string(),
+        Err(_) => "none".to_string(),
+    });
+    out
+}
+
+fn describe_profile_picture(
+    s: &Settings,
+    chat: &str,
+    whose: &str,
+    image: &[u8],
+    args: &Value,
+) -> String {
+    if image_kind(image).is_none() {
+        return "in a format you can't open".to_string();
+    }
+    remember_image(chat, image, &format!("{}'s Signal picture", whose));
     let mut ask = format!(
         "This is {}'s Signal profile picture. Describe it in detail: who and what is in it, \
          any text (quote it exactly), style and setting.",
@@ -1433,7 +1461,7 @@ fn view_avatar(s: &Settings, chat: &str, args: &Value) -> String {
     if let Some(q) = args["question"].as_str().filter(|q| !q.trim().is_empty()) {
         ask.push_str(&format!("\n\nAlso answer: {}", q.trim()));
     }
-    ask_vision(s, &image, &ask).unwrap_or_else(|| "Looking at the picture failed.".to_string())
+    ask_vision(s, image, &ask).unwrap_or_else(|| "Looking at the picture failed.".to_string())
 }
 
 /// The bot's Signal avatar from `png`. The file goes where signal-cli can read it, and is
