@@ -42,6 +42,7 @@ cargo clippy
 | `AUDIO_MODEL` | No | `xiaomi/mimo-v2.6-pro` | Listens to voice messages and music (`none` turns it off) |
 | `OPENROUTER_API_KEY` / `STT_MODEL` / `TTS_VOICE` | No | off / Voxtral / `jessica` | Speech on OpenRouter (ZDR): voice-message replies and calls |
 | `CALLS` | No | on with speech | Answer Signal calls through signal-cli's call tunnel |
+| `LOCAL_UTC_OFFSET` / `LOCAL_EU_DST` | No | `1` / `true` | Local time for planned calls |
 | `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` / `SONG_MODELS` | No | off / off / `google/lyria-3-pro` | `generate_song` on Cloudflare's AI API (zero data retention) |
 | `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
 | `OPEN_WEBUI_URL` | No | `http://open-webui:8080` | Open WebUI endpoint |
@@ -82,15 +83,38 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 | `mcp.rs` | MCP client: Streamable HTTP (HTTPS via ureq/rustls) and stdio; parses Open WebUI connections and `mcpServers` JSON |
 | `audio.rs` | Audio format sniffing, PCM to WAV, ffmpeg conversion over pipes (voice notes, call audio) |
 | `voice.rs` | Speech recognition and synthesis on OpenRouter (ZDR), streamed into calls |
-| `call.rs` | Signal calls: tunnel sockets, utterance detection, barge-in, background tools, camera in and out |
+| `call.rs` | Signal calls (1:1 voice/video, group calls, planned calls): tunnel sockets, utterance detection, speech recognition beside the conversation, turn-taking and barge-in with cut-off accounting, background tools, camera in and out |
 | `web.rs` | `read_page` tool: public-only fetch (no loopback/private, per-hop redirect checks), HTML to text with JSON-LD |
 | `json.rs` | Key-extractor scanner still used for some Open WebUI responses (everything else uses `serde_json`) |
-| `scheduler.rs` | Cron-like scheduling with calendar math (leap years, month lengths, UTC) |
+| `scheduler.rs` | Cron-like scheduling with calendar math (leap years, month lengths, UTC); local time (CET with EU summer time) for planned calls |
 | `crypto.rs` | XChaCha20-Poly1305 sealing with HKDF-SHA256 keys; legacy ChaCha20 reader for migration |
 | `store.rs` | Encrypted key-value store and sealed-file helpers |
 | `memory.rs` | In-memory conversation sessions (DMs, stay mode) |
 | `tavern.rs` | Character cards (V1/V2/V3 PNG), macros, lorebook, SillyTavern-order prompts |
 | `cards.rs` | Per-chat encrypted card storage and the picked persona (persists across restarts) |
+
+### Architecture direction
+
+Build around standardized protocols, not features: skills, MCP servers, and every channel to
+people (a DM, a group, a voice message, a 1:1 call, a group call) are interchangeable ways to
+exchange messages with one participant or many. New capabilities should plug in as another
+skill, MCP server or channel behind a common interface rather than as special cases in the
+event loop. Today the channels are still separate code paths (`main.rs` for text and voice
+messages, `call.rs` for calls); move toward that shape when touching them.
+
+### Vendored forks (`vendor/`, git submodules)
+
+- `vendor/signal-cli` (branch `crawly-calls`): group calls (join on ring or group call
+  update, relay RingRTC call messages, membership proofs, `startGroupCall` with ring), the
+  video media type for 1:1 offers, and received attachments encrypted as they stream in
+  (`EphemeralCipher`, key in memory only). Tests: `./gradlew test` (in the GraalVM container
+  `container-registry.oracle.com/graalvm/native-image:25` with `--entrypoint bash`); native
+  build: `./gradlew nativeCompile`.
+- `vendor/signal-call-tunnel` (branch `crawly-video`): pipe audio, video over `<socket>.video`
+  (`V`, `F`, `P` participants), relay-only media (`SIGNAL_CALL_TUNNEL_HIDE_IP=1`), group calls
+  on the SFU (HTTPS with webpki roots). Build/test: `./build.sh` / `./build.sh test` in a
+  Debian trixie container; don't set `CARGO_TARGET_DIR` (the nested cubeb build deadlocks).
+- Clone with `--recursive`; commit inside the submodule, then the new pointer here.
 
 ### Key Design Decisions
 
@@ -106,6 +130,8 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 
 Commands are triggered by `@bot` mentions in groups or plain text in DMs:
 `summarize`, `search <query>`, `imagine <prompt>`, `models`, `use <model>`, `voices`, `voice <name>`, `help`, `is this true?` (reply-chain fact-check).
+
+Calls on request go through the agent's `schedule_call` tool (no command): who ("me", "this group", a member's name), when (`at` local HH:MM or `in_minutes`), and the purpose. Planned calls live in memory only.
 
 DMs that are not a command trigger an LLM chat response (only from senders in `DM_ALLOW`, which defaults to everyone).
 

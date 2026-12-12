@@ -157,6 +157,8 @@ fn main() {
             cards_dir: cards_dir.to_string_lossy().into_owned(),
             state_key: config.state_key.clone(),
         });
+        // With calls on, the agent can place them too
+        agent::refresh_in_background();
     }
     let mut cards = cards::CardStore::open_migrating(
         &cards_dir.to_string_lossy(),
@@ -260,6 +262,24 @@ fn main() {
                 "[Transcript of the voice call you just had with them]\n{}",
                 transcript
             );
+            let is_group = groups.iter().any(|g| g.id == chat);
+            if is_group {
+                if cards.persona(&chat) != 0 {
+                    if let Some(log) = roleplay.get_mut(&chat) {
+                        push_user_line(log, &record);
+                        log.push(memory::ChatMessage::new("assistant", "(The call ended.)"));
+                    }
+                } else if let Some(session) = sessions.stay_sessions.get_mut(&chat) {
+                    session
+                        .messages
+                        .push(memory::ChatMessage::new("user", &record));
+                    session
+                        .messages
+                        .push(memory::ChatMessage::new("assistant", "(The call ended.)"));
+                    memory::trim_history(&mut session.messages);
+                }
+                continue;
+            }
             if cards.persona(&chat) != 0 {
                 let log = roleplay.entry(chat.clone()).or_default();
                 push_user_line(log, &record);
@@ -321,10 +341,11 @@ fn main() {
             }
             // Signal often gives only a number for a name: use the name we know them by, or
             // an alias that still works as a tag
-            if let Some(g) = &msg.group_id {
+            if let Some(g) = msg.group_id.clone() {
                 let known = people.entry(g.clone()).or_default();
                 learn_people(known, &msg, &bot_uuid);
                 name_mentions(known, &mut msg, &bot_uuid);
+                call::note_people(&g, known);
             }
             // Archive every message for reply chain lookups
             if !msg.text.is_empty() {
@@ -970,6 +991,10 @@ fn main() {
                     ANSWER_ACTIONS_HINT
                 );
                 let known = people.get(&group_id).map(|p| p.as_slice()).unwrap_or(&[]);
+                agent::set_requester(
+                    msg.sender_uuid.as_deref().unwrap_or(&msg.sender),
+                    sender_label(&msg),
+                );
                 let reply = match cards.active(&group_id) {
                     // The tagged message is already in the persona conversation
                     Some(card) => persona_reply(
@@ -1047,6 +1072,12 @@ fn main() {
                             .any(|m| m.text.to_lowercase().contains(&bot_name_lower)));
                 let recent = numbered_lines(fresh);
                 let known = people.get(&group_id).map(|p| p.as_slice()).unwrap_or(&[]);
+                if let Some(last) = fresh.last() {
+                    agent::set_requester(
+                        last.sender_uuid.as_deref().unwrap_or(&last.sender),
+                        sender_label(last),
+                    );
+                }
                 let recent = format!(
                     "{}\n\n{}\n{}",
                     recent,
@@ -1146,6 +1177,7 @@ fn main() {
             send_typing(&config, sender);
             let model = group_models.get(sender).unwrap_or(config.model.as_str());
             let user_name = sender_label(msg);
+            agent::set_requester(sender, user_name);
 
             let persona = cards.active(sender);
             let reply = match persona.clone() {

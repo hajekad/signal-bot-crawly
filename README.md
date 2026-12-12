@@ -22,6 +22,7 @@ Signal Bot Crawly is a self-hosted Signal messenger bot written in Rust with a h
 
 - **Few, standard dependencies** — `serde_json`, RustCrypto (`chacha20poly1305`, `hkdf`, `sha2`), `regex`, `base64`. HTTP to the local services and the scheduler are hand-written.
 - **Character personas** — Upload Tavern character cards (V1/V2/V3 PNGs, as from Character Tavern or SillyTavern) per chat and have the bot speak as one of them; lorebooks, macros and prompt order follow SillyTavern.
+- **Voice and calls** — Voice messages get voice replies in one of 30 voices (a persona gets one that fits it); Crawly answers 1:1 voice and video calls, joins group calls, follows people talking over each other, and calls people when asked ("wake me up at 7").
 - **Chat summaries** — On-demand or scheduled (daily/weekly/monthly) summaries of group conversations, attributed by speaker name.
 - **Web search** — Query the web through SearXNG with AI-summarized results.
 - **Image generation** — Generate images from text prompts via ComfyUI, sent as Signal attachments.
@@ -69,7 +70,8 @@ signal-cli pushes each message to the bot over JSON-RPC (a unix socket, or TCP o
 - **Zero data retention**: OpenRouter and allmodels.io honor the `provider.zdr` field and fail instead of falling back to a retaining provider. OpenUncensored has no such option yet and ignores it.
 - **No server-side chat history**: sessions are kept in the bot's memory and sent in full with each request; no chats are created in Open WebUI. Generated images are deleted from Open WebUI after download.
 - **No identifiers to the model**: phone numbers and UUIDs are replaced by display names (or "Someone"), and any number left in a prompt is redacted before it is sent.
-- **Received files**: signal-cli stores every received file; the bot deletes each one after the round that received it and sweeps the directory for older leftovers. With Docker the directory is a tmpfs volume, so files never reach the disk.
+- **Received files**: Crawly's signal-cli fork stores every received file encrypted as it streams in (AES-256-GCM in chunks), with a key that exists only in its memory: no plaintext ever reaches the disk, and after a restart the files are unreadable (and wiped on start). The bot deletes each one after use and sweeps the directory for leftovers. With Docker the directory is also a tmpfs volume. Avatars and sticker packs are never downloaded (`--ignore-avatars --ignore-stickers`).
+- **Signal's encryption ends at the device.** Signal's protocol (and the safety numbers that verify it) protects messages between devices; on the device that runs the bot they're plaintext once received. signal-cli keeps its account (keys, contacts, groups) unencrypted in its data directory, and the bot's state key sits next to it. Keep both on an encrypted volume whose key isn't stored on the same disk (for example LUKS unlocked over SSH after boot); the author's deployment does that. While the machine runs, its keys are in memory, so whoever controls the host can still read them.
 
 ## Tools, MCP and skills
 
@@ -109,18 +111,31 @@ or draws by itself.
   and until then the chat model picks the voice that fits the character card (gender, age,
   accent, temperament). Voice messages use the expressive model, calls the fast one. A voice
   that only speaks English hands Czech text to a multilingual voice of the same gender.
-- **Calls**: Crawly answers 1:1 Signal calls from anyone `DM_ALLOW` lets in. It hears you
-  through `STT_MODEL`, answers in the chat's persona (or as itself) with the chat's model, and
-  speaks in the chat's voice. Searches, pages, images and songs run in the background, so it
-  keeps talking; images appear on its camera and songs play in the call, and both are also
-  sent to the chat with a line on what they are. With your camera on, a changed picture
-  (compared locally, no model) is described by the vision model in the background. The call's
-  transcript joins the DM conversation afterwards. Speech goes to OpenRouter directly
-  (`OPENROUTER_API_KEY`), zero data retention only. Calls need signal-cli 0.14.2 or newer
-  with `signal-call-tunnel` (the `crawly-video` branch adds video) in pipe mode:
-  `SIGNAL_CALL_TUNNEL_AUDIO_MODE=pipe` and a `SIGNAL_CALL_TUNNEL_SOCKET_DIR` the bot can reach.
-  The Docker image builds a pipe-mode tunnel ([hara-seihun/signal-call-tunnel](https://github.com/hara-seihun/signal-call-tunnel),
-  pinned) and shares its socket directory with the bot, so calls work there with audio only.
+- **Calls**: Crawly answers 1:1 voice and video calls from anyone `DM_ALLOW` lets in, and joins
+  group calls in its groups (when one rings or starts). It hears you through `STT_MODEL`,
+  answers in the chat's persona (or as itself) with the chat's model, and speaks in the chat's
+  voice. Searches, pages, images and songs run in the background, so it keeps talking; images
+  appear on its camera and songs play in the call, and both are also sent to the chat with a
+  line on what they are. With a camera on, a changed picture (compared locally, no model) is
+  described by the vision model in the background; in a group call it sees the latest
+  speaker's camera. The call's transcript joins the chat's conversation afterwards. Speech
+  goes to OpenRouter directly (`OPENROUTER_API_KEY`), zero data retention only.
+- **Group calls and talking over each other**: every utterance is transcribed as it arrives
+  and processed right away, labelled with who said it and when (`[02:13] Petr: …`). Crawly
+  stays silent through chatter not meant for it and speaks when someone addresses it (by
+  name, or a follow-up to its last answer). Whatever is said while it's still thinking joins
+  its context (the conversation only grows, so the model's cache keeps it fast) and it
+  answers everything together; if it finishes before anyone speaks again, it speaks at once.
+  When someone talks over it, it stops, and remembers how far it got.
+- **Calls on request**: "call me in 10 minutes", "call this group in an hour", "wake me up at
+  7 with a motivational speech", "call @Petr at 9 pm and remind him to press the button".
+  Crawly calls the person asking, the group (everyone gets a ring) or a member by name, and
+  opens with the purpose. Unanswered calls are tried 3 times, then the chat is told. Times
+  are local (`LOCAL_UTC_OFFSET`, Central European by default, with EU summer time). Planned
+  calls are kept in memory only, so a restart drops them.
+- **What calls need**: Crawly's forks of signal-cli and signal-call-tunnel, in `vendor/` as
+  git submodules (clone with `--recursive`). They add group calls, video and the pipe mode the
+  bot talks through; the Docker image builds both.
 - **Any MCP server.** Add it in Open WebUI under *Admin Settings → External Tools* (type MCP,
   Streamable HTTP, bearer key or none), or set `TOOL_SERVER_CONNECTIONS` in Open WebUI's
   environment. The bot reads the list from Open WebUI every few minutes; its tools appear as
@@ -186,6 +201,9 @@ Scheduled summaries also run automatically at 09:00 UTC (configurable as daily, 
 
 Nothing to do by hand, but read this once:
 
+- **signal-cli and the call tunnel are now built from `vendor/`** (Crawly's forks, as git submodules): run `git submodule update --init --recursive` after pulling. Docker builds them (the native image needs about 8 GB RAM); without Docker see Setup, step 4.
+- **Add `--ignore-avatars --ignore-stickers`** to your signal-cli daemon command, and delete signal-cli's `avatars/` and `stickers/` directories: they held everyone's profile and group pictures unencrypted.
+
 - **Set `BOT_STATE_KEY`** to a long random secret (`openssl rand -hex 32`). On first start the bot reads the old state file (encrypted with the API key) and rewrites it with the new key. If you upgrade first and set the key later, that also works: whatever is still under the API key is re-encrypted. Without it, the bot keeps using the API key and warns at startup.
 - **Old Open WebUI chats are deleted.** Earlier versions created a chat in Open WebUI per DM (`DM-<phone number>`) and per stay session (`Stay-<group id>`), and left them behind on every restart. The bot now deletes chats with exactly those titles from its Open WebUI account at startup. Images generated by earlier versions stay in Open WebUI's files; delete them in the admin UI if you care.
 - **Zero data retention is on by default.** If your backend rejects the extra `provider` request field (e.g. the OpenAI API directly), set `REQUIRE_ZDR=false`. If a model has no ZDR provider, its requests now fail instead of going to a provider that keeps data.
@@ -233,7 +251,7 @@ docker compose build signal-cli
 docker compose run --rm signal-cli link -n signal-bot
 ```
 
-Without Docker, install signal-cli and run `signal-cli link -n signal-bot`.
+Without Docker, build signal-cli from `vendor/signal-cli` (Setup, step 4) and run `signal-cli link -n signal-bot`.
 
 Either prints a `sgnl://linkdevice?...` URI. Turn it into a QR code (for example `qrencode -t UTF8 'sgnl://...'`), then on the phone with the bot's Signal account:
 
@@ -270,11 +288,22 @@ chmod 600 ~/.config/signal-bot-crawly/phone_number
 
 #### Option A: Run directly
 
+Build signal-cli and the call tunnel from the submodules (`git submodule update --init --recursive` first):
+
+```bash
+# signal-cli (GraalVM native image; or ./gradlew installDist for a JVM build)
+cd vendor/signal-cli && ./gradlew nativeCompile && cp build/native/nativeCompile/signal-cli ~/.local/bin/
+# signal-call-tunnel (needs Rust, cmake, protobuf-compiler, clang, libpulse-dev)
+cd ../signal-call-tunnel && ./build.sh && cp signal-call-tunnel/target/release/signal-call-tunnel ~/.local/bin/
+```
+
 Start the daemon in manual receive mode, so messages wait on Signal's servers while the bot is down:
 
 ```bash
+SIGNAL_CALL_TUNNEL_AUDIO_MODE=pipe SIGNAL_CALL_TUNNEL_SOCKET_DIR="$XDG_RUNTIME_DIR/signal-calls" \
 signal-cli -a "$(cat ~/.config/signal-bot-crawly/phone_number)" daemon \
-    --socket "$XDG_RUNTIME_DIR/signal-cli/socket" --receive-mode=manual
+    --socket "$XDG_RUNTIME_DIR/signal-cli/socket" --receive-mode=manual \
+    --ignore-avatars --ignore-stickers
 ```
 
 Then, in another shell:
@@ -340,6 +369,7 @@ All configuration is via environment variables:
 | `AUDIO_MODEL` | No | `xiaomi/mimo-v2.6-pro` | Model that listens to voice messages and music; `none` turns it off |
 | `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` | No | *(off)* | Cloudflare AI account for `generate_song` (zero data retention) |
 | `OPENROUTER_API_KEY` | No | off | Speech (voice replies and calls) on OpenRouter, zero data retention only |
+| `LOCAL_UTC_OFFSET` / `LOCAL_EU_DST` | No | `1` / `true` | Local time for calls on request: hours from UTC, and whether EU summer time applies |
 | `STT_MODEL` / `TTS_VOICE` | No | `mistralai/voxtral-mini-transcribe-3-0` / `jessica` | Speech recognition, and the default voice (a name from `voices`) |
 | `CALLS` | No | on with speech | Answer Signal calls (`false` turns it off) |
 | `SONG_MODELS` | No | `google/lyria-3-pro` | Music models on Cloudflare in order, comma separated; later ones are fallbacks (e.g. `google/lyria-3-pro,minimax/music-2.6`) |

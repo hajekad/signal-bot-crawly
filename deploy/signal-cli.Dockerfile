@@ -1,42 +1,46 @@
-# signal-call-tunnel: RingRTC media for signal-cli's voice calls. This fork adds the pipe
-# audio mode the bot reads calls through (upstream only offers PulseAudio devices).
-FROM rust:1.91.1-bookworm AS tunnel
-ARG TUNNEL_REPO=https://github.com/hara-seihun/signal-call-tunnel
-ARG TUNNEL_COMMIT=6fe3298844dd04166f513568ab24577594999ab6
+# signal-cli and its call tunnel, both built from the forks in vendor/ (git submodules; clone
+# with --recursive). Needs network (Gradle, the prebuilt WebRTC) and ~8 GB RAM (native image).
+#
+# signal-call-tunnel: RingRTC media for signal-cli's calls, with pipe audio, video and group
+# calls over unix sockets the bot connects to.
+FROM rust:1.91.1-trixie AS tunnel
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git python3 cmake protobuf-compiler \
+    && apt-get install -y --no-install-recommends git python3 cmake protobuf-compiler clang \
+       libclang-dev pkg-config libpulse-dev \
     && rm -rf /var/lib/apt/lists/*
+COPY vendor/signal-call-tunnel /src
 WORKDIR /src
-RUN git init -q . \
-    && git fetch -q --depth 1 "${TUNNEL_REPO}" "${TUNNEL_COMMIT}" \
-    && git checkout -q FETCH_HEAD \
-    && git submodule update --init --depth 1 third-party/ringrtc
 # build.rs applies these patches and then stops, asking for a second build. Applying them
-# first makes one build enough.
-RUN cd third-party/ringrtc \
+# first makes one build enough (git apply works without the submodule's .git).
+RUN test -f third-party/ringrtc/src/rust/Cargo.toml \
+       || { echo "vendor/signal-call-tunnel/third-party/ringrtc is empty: git submodule update --init --recursive" >&2; exit 1; } \
+    && cd third-party/ringrtc \
     && git apply ../../signal-call-tunnel/patches/ringrtc-disable-vpio.patch \
     && git apply ../../signal-call-tunnel/patches/ringrtc-custom-audio-backend.patch
 # The prebuilt WebRTC download is checked against ringrtc's pinned checksums.
 RUN cd signal-call-tunnel && cargo build --release --locked
 
-# signal-cli's GraalVM native build: no JRE. Links only glibc and zlib.
-FROM debian:bookworm-slim
-ARG SIGNAL_CLI_VERSION=0.14.10
-ARG SIGNAL_CLI_SHA256=db9297789c5bbc6131df505d2f37abe43efa0b54200585f5e56b478e1cd93916
+# signal-cli's GraalVM native build (no JRE): group calls, and received attachments stored
+# encrypted with a key that only lives in its memory.
+FROM container-registry.oracle.com/graalvm/native-image:25 AS signal-cli
+COPY vendor/signal-cli /src
+WORKDIR /src
+RUN ./gradlew nativeCompile --no-daemon -q -Porg.gradle.java.installations.auto-download=false \
+    && strip --strip-all build/native/nativeCompile/signal-cli || true
+
+FROM debian:trixie-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl zlib1g libstdc++6 \
-    && curl -fsSL -o /tmp/signal-cli.tgz \
-       "https://github.com/AsamK/signal-cli/releases/download/v${SIGNAL_CLI_VERSION}/signal-cli-${SIGNAL_CLI_VERSION}-Linux-native.tar.gz" \
-    && echo "${SIGNAL_CLI_SHA256}  /tmp/signal-cli.tgz" | sha256sum -c - \
-    && tar -xzf /tmp/signal-cli.tgz -C /usr/local/bin signal-cli \
-    && rm /tmp/signal-cli.tgz \
-    && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* \
+    && apt-get install -y --no-install-recommends ca-certificates zlib1g libstdc++6 libpulse0 \
+    && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1000 signal
+COPY --from=signal-cli /src/build/native/nativeCompile/signal-cli /usr/local/bin/
 COPY --from=tunnel /src/signal-call-tunnel/target/release/signal-call-tunnel /usr/local/bin/
-# signal-cli starts one tunnel per call; in pipe mode it serves the call's audio on a unix
-# socket in this directory, which the bot's container mounts at the same path.
+# signal-cli starts one tunnel per call; in pipe mode it serves the call's audio (and video,
+# next to it) on a unix socket in this directory, which the bot's container mounts.
 ENV SIGNAL_CALL_TUNNEL_BIN=/usr/local/bin/signal-call-tunnel \
     SIGNAL_CALL_TUNNEL_AUDIO_MODE=pipe \
-    SIGNAL_CALL_TUNNEL_SOCKET_DIR=/run/signal-calls
+    SIGNAL_CALL_TUNNEL_SOCKET_DIR=/run/signal-calls \
+    SIGNAL_CALL_TUNNEL_HIDE_IP=1 \
+    RUST_LOG=warn
 USER signal
 ENTRYPOINT ["signal-cli", "--config", "/data"]

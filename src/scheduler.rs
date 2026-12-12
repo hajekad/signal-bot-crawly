@@ -147,6 +147,113 @@ fn ymd_to_days(y: u64, m: u64, d: u64) -> u64 {
     days + d - 1 // day is 1-based
 }
 
+/// Local standard time's offset from UTC, in hours (`LOCAL_UTC_OFFSET`, default 1: Central
+/// European Time). European summer time adds an hour unless `LOCAL_EU_DST=false`.
+fn local_base_offset() -> (i64, bool) {
+    static OFFSET: std::sync::OnceLock<(i64, bool)> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        let hours = std::env::var("LOCAL_UTC_OFFSET")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|h| (-12..=14).contains(h))
+            .unwrap_or(1);
+        let dst =
+            !std::env::var("LOCAL_EU_DST").is_ok_and(|v| v.trim().eq_ignore_ascii_case("false"));
+        (hours, dst)
+    })
+}
+
+/// The day (since the epoch) of the last Sunday of a month.
+fn last_sunday(y: u64, m: u64) -> u64 {
+    let last = ymd_to_days(y, m, days_in_month(y, m));
+    // 1970-01-01 was a Thursday
+    last - (last + 4) % 7
+}
+
+/// Whether European summer time is on at `utc`: from 01:00 UTC on the last Sunday of
+/// March to 01:00 UTC on the last Sunday of October.
+fn eu_summer_time(utc: u64) -> bool {
+    let (y, _, _) = days_to_ymd(utc / SECS_PER_DAY);
+    let start = last_sunday(y, 3) * SECS_PER_DAY + SECS_PER_HOUR;
+    let end = last_sunday(y, 10) * SECS_PER_DAY + SECS_PER_HOUR;
+    (start..end).contains(&utc)
+}
+
+/// Local time's offset from UTC at `utc`, in seconds.
+pub fn local_offset(utc: u64) -> i64 {
+    let (hours, dst) = local_base_offset();
+    (hours + i64::from(dst && eu_summer_time(utc))) * SECS_PER_HOUR as i64
+}
+
+/// `utc` as local "YYYY-MM-DD HH:MM" and the weekday.
+pub fn local_time(utc: u64) -> String {
+    const DAYS: [&str; 7] = [
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+    ];
+    let local = (utc as i64 + local_offset(utc)).max(0) as u64;
+    let days = local / SECS_PER_DAY;
+    let (y, m, d) = days_to_ymd(days);
+    format!(
+        "{} {:04}-{:02}-{:02} {:02}:{:02}",
+        DAYS[(days % 7) as usize],
+        y,
+        m,
+        d,
+        (local % SECS_PER_DAY) / SECS_PER_HOUR,
+        (local % SECS_PER_HOUR) / 60
+    )
+}
+
+/// The UTC time of a local time: "HH:MM" (its next occurrence after `now`) or
+/// "YYYY-MM-DD HH:MM". None when it doesn't parse or already passed.
+pub fn parse_local(text: &str, now: u64) -> Option<u64> {
+    let text = text.trim();
+    let (date, time) = match text.rsplit_once(' ') {
+        Some((d, t)) => (Some(d.trim()), t),
+        None => (None, text),
+    };
+    let (h, mi) = time.split_once(':')?;
+    let (h, mi): (u64, u64) = (h.trim().parse().ok()?, mi.trim().parse().ok()?);
+    if h > 23 || mi > 59 {
+        return None;
+    }
+    let to_utc = |local: u64| {
+        // The offset at the target itself (twice, in case it straddles a change)
+        let guess = (local as i64 - local_offset(local)) as u64;
+        (local as i64 - local_offset(guess)) as u64
+    };
+    match date {
+        Some(date) => {
+            let mut parts = date.split('-');
+            let y: u64 = parts.next()?.parse().ok()?;
+            let m: u64 = parts.next()?.parse().ok()?;
+            let d: u64 = parts.next()?.parse().ok()?;
+            if !(1970..3000).contains(&y)
+                || !(1..=12).contains(&m)
+                || d == 0
+                || d > days_in_month(y, m)
+            {
+                return None;
+            }
+            let at = to_utc(ymd_to_days(y, m, d) * SECS_PER_DAY + h * SECS_PER_HOUR + mi * 60);
+            (at > now).then_some(at)
+        }
+        None => {
+            let local_now = (now as i64 + local_offset(now)) as u64;
+            let today = local_now / SECS_PER_DAY;
+            (0..2)
+                .map(|day| to_utc((today + day) * SECS_PER_DAY + h * SECS_PER_HOUR + mi * 60))
+                .find(|&at| at > now)
+        }
+    }
+}
+
 /// Format a UNIX timestamp (millis) as a human-readable UTC time string.
 pub fn format_timestamp(millis: i64) -> String {
     if millis <= 0 {
@@ -162,6 +269,33 @@ pub fn format_timestamp(millis: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_local_time_eu() {
+        // 2026-12-11 08:00 UTC is 09:00 in Prague (winter)
+        let winter = ymd_to_days(2026, 12, 11) * SECS_PER_DAY + 8 * SECS_PER_HOUR;
+        assert_eq!(local_time(winter), "Friday 2026-12-11 09:00");
+        // 2026-07-01 08:00 UTC is 10:00 (summer)
+        let summer = ymd_to_days(2026, 7, 1) * SECS_PER_DAY + 8 * SECS_PER_HOUR;
+        assert_eq!(local_time(summer), "Wednesday 2026-07-01 10:00");
+        // The next 07:00 after 09:00 is tomorrow's, 06:00 UTC
+        assert_eq!(
+            parse_local("7:00", winter),
+            Some(winter - 2 * SECS_PER_HOUR + SECS_PER_DAY)
+        );
+        assert_eq!(
+            parse_local("21:30", winter),
+            Some(winter + 12 * SECS_PER_HOUR + 1800)
+        );
+        assert_eq!(
+            parse_local("2026-07-01 10:00", winter - 200 * SECS_PER_DAY),
+            Some(summer)
+        );
+        assert_eq!(parse_local("2026-12-11 08:00", winter), None);
+        assert_eq!(parse_local("25:00", winter), None);
+        assert_eq!(last_sunday(2026, 3), ymd_to_days(2026, 3, 29));
+        assert_eq!(last_sunday(2026, 10), ymd_to_days(2026, 10, 25));
+    }
 
     #[test]
     fn test_days_to_ymd_epoch() {

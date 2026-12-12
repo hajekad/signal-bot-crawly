@@ -6,16 +6,19 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/signal-bot-crawly/env
-# Calls: signal-call-tunnel (a build with pipe audio mode) on PATH serves each call's audio
-# on a socket here, in the runtime dir, which is memory only.
+# signal-cli and signal-call-tunnel built from vendor/ (see the README). Calls: the tunnel
+# serves each call's audio and video on sockets here, in the runtime dir (memory only).
 Environment=SIGNAL_CALL_TUNNEL_AUDIO_MODE=pipe
 Environment=SIGNAL_CALL_TUNNEL_SOCKET_DIR=%t/signal-calls
+# Media only through Signal's relays: the other side never sees this machine's IP
+Environment=SIGNAL_CALL_TUNNEL_HIDE_IP=1
 ExecStartPre=/usr/bin/mkdir -p -m 0700 %t/signal-calls
 # manual receive mode: messages stay on Signal's servers until the bot
 # subscribes, so a bot restart loses nothing.
 ExecStart=/usr/bin/env signal-cli -a ${SIGNAL_PHONE_NUMBER} daemon \
     --socket %t/signal-cli/socket \
-    --receive-mode=manual
+    --receive-mode=manual \
+    --ignore-avatars --ignore-stickers
 Restart=always
 RestartSec=5
 

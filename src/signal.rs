@@ -786,6 +786,34 @@ pub fn set_avatar(path: &str) -> Result<(), String> {
     call("updateProfile", json!({ "avatar": path })).map(|_| ())
 }
 
+/// Everyone signal-cli knows, by UUID and number: their profile or contact name.
+pub fn contact_names() -> std::collections::HashMap<String, String> {
+    let mut names = std::collections::HashMap::new();
+    let Ok(Value::Array(all)) = call("listContacts", json!({ "allRecipients": true })) else {
+        return names;
+    };
+    for c in all {
+        let profile = [
+            c["profile"]["givenName"].as_str().unwrap_or(""),
+            c["profile"]["familyName"].as_str().unwrap_or(""),
+        ]
+        .join(" ");
+        let name = [c["name"].as_str().unwrap_or(""), profile.trim()]
+            .into_iter()
+            .map(str::trim)
+            .find(|n| !n.is_empty())
+            .map(str::to_string);
+        let Some(name) = name else { continue };
+        for id in [c["uuid"].as_str(), c["number"].as_str()]
+            .into_iter()
+            .flatten()
+        {
+            names.insert(id.to_string(), name.clone());
+        }
+    }
+    names
+}
+
 pub fn list_groups() -> Result<Vec<Group>, String> {
     call("listGroups", Value::Null).map(|r| parse_groups(&r))
 }

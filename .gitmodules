@@ -1,0 +1,8 @@
+[submodule "vendor/signal-cli"]
+	path = vendor/signal-cli
+	url = https://github.com/hajekad/signal-cli.git
+	branch = crawly-calls
+[submodule "vendor/signal-call-tunnel"]
+	path = vendor/signal-call-tunnel
+	url = https://github.com/hajekad/signal-call-tunnel.git
+	branch = crawly-video

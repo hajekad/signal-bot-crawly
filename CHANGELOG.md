@@ -11,8 +11,20 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
   picked by the chat model to fit its card. Voice messages use the expressive model, calls
   the fast one.
 
+- Calls: group calls (joins when one rings or starts in its groups), 1:1 video calls, and
+  calls on request (`schedule_call`: "call me in 10 minutes", "wake me up at 7", "call @Petr
+  at 9 pm", "call this group in an hour"), tried 3 times.
+- Turn-taking for group calls: every utterance is transcribed beside the conversation and
+  processed as it arrives, labelled with speaker and time; Crawly stays silent through
+  chatter, answers when addressed, folds in what's said while it thinks, and keeps how far it
+  got when someone talks over it.
+- `vendor/`: Crawly's forks of signal-cli (group calls, attachments encrypted at rest with an
+  in-memory key) and signal-call-tunnel (pipe audio, video, group calls), as git submodules;
+  the Docker image builds both.
+
 ### Changed
 - `TTS_VOICE` names a voice from the list (default `jessica`); `TTS_MODEL` is gone.
+- signal-cli runs with `--ignore-avatars --ignore-stickers`.
 
 ## [0.3.0] 2026-12-11
 

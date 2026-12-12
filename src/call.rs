@@ -1,7 +1,8 @@
-//! Signal calls. Crawly answers 1:1 calls from people allowed to DM it: it listens (speech
-//! recognition), answers in the chat's persona or as itself (speech synthesis), sees their
-//! camera, and shows pictures on its own. Slow tools run in the background, so it keeps
-//! talking while they work, and what they make is also sent to the chat.
+//! Signal calls. Crawly answers 1:1 calls from people allowed to DM it and joins group calls
+//! in its groups: it listens (speech recognition), answers in the chat's persona or as itself
+//! (speech synthesis), sees cameras, and shows pictures on its own. Slow tools run in the
+//! background, so it keeps talking while they work, and what they make is also sent to the
+//! chat. It also places calls people ask for (`schedule_call`): a wake-up call, a reminder.
 //!
 //! signal-cli runs one `signal-call-tunnel` per call, which exchanges 48 kHz mono PCM over a
 //! Unix socket (`unix:<path>` in the call events) and video over `<path>.video` (see the
@@ -15,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,8 +32,19 @@ const PRE_ROLL: usize = 30;
 const MIN_SPEECH: usize = 20;
 /// One utterance is cut off here (30 s).
 const MAX_SPEECH: usize = 3000;
-/// They talk over Crawly for this long: it stops talking.
+/// They talk over Crawly for this long: it stops talking (longer in group calls, where
+/// people also talk among themselves).
 const BARGE_IN: usize = 30;
+const BARGE_IN_GROUP: usize = 70;
+/// Crawly's speech, in characters per second (to tell how far it got when cut off)
+const SPOKEN_CHARS_PER_SEC: f64 = 15.0;
+/// 1 s of call audio, in bytes.
+const SECOND: usize = 96_000;
+/// After answering someone in a group call, their next words are for Crawly this long.
+const FOLLOW_UP: Duration = Duration::from_secs(25);
+/// A placed call nobody picks up is tried this often, this far apart.
+const CALL_TRIES: u32 = 3;
+const RETRY_AFTER: u64 = 120;
 /// Background tasks at once per call.
 const MAX_JOBS: usize = 4;
 /// Crawly's camera picture.
@@ -72,6 +84,103 @@ fn history(chat: &str) -> (String, Vec<ChatMessage>) {
         .unwrap_or_default()
 }
 
+/// Who a planned call goes to.
+#[derive(Clone, Debug)]
+pub enum Target {
+    /// A person, by number or UUID
+    Person { id: String, name: String },
+    /// A group, by its base64 id
+    Group { id: String, name: String },
+}
+
+/// A call to place later.
+#[derive(Clone, Debug)]
+pub struct Planned {
+    /// UNIX seconds
+    pub due: u64,
+    pub target: Target,
+    /// What the call is for, in the asker's words
+    pub purpose: String,
+    pub asked_by: String,
+    /// The chat it was asked in, told when nobody answers
+    pub report_to: String,
+    pub tries: u32,
+}
+
+/// Calls to place, soonest first. In memory only, like the conversations.
+static PLANNED: Mutex<Vec<Planned>> = Mutex::new(Vec::new());
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether calls are on (answering, and placing planned ones).
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::SeqCst)
+}
+
+/// Place a call later.
+pub fn plan(call: Planned) {
+    let mut planned = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
+    planned.push(call);
+    planned.sort_by_key(|p| p.due);
+}
+
+#[cfg(test)]
+pub fn planned_for_tests() -> Vec<Planned> {
+    PLANNED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn take_due(now: u64) -> Option<Planned> {
+    let mut planned = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = planned.iter().position(|p| p.due <= now)?;
+    Some(planned.remove(i))
+}
+
+/// Nobody took the call: try again later, or tell the chat it was asked in.
+fn not_reached(mut call: Planned) {
+    call.tries += 1;
+    if call.tries < CALL_TRIES {
+        println!("Planned call not answered, trying again later");
+        call.due = crate::scheduler::now_timestamp() + RETRY_AFTER;
+        plan(call);
+        return;
+    }
+    let who = match &call.target {
+        Target::Person { name, .. } | Target::Group { name, .. } => name.clone(),
+    };
+    let _ = signal::send_message(
+        &call.report_to,
+        &format!(
+            "I called {} {} times, but nobody answered.",
+            who, CALL_TRIES
+        ),
+    );
+    agent::note_delivered(
+        &call.report_to,
+        &format!(
+            "(You called {} as asked ({}), but nobody answered.)",
+            who, call.purpose
+        ),
+    );
+}
+
+/// Names of the people in each chat, as the main loop knows them: (name, number or UUID).
+type People = HashMap<String, Vec<(String, String)>>;
+static PEOPLE: Mutex<Option<People>> = Mutex::new(None);
+
+/// The main loop's latest list of who is in a chat.
+pub fn note_people(chat: &str, people: &[(String, String)]) {
+    let mut p = PEOPLE.lock().unwrap_or_else(|e| e.into_inner());
+    p.get_or_insert_with(HashMap::new)
+        .insert(chat.to_string(), people.to_vec());
+}
+
+/// Who is in a chat: (name, number or UUID).
+pub fn people(chat: &str) -> Vec<(String, String)> {
+    let p = PEOPLE.lock().unwrap_or_else(|e| e.into_inner());
+    p.as_ref()
+        .and_then(|m| m.get(chat).cloned())
+        .unwrap_or_default()
+}
+
 /// Transcripts of calls that ended since the last look, as (chat, transcript).
 pub fn take_finished() -> Vec<(String, String)> {
     std::mem::take(&mut *FINISHED.lock().unwrap_or_else(|e| e.into_inner()))
@@ -79,6 +188,7 @@ pub fn take_finished() -> Vec<(String, String)> {
 
 /// Answer calls from now on (a thread with its own connection to signal-cli).
 pub fn start(settings: Settings) {
+    ENABLED.store(true, Ordering::SeqCst);
     let settings = Arc::new(settings);
     thread::spawn(move || loop {
         if let Err(e) = serve(&settings) {
@@ -94,6 +204,46 @@ struct Ringing {
     socket: Option<String>,
     call: Option<Arc<Call>>,
     accepted: Instant,
+    kind: Kind,
+}
+
+/// An utterance for speech recognition: call audio, who said it, and when.
+type Utterance = (Vec<u8>, Option<String>, Duration);
+
+/// What sort of call it is.
+#[derive(Clone, Default)]
+struct Kind {
+    group: bool,
+    /// A call Crawly placed, and why
+    planned: Option<Planned>,
+}
+
+impl Ringing {
+    /// The call is over: a planned call nobody took is tried again.
+    fn finish(self) {
+        if let Some(call) = &self.call {
+            call.stop();
+        }
+        if let Some(planned) = self.kind.planned {
+            if !self.call.is_some_and(|c| c.reached.load(Ordering::SeqCst)) {
+                not_reached(planned);
+            }
+        }
+    }
+}
+
+/// Start a planned call: (call id, audio socket).
+fn place(rpc: &mut rpc::Rpc, planned: &Planned) -> Result<(i64, Option<String>), String> {
+    let res = match &planned.target {
+        Target::Person { id, .. } => rpc.call("startCall", json!({ "recipient": id }))?,
+        Target::Group { id, .. } => rpc.call("startGroupCall", json!({ "groupId": id }))?,
+    };
+    let id = res["callId"].as_i64().ok_or("no call id")?;
+    let socket = res["inputDeviceName"]
+        .as_str()
+        .and_then(|d| d.strip_prefix("unix:"))
+        .map(str::to_string);
+    Ok((id, socket))
 }
 
 fn serve(s: &Arc<Settings>) -> Result<(), String> {
@@ -110,7 +260,42 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                     Some(call) => call.stopped(),
                     None => c.accepted.elapsed() > Duration::from_secs(90),
                 }) {
-                    current = None;
+                    if let Some(c) = current.take() {
+                        if c.call.is_none() {
+                            let _ = rpc.call("hangupCall", json!({ "callId": c.id }));
+                        }
+                        c.finish();
+                    }
+                }
+                // Time for a call someone asked for
+                if current.is_none() {
+                    if let Some(planned) = take_due(crate::scheduler::now_timestamp()) {
+                        match place(&mut rpc, &planned) {
+                            Ok((id, socket)) => {
+                                println!("Placing a planned call");
+                                let chat = match &planned.target {
+                                    Target::Person { id, .. } | Target::Group { id, .. } => {
+                                        id.clone()
+                                    }
+                                };
+                                current = Some(Ringing {
+                                    id,
+                                    chat,
+                                    socket,
+                                    call: None,
+                                    accepted: Instant::now(),
+                                    kind: Kind {
+                                        group: matches!(planned.target, Target::Group { .. }),
+                                        planned: Some(planned),
+                                    },
+                                });
+                            }
+                            Err(e) => {
+                                eprintln!("Placing a call failed: {}", e);
+                                not_reached(planned);
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -128,19 +313,24 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
             .map(str::to_string);
         match ev["state"].as_str().unwrap_or("") {
             "RINGING_INCOMING" => {
-                let chat = ev["number"]
-                    .as_str()
-                    .or(ev["uuid"].as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let allowed = !chat.is_empty()
-                    && s.dm_allow.iter().any(|a| {
-                        a == "*"
-                            || a.eq_ignore_ascii_case(&chat)
-                            || ev["uuid"]
-                                .as_str()
-                                .is_some_and(|u| a.eq_ignore_ascii_case(u))
-                    });
+                let group = ev["groupId"].as_str().map(str::to_string);
+                let chat = group.clone().unwrap_or_else(|| {
+                    ev["number"]
+                        .as_str()
+                        .or(ev["uuid"].as_str())
+                        .unwrap_or("")
+                        .to_string()
+                });
+                // Group calls: signal-cli only rings for groups the bot is in
+                let allowed = group.is_some()
+                    || !chat.is_empty()
+                        && s.dm_allow.iter().any(|a| {
+                            a == "*"
+                                || a.eq_ignore_ascii_case(&chat)
+                                || ev["uuid"]
+                                    .as_str()
+                                    .is_some_and(|u| a.eq_ignore_ascii_case(u))
+                        });
                 if current.is_some() || !allowed {
                     if !allowed {
                         eprintln!("Declined a call from someone not in DM_ALLOW");
@@ -162,6 +352,10 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                             socket,
                             call: None,
                             accepted: Instant::now(),
+                            kind: Kind {
+                                group: group.is_some(),
+                                planned: None,
+                            },
                         });
                     }
                     Err(e) => eprintln!("Accepting a call failed: {}", e),
@@ -182,7 +376,7 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                     continue;
                 };
                 println!("Call connected");
-                c.call = Some(Call::begin(s.clone(), id, &c.chat, &path));
+                c.call = Some(Call::begin(s.clone(), id, &c.chat, &path, c.kind.clone()));
             }
             "ENDED" => {
                 if let Some(c) = current.take() {
@@ -190,9 +384,7 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                         current = Some(c);
                         continue;
                     }
-                    if let Some(call) = c.call {
-                        call.stop();
-                    }
+                    c.finish();
                     println!("Call ended");
                 }
             }
@@ -203,8 +395,13 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
 
 /// What the call's conversation thread works through, in order.
 enum Input {
-    /// Something they said (call audio)
-    Speech(Vec<u8>),
+    /// Something someone said, transcribed: their UUID when the call tells (group calls), and
+    /// when they said it (since the call started)
+    Heard {
+        text: String,
+        who: Option<String>,
+        at: Duration,
+    },
     /// A note for the model; `respond` makes it answer, `then_play` is audio for afterwards
     Note {
         text: String,
@@ -219,6 +416,10 @@ struct Speaker {
     queue: Mutex<VecDeque<u8>>,
     /// They talked over it: drop what's queued and stop producing more
     cut: AtomicBool,
+    /// Of the current reply: bytes made and bytes played, and whether it was cut off
+    pushed: AtomicUsize,
+    played: AtomicUsize,
+    interrupted: AtomicBool,
 }
 
 impl Speaker {
@@ -226,6 +427,7 @@ impl Speaker {
         if self.cut.load(Ordering::SeqCst) {
             return false;
         }
+        self.pushed.fetch_add(pcm.len(), Ordering::SeqCst);
         self.queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -233,11 +435,20 @@ impl Speaker {
         true
     }
 
+    /// A new reply starts.
+    fn start(&self) {
+        self.cut.store(false, Ordering::SeqCst);
+        self.interrupted.store(false, Ordering::SeqCst);
+        self.pushed.store(0, Ordering::SeqCst);
+        self.played.store(0, Ordering::SeqCst);
+    }
+
     fn window(&self) -> Option<[u8; WINDOW]> {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.is_empty() {
             return None;
         }
+        self.played.fetch_add(WINDOW.min(q.len()), Ordering::SeqCst);
         let mut w = [0u8; WINDOW];
         for b in w.iter_mut() {
             *b = q.pop_front().unwrap_or(0);
@@ -255,7 +466,32 @@ impl Speaker {
 
     fn interrupt(&self) {
         self.cut.store(true, Ordering::SeqCst);
+        self.interrupted.store(true, Ordering::SeqCst);
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// How much of `text` was heard before it was cut off, or None when it all was.
+    fn heard_of(&self, text: &str, finished_making: bool) -> Option<String> {
+        if !self.interrupted.load(Ordering::SeqCst) {
+            return None;
+        }
+        let played = self.played.load(Ordering::SeqCst);
+        let pushed = self.pushed.load(Ordering::SeqCst).max(1);
+        let chars = text.chars().count();
+        let share = if finished_making {
+            played as f64 / pushed as f64
+        } else {
+            played as f64 / SECOND as f64 * SPOKEN_CHARS_PER_SEC / chars.max(1) as f64
+        };
+        let keep = ((chars as f64) * share.clamp(0.0, 1.0)) as usize;
+        let mut prefix: String = text.chars().take(keep).collect();
+        // Whole words only
+        if keep < chars {
+            if let Some(i) = prefix.rfind(char::is_whitespace) {
+                prefix.truncate(i);
+            }
+        }
+        Some(prefix)
     }
 }
 
@@ -274,6 +510,24 @@ struct Call {
     jobs: AtomicUsize,
     /// The voice Crawly speaks in (the chat's, or the persona's)
     voice: Mutex<&'static voice::Voice>,
+    group: bool,
+    planned: Option<Planned>,
+    started: Instant,
+    /// Group calls: who else is in the call (UUIDs), and who spoke last
+    present: Mutex<Vec<String>>,
+    last_speaker: Mutex<Option<String>>,
+    /// Whose camera the video shows (group calls: the latest speaker's)
+    camera_of: Mutex<Option<String>>,
+    /// Someone was in the call with Crawly (a placed call was taken)
+    reached: AtomicBool,
+    /// Names by UUID or number
+    names: HashMap<String, String>,
+    /// Utterances waiting for speech recognition, with who and when
+    stt: Mutex<Option<mpsc::Sender<Utterance>>>,
+    /// When Crawly last answered, and whom
+    last_reply: Mutex<Option<(Instant, Option<String>)>>,
+    /// The last reply as written, and whether it was all made into speech
+    said: Mutex<Option<(String, bool)>>,
     song_running: AtomicBool,
     hang_up: AtomicBool,
     /// The call so far, for the conversation afterwards
@@ -281,8 +535,23 @@ struct Call {
 }
 
 impl Call {
-    fn begin(settings: Arc<Settings>, id: i64, chat: &str, socket: &str) -> Arc<Call> {
+    fn begin(settings: Arc<Settings>, id: i64, chat: &str, socket: &str, kind: Kind) -> Arc<Call> {
+        let mut names: HashMap<String, String> = signal::contact_names();
+        for (name, who) in people(chat) {
+            names.insert(who, name);
+        }
         let call = Arc::new(Call {
+            group: kind.group,
+            planned: kind.planned,
+            started: Instant::now(),
+            present: Mutex::new(Vec::new()),
+            last_speaker: Mutex::new(None),
+            camera_of: Mutex::new(None),
+            reached: AtomicBool::new(!kind.group),
+            names,
+            stt: Mutex::new(None),
+            last_reply: Mutex::new(None),
+            said: Mutex::new(None),
             settings,
             id,
             chat: chat.to_string(),
@@ -297,6 +566,24 @@ impl Call {
             song_running: AtomicBool::new(false),
             hang_up: AtomicBool::new(false),
             transcript: Mutex::new(Vec::new()),
+        });
+        // Speech recognition in order, beside the conversation, so it never waits for it
+        let (stt, heard) = mpsc::channel::<Utterance>();
+        *call.stt.lock().unwrap_or_else(|e| e.into_inner()) = Some(stt);
+        let c = call.clone();
+        thread::spawn(move || {
+            for (pcm, who, at) in heard {
+                if c.stopped() {
+                    break;
+                }
+                match voice::transcribe(&audio::call_pcm_to_wav16k(&pcm)) {
+                    Ok(text) if text.chars().filter(|c| c.is_alphanumeric()).count() >= 2 => {
+                        c.post(Input::Heard { text, who, at });
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("Speech recognition failed: {}", e),
+                }
+            }
         });
         let audio_path = socket.to_string();
         let c = call.clone();
@@ -367,8 +654,23 @@ impl Call {
             while inbuf.len() >= WINDOW {
                 let window: Vec<u8> = inbuf.drain(..WINDOW).collect();
                 match vad.push(&window) {
-                    Heard::Utterance(pcm) => self.post(Input::Speech(pcm)),
-                    Heard::Talking(windows) if windows >= BARGE_IN && self.speaker.busy() => {
+                    Heard::Utterance(pcm) => {
+                        let who = self
+                            .last_speaker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let at = self.started.elapsed();
+                        if let Some(stt) =
+                            self.stt.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        {
+                            let _ = stt.send((pcm, who, at));
+                        }
+                    }
+                    Heard::Talking(windows)
+                        if windows >= if self.group { BARGE_IN_GROUP } else { BARGE_IN }
+                            && self.speaker.busy() =>
+                    {
                         self.speaker.interrupt();
                     }
                     _ => {}
@@ -423,6 +725,23 @@ impl Call {
                         self.note("[They turned their camera off.]".to_string(), false);
                     }
                 }
+                b'P' => {
+                    let mut len = [0u8; 4];
+                    if reader.read_exact(&mut len).is_err() {
+                        break;
+                    }
+                    let len = u32::from_le_bytes(len) as usize;
+                    if len > 1 << 20 {
+                        break;
+                    }
+                    let mut json = vec![0u8; len];
+                    if reader.read_exact(&mut json).is_err() {
+                        break;
+                    }
+                    if let Ok(v) = serde_json::from_slice::<Value>(&json) {
+                        self.participants(&v);
+                    }
+                }
                 b'F' => {
                     let mut dims = [0u8; 8];
                     if reader.read_exact(&mut dims).is_err() {
@@ -451,7 +770,16 @@ impl Call {
                         let (call, looking) = (self.clone(), looking.clone());
                         thread::spawn(move || {
                             if let Some(seen) = describe_frame(w, h, &rgba) {
-                                call.note(format!("[Their camera now shows: {}]", seen), false);
+                                let whose = match call
+                                    .camera_of
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone()
+                                {
+                                    Some(who) if call.group => format!("{}'s", call.name_of(&who)),
+                                    _ => "Their".to_string(),
+                                };
+                                call.note(format!("[{} camera now shows: {}]", whose, seen), false);
                             }
                             looking.store(false, Ordering::SeqCst);
                         });
@@ -460,6 +788,92 @@ impl Call {
                 _ => break,
             }
         }
+    }
+
+    /// A group call's participants changed: who joined or left, who spoke last.
+    fn participants(&self, v: &Value) {
+        let now: Vec<String> = v["people"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| p.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        *self.last_speaker.lock().unwrap_or_else(|e| e.into_inner()) =
+            v["speaker"].as_str().map(str::to_string);
+        *self.camera_of.lock().unwrap_or_else(|e| e.into_inner()) =
+            v["camera"].as_str().map(str::to_string);
+        let before = std::mem::replace(
+            &mut *self.present.lock().unwrap_or_else(|e| e.into_inner()),
+            now.clone(),
+        );
+        if !now.is_empty() {
+            self.reached.store(true, Ordering::SeqCst);
+        }
+        let joined: Vec<String> = now
+            .iter()
+            .filter(|p| !before.contains(p))
+            .map(|p| self.name_of(p))
+            .collect();
+        let left: Vec<String> = before
+            .iter()
+            .filter(|p| !now.contains(p))
+            .map(|p| self.name_of(p))
+            .collect();
+        if !joined.is_empty() {
+            self.note(format!("[{} joined the call.]", joined.join(", ")), false);
+        }
+        if !left.is_empty() {
+            self.note(format!("[{} left the call.]", left.join(", ")), false);
+        }
+    }
+
+    /// Someone's name, from their UUID or number.
+    fn name_of(&self, who: &str) -> String {
+        self.names
+            .get(who)
+            .cloned()
+            .unwrap_or_else(|| "Someone".to_string())
+    }
+
+    /// Who's in the group call, by name.
+    fn present_names(&self) -> Vec<String> {
+        self.present
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|p| self.name_of(p))
+            .collect()
+    }
+
+    /// Whether words heard in a group call are for Crawly: its name (or the persona's), a
+    /// one-on-one in practice, or a follow-up from the person it just answered.
+    fn for_me(&self, text: &str, who: Option<&str>, persona: Option<&str>) -> bool {
+        if self.present.lock().unwrap_or_else(|e| e.into_inner()).len() <= 1 {
+            return true;
+        }
+        let lower = text.to_lowercase();
+        let mut names = vec!["crawl", "krawl", "crowly", "krol"];
+        let own = self.settings.bot_name.to_lowercase();
+        if own.len() >= 3 {
+            names.push(&own);
+        }
+        let persona = persona.map(str::to_lowercase).unwrap_or_default();
+        if let Some(first) = persona.split_whitespace().next().filter(|n| n.len() >= 3) {
+            names.push(first);
+        }
+        if names.iter().any(|n| lower.contains(n)) {
+            return true;
+        }
+        let last = self
+            .last_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        last.is_some_and(|(at, whom)| {
+            at.elapsed() < FOLLOW_UP && whom.as_deref() == who && who.is_some()
+        })
     }
 
     /// Show `image` on Crawly's camera, or turn the camera off with None.
@@ -497,11 +911,17 @@ impl Call {
     }
 
     /// The conversation: their speech and the notes become turns, the replies are spoken.
+    ///
+    /// The conversation only grows: what's heard while Crawly thinks or talks joins the next
+    /// turn (with who said it and when, in group calls), a reply cut off is kept as far as it
+    /// was heard, and a finished reply is only redone when what came in meanwhile changes
+    /// it. So the model's context stays cached and answers come quickly.
     fn converse(self: Arc<Self>) {
         let s = self.settings.clone();
         let model = self.chat_model();
         let persona = cards::CardStore::open_migrating(&s.cards_dir, &s.state_key, &s.state_key)
             .active(&self.chat);
+        let persona_name = persona.as_ref().map(|c| c.display_name().to_string());
         let chosen =
             store::EncryptedStore::open_migrating(&s.store_path, &s.state_key, &s.state_key)
                 .get(&voice::key(
@@ -511,41 +931,79 @@ impl Call {
                 .map(str::to_string);
         *self.voice.lock().unwrap_or_else(|e| e.into_inner()) =
             voice::choose(&self.chat, chosen.as_deref(), persona.as_ref(), &model);
-        let (name, prior) = history(&self.chat);
+        let (name, prior) = if self.group {
+            ("everyone".to_string(), Vec::new())
+        } else {
+            history(&self.chat)
+        };
         let name = if name.is_empty() {
             "them".to_string()
         } else {
             name
         };
+        // A group call Crawly started: wait for someone to join
+        if self.group && !self.wait_for_people() {
+            return self.wrap_up();
+        }
         let mut turns: Vec<ChatMessage> = Vec::new();
         // Notes and words not answered yet
-        let mut pending: Vec<String> =
-            vec!["[The call just connected: greet them briefly.]".to_string()];
+        let mut pending: Vec<String> = vec![self.opening()];
         let mut respond = true;
+        // Someone's words (not only notes) are in the turn being answered, and words for
+        // Crawly; how often the answer was overtaken by newer words
+        let mut heard_in_turn = false;
+        let mut addressed_in_turn = false;
+        let mut overtaken = 0u32;
         let mut play_after: Vec<Vec<u8>> = Vec::new();
         while !self.stopped() {
             if respond {
                 respond = false;
+                let answering_words = std::mem::take(&mut heard_in_turn);
+                let addressed = std::mem::take(&mut addressed_in_turn);
+                self.keep_what_was_heard(&mut turns);
                 let user_turn = pending.join("\n");
                 pending.clear();
                 turns.push(ChatMessage::new("user", &user_turn));
                 match self.answer(&model, persona.as_ref(), &name, &prior, &turns) {
-                    // They spoke again meanwhile: answer everything together instead
-                    Ok(_) if self.has_speech() || self.hearing.load(Ordering::SeqCst) => {
+                    // What came in meanwhile changes the answer: answer everything together
+                    // Newer words came in before the answer was out: take them in too and
+                    // answer again (the context up to here is cached). Someone who spoke to
+                    // Crawly gets their answer after at most two such catch-ups.
+                    Ok(_) if self.must_redo() && !(addressed && overtaken >= 2) => {
                         turns.pop();
                         pending.push(user_turn);
+                        heard_in_turn |= answering_words;
+                        addressed_in_turn |= addressed;
+                        overtaken += 1;
                     }
                     Ok(reply) => {
+                        overtaken = 0;
                         turns.push(ChatMessage::new("assistant", &reply));
                         let (spoken, links) = voice::speakable(&reply, persona.is_some());
-                        self.log(format!("You: {}", spoken));
+                        if !spoken.is_empty() {
+                            self.log(format!(
+                                "[{}] You: {}",
+                                clock(self.started.elapsed()),
+                                spoken
+                            ));
+                        }
                         if !links.is_empty() {
                             let _ = signal::send_message(&self.chat, &links.join("\n"));
+                        }
+                        // Their next words are a follow-up only after a real answer to them
+                        if answering_words && !spoken.is_empty() {
+                            let whom = self
+                                .last_speaker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            *self.last_reply.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((Instant::now(), whom));
                         }
                         self.say(&spoken);
                         for song in play_after.drain(..) {
                             self.wait_quiet();
-                            self.speaker.cut.store(false, Ordering::SeqCst);
+                            self.speaker.start();
                             self.speaker.push(&song);
                         }
                     }
@@ -563,20 +1021,39 @@ impl Call {
                 continue;
             }
             let Some(input) = self.next_input() else {
+                // Everyone else left the group call
+                if self.group
+                    && self.reached.load(Ordering::SeqCst)
+                    && self.alone_for(Duration::from_secs(20))
+                {
+                    let _ = signal::hangup_call(self.id);
+                    self.stop();
+                }
                 continue;
             };
             match input {
-                Input::Speech(pcm) => {
-                    let heard = voice::transcribe(&audio::call_pcm_to_wav16k(&pcm));
-                    match heard {
-                        Ok(text) if text.chars().filter(|c| c.is_alphanumeric()).count() >= 2 => {
-                            self.log(format!("They: {}", text));
-                            pending.push(text);
-                            respond = true;
-                        }
-                        Ok(_) => {}
-                        Err(e) => eprintln!("Speech recognition failed: {}", e),
-                    }
+                Input::Heard { text, who, at } => {
+                    let line = if self.group {
+                        let speaker = who
+                            .as_deref()
+                            .map(|w| self.name_of(w))
+                            .unwrap_or_else(|| "Someone".to_string());
+                        format!("[{}] {}: {}", clock(at), speaker, text)
+                    } else {
+                        text.clone()
+                    };
+                    self.log(if self.group {
+                        line.clone()
+                    } else {
+                        format!("[{}] They: {}", clock(at), text)
+                    });
+                    // Every utterance is processed as it arrives (the model may stay silent),
+                    // so the context is always current when someone turns to Crawly
+                    respond = true;
+                    addressed_in_turn |=
+                        !self.group || self.for_me(&text, who.as_deref(), persona_name.as_deref());
+                    heard_in_turn = true;
+                    pending.push(line);
                 }
                 Input::Note {
                     text,
@@ -589,11 +1066,74 @@ impl Call {
                     play_after.extend(then_play);
                 }
             }
+            // Group chatter Crawly isn't part of stays as context, within reason
+            if pending.len() > 80 {
+                pending.drain(..pending.len() - 80);
+            }
             // Take in everything that's already waiting before answering
             if respond && self.has_input() {
                 continue;
             }
         }
+        self.wrap_up();
+    }
+
+    /// The first note: why Crawly called, or a greeting for whoever is there.
+    fn opening(&self) -> String {
+        let people = if self.group {
+            format!(" In the call: {}.", self.present_names().join(", "))
+        } else {
+            String::new()
+        };
+        match &self.planned {
+            Some(p) => format!(
+                "[You placed this call because {} asked you to, for this: {}. They're on the line \
+                 now.{} Start with it right away.]",
+                p.asked_by, p.purpose, people
+            ),
+            None if self.group => format!(
+                "[You just joined the group's call.{} Greet everyone very briefly.]",
+                people
+            ),
+            None => "[The call just connected: greet them briefly.]".to_string(),
+        }
+    }
+
+    /// A group call Crawly placed: true once someone joined, false after a minute and a half
+    /// alone (it hangs up).
+    fn wait_for_people(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !self.stopped() && Instant::now() < deadline {
+            if self.reached.load(Ordering::SeqCst) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        if !self.stopped() {
+            let _ = signal::hangup_call(self.id);
+            self.stop();
+        }
+        false
+    }
+
+    /// Nobody else has been in the group call for `long`.
+    fn alone_for(&self, long: Duration) -> bool {
+        static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+        let empty = self
+            .present
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        if !empty {
+            *since = None;
+            return false;
+        }
+        since.get_or_insert_with(Instant::now).elapsed() >= long
+    }
+
+    /// The call's record goes into the chat's conversation.
+    fn wrap_up(&self) {
         // Notes nobody answered still belong in the record
         let transcript = self
             .transcript
@@ -609,12 +1149,42 @@ impl Call {
         }
     }
 
-    fn has_speech(&self) -> bool {
-        self.inbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|i| matches!(i, Input::Speech(_)))
+    /// The last reply, cut down to what was heard of it when someone talked over it.
+    fn keep_what_was_heard(&self, turns: &mut [ChatMessage]) {
+        let Some((text, made)) = self.said.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let Some(heard) = self.speaker.heard_of(&text, made) else {
+            return;
+        };
+        if let Some(last) = turns.iter_mut().rev().find(|m| m.role == "assistant") {
+            last.content = if heard.is_empty() {
+                "[You started to answer but were talked over before saying anything.]".to_string()
+            } else {
+                format!("{}… [you were cut off here]", heard)
+            };
+        }
+        self.log(format!(
+            "[{}] (You were cut off after: {}…)",
+            clock(self.started.elapsed()),
+            heard
+        ));
+    }
+
+    /// Whether what came in while Crawly was thinking overtakes its answer. One-on-one:
+    /// they're still talking, or said something of substance. Group call: anyone said
+    /// anything. Short noises just join the next turn.
+    fn must_redo(&self) -> bool {
+        if !self.group && self.hearing.load(Ordering::SeqCst) {
+            return true;
+        }
+        let inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        inbox.iter().any(|i| match i {
+            // In a group call any newer line overtakes the answer; one-on-one, words of
+            // substance do (not an "mhm")
+            Input::Heard { text, .. } => self.group || text.split_whitespace().count() >= 4,
+            _ => false,
+        })
     }
 
     fn has_input(&self) -> bool {
@@ -647,11 +1217,17 @@ impl Call {
         if text.trim().is_empty() {
             return;
         }
-        self.speaker.cut.store(false, Ordering::SeqCst);
+        self.speaker.start();
         let voice = *self.voice.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = voice::speak(text, voice, |pcm| self.speaker.push(pcm) && !self.stopped()) {
-            eprintln!("Speaking failed: {}", e);
-        }
+        let made = match voice::speak(text, voice, |pcm| self.speaker.push(pcm) && !self.stopped())
+        {
+            Ok(()) => !self.speaker.interrupted.load(Ordering::SeqCst),
+            Err(e) => {
+                eprintln!("Speaking failed: {}", e);
+                false
+            }
+        };
+        *self.said.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.to_string(), made));
     }
 
     /// The model's next words, in the persona when there is one.
@@ -665,19 +1241,24 @@ impl Call {
     ) -> Result<String, String> {
         let history: Vec<ChatMessage> = prior.iter().chain(turns.iter()).cloned().collect();
         let me = self.settings.bot_name.clone();
+        let rules = if self.group {
+            format!("{} {}", call_rules(), group_call_rules())
+        } else {
+            call_rules().to_string()
+        };
         let messages = match persona {
             Some(card) => {
                 let notes = format!(
-                    "{} In this private Signal chat you, {}, are the one people reach as {}: you \
+                    "{} In this Signal chat you, {}, are the one people reach as {}: you \
                      have its tools (web search, images, songs and more) and use them yourself, \
                      staying in character.",
-                    call_rules(),
+                    rules,
                     card.display_name(),
                     me
                 );
                 let setting = tavern::Setting {
                     user: name,
-                    group: false,
+                    group: self.group,
                     notes: &notes,
                 };
                 card.build_messages(&setting, &history)
@@ -685,7 +1266,7 @@ impl Call {
             None => {
                 let mut m = vec![ChatMessage::new(
                     "system",
-                    &format!("{}\n\n{}", self.settings.dm_prompt, call_rules()),
+                    &format!("{}\n\n{}", self.settings.dm_prompt, rules),
                 )];
                 m.extend(history);
                 m
@@ -870,6 +1451,22 @@ impl Call {
             agent::note_delivered(&self.chat, &note);
         }
     }
+}
+
+/// Minutes and seconds since the call started, for the transcript.
+fn clock(at: Duration) -> String {
+    format!("{:02}:{:02}", at.as_secs() / 60, at.as_secs() % 60)
+}
+
+/// How to behave in a group call, on top of the phone rules.
+fn group_call_rules() -> &'static str {
+    "This is the group's call: several people are on it. What they say reaches you as \
+     \"[mm:ss] Name: words\" (names can be missing or wrong when two talk at once). Much of it is \
+     them talking to each other. You get every line the moment it's said: speak when someone \
+     speaks to you or you can really help, and otherwise answer with exactly [silent] (nothing \
+     is said). People interrupt each other and you; \
+     a reply of yours that was cut off shows where it stopped. Keep it very short, address \
+     people by name when it helps, and if nothing needs saying, answer with exactly [silent]."
 }
 
 /// How to behave on the phone.
@@ -1265,6 +1862,322 @@ mod end_to_end {
         })
         .unwrap();
         pcm
+    }
+
+    /// Speech for `text` in a named voice.
+    fn said_by(text: &str, voice_name: &str) -> Vec<u8> {
+        let mut pcm = Vec::new();
+        voice::speak(text, voice::find(voice_name).unwrap(), |c| {
+            pcm.extend_from_slice(c);
+            true
+        })
+        .unwrap();
+        pcm
+    }
+
+    /// The common setup: settings, a fake signal-cli (`events` are sent when the call
+    /// thread subscribes; other calls answered by `answer`), a fake tunnel. Returns the
+    /// tunnel's audio and video sockets once Crawly connects, and the messages it sent.
+    #[allow(clippy::type_complexity)]
+    fn harness(
+        name: &str,
+        events: Vec<Value>,
+        answer: fn(&str, &Value) -> Value,
+    ) -> (
+        UnixStream,
+        UnixStream,
+        Arc<Mutex<Vec<Value>>>,
+        std::path::PathBuf,
+    ) {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("crawly-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpc_path = dir.join("rpc.sock");
+        let audio_path = dir.join("call.sock");
+        let video_path = dir.join("call.sock.video");
+        let (host, port) =
+            crate::http::parse_url(&format!("http://{}", env("CALL_TEST_WEBUI"))).unwrap();
+        agent::init(agent::Settings {
+            webui_host: host,
+            webui_port: port,
+            webui_api_key: env("CALL_TEST_WEBUI_KEY"),
+            image_api_url: String::new(),
+            image_api_key: String::new(),
+            image_model: String::new(),
+            image_models: Vec::new(),
+            mcp_config: "/nonexistent".to_string(),
+            vision_model: String::new(),
+            audio_model: String::new(),
+            song_api_url: String::new(),
+            song_api_key: String::new(),
+            song_models: Vec::new(),
+            attachments_dir: dir.to_string_lossy().into_owned(),
+            session_key: "k".to_string(),
+            admins: Vec::new(),
+        });
+        voice::init(voice::Settings {
+            api_url: "https://openrouter.ai/api/v1".to_string(),
+            api_key: env("OPENROUTER_API_KEY"),
+            stt_model: "mistralai/voxtral-mini-transcribe-3-0".to_string(),
+            tts_voice: "jessica".to_string(),
+        });
+        let listener = UnixListener::bind(&rpc_path).unwrap();
+        let socket = format!("unix:{}", audio_path.display());
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sent_in = sent.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                let (socket, sent, events) = (socket.clone(), sent_in.clone(), events.clone());
+                thread::spawn(move || {
+                    let mut w = stream.try_clone().unwrap();
+                    for line in BufReader::new(stream).lines() {
+                        let Ok(line) = line else { break };
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let method = req["method"].as_str().unwrap_or("").to_string();
+                        if method == "send" {
+                            sent.lock().unwrap().push(req["params"].clone());
+                        }
+                        let mut result = answer(&method, &req["params"]);
+                        if result.get("callId").is_some() {
+                            result["inputDeviceName"] = json!(socket);
+                        }
+                        let res = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                        if w.write_all(format!("{}\n", res).as_bytes()).is_err() {
+                            break;
+                        }
+                        if method == "startCall" || method == "startGroupCall" {
+                            let n = json!({"jsonrpc": "2.0", "method": "callEvent", "params": {
+                                "subscription": 0, "result": {"callId": 9, "state": "CONNECTED",
+                                "isOutgoing": true, "inputDeviceName": socket}}});
+                            thread::sleep(Duration::from_millis(500));
+                            w.write_all(format!("{}\n", n).as_bytes()).unwrap();
+                        }
+                        if method == "subscribeCallEvents" {
+                            for mut ev in events.clone() {
+                                ev["inputDeviceName"] = json!(socket);
+                                let n = json!({"jsonrpc": "2.0", "method": "callEvent",
+                                               "params": {"subscription": 0, "result": ev}});
+                                w.write_all(format!("{}\n", n).as_bytes()).unwrap();
+                                thread::sleep(Duration::from_millis(300));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let audio = UnixListener::bind(&audio_path).unwrap();
+        let video = UnixListener::bind(&video_path).unwrap();
+        let endpoint = rpc::Endpoint::Unix(rpc_path.to_string_lossy().into_owned());
+        let _ = signal::connect(&endpoint, Duration::from_millis(200));
+        start(Settings {
+            endpoint,
+            dm_allow: vec!["*".to_string()],
+            model: std::env::var("CALL_TEST_MODEL")
+                .unwrap_or_else(|_| "deepseek/deepseek-v4.1-flash-abliterated:floor".to_string()),
+            bot_name: "Crawly".to_string(),
+            dm_prompt: "You are Crawly, a helpful assistant.".to_string(),
+            store_path: dir.join("state.enc").to_string_lossy().into_owned(),
+            cards_dir: dir.join("cards").to_string_lossy().into_owned(),
+            state_key: "k".to_string(),
+        });
+        let (a, _) = audio.accept().unwrap();
+        let (v, _) = video.accept().unwrap();
+        (a, v, sent, dir)
+    }
+
+    /// What Crawly says, collected from the audio socket.
+    struct Ears(Arc<Mutex<Vec<u8>>>);
+
+    impl Ears {
+        fn on(a: &UnixStream) -> Ears {
+            let heard = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let (h, mut reader) = (heard.clone(), a.try_clone().unwrap());
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    h.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+            Ears(heard)
+        }
+
+        /// Crawly's next words, waiting up to `secs` for them to start and finish.
+        fn next(&self, secs: u64) -> String {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            let (mut last_len, mut still) = (0, 0);
+            while Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(500));
+                let len = self.0.lock().unwrap().len();
+                if len > 0 && len == last_len {
+                    still += 1;
+                    if still >= 4 {
+                        break;
+                    }
+                } else {
+                    still = 0;
+                }
+                last_len = len;
+            }
+            let pcm = std::mem::take(&mut *self.0.lock().unwrap());
+            if pcm.is_empty() {
+                return String::new();
+            }
+            let wav = audio::call_pcm_to_wav16k(&pcm);
+            voice::transcribe(&wav)
+                .or_else(|e| {
+                    eprintln!(
+                        "(transcribing {} s failed: {}; again)",
+                        pcm.len() / SECOND,
+                        e
+                    );
+                    voice::transcribe(&wav)
+                })
+                .unwrap()
+        }
+
+        fn clear(&self) {
+            self.0.lock().unwrap().clear();
+        }
+    }
+
+    /// Talk into the call (real time), then a moment of quiet.
+    fn speak_into(a: &mut UnixStream, pcm: &[u8]) {
+        for w in pcm.chunks(WINDOW) {
+            a.write_all(w).unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        for _ in 0..80 {
+            a.write_all(&[0u8; WINDOW]).unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The tunnel says who's in the group call and who speaks.
+    fn people(v: &mut UnixStream, people: &[&str], speaker: &str) {
+        let json = json!({"people": people, "speaker": speaker, "camera": speaker}).to_string();
+        let mut msg = vec![b'P'];
+        msg.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        msg.extend_from_slice(json.as_bytes());
+        v.write_all(&msg).unwrap();
+    }
+
+    const ALICE: &str = "11111111-1111-1111-1111-111111111111";
+    const BOB: &str = "22222222-2222-2222-2222-222222222222";
+
+    fn contacts(method: &str, _params: &Value) -> Value {
+        match method {
+            "acceptCall" => json!({"callId": 9}),
+            "startCall" | "startGroupCall" => json!({"callId": 9}),
+            "listContacts" => json!([
+                {"uuid": ALICE, "number": "+15550001111", "profile": {"givenName": "Alice"}},
+                {"uuid": BOB, "number": "+15550002222", "profile": {"givenName": "Bob"}}]),
+            "send" => json!({"timestamp": 1}),
+            _ => json!({}),
+        }
+    }
+
+    /// A wake-up call someone asked for: Crawly calls and opens with it.
+    #[test]
+    #[ignore]
+    fn planned_call_end_to_end() {
+        plan(Planned {
+            due: 0,
+            target: Target::Person {
+                id: "+15550001111".to_string(),
+                name: "Alice".to_string(),
+            },
+            purpose:
+                "wake her up with a short, warm, beautiful motivational speech for the morning"
+                    .to_string(),
+            asked_by: "Alice".to_string(),
+            report_to: "+15550001111".to_string(),
+            tries: 0,
+        });
+        let (a, _v, _sent, dir) = harness("planned", Vec::new(), contacts);
+        let ears = Ears::on(&a);
+        let opening = ears.next(60);
+        eprintln!("opening: {}", opening);
+        let lower = opening.to_lowercase();
+        assert!(
+            ["morning", "wake", "rise", "day"]
+                .iter()
+                .any(|w| lower.contains(w)),
+            "{}",
+            opening
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A group call: Alice and Bob talk to each other (Crawly keeps quiet), then Alice asks
+    /// Crawly something and Bob adds to it while Crawly thinks: one answer covers both.
+    #[test]
+    #[ignore]
+    fn group_call_end_to_end() {
+        let ring = |state: &str| {
+            json!({"callId": 9, "state": state, "uuid": ALICE, "isOutgoing": false,
+                   "groupId": "R3JvdXBJZA=="})
+        };
+        let (mut a, mut v, _sent, dir) = harness(
+            "group",
+            vec![ring("RINGING_INCOMING"), ring("CONNECTED")],
+            contacts,
+        );
+        let ears = Ears::on(&a);
+        people(&mut v, &[ALICE, BOB], ALICE);
+        let greeting = ears.next(40);
+        eprintln!("greeting: {}", greeting);
+        assert!(!greeting.is_empty(), "no greeting");
+
+        // Chatter between them
+        speak_into(
+            &mut a,
+            &said_by(
+                "Bob, did you finish the slides for tomorrow's meeting?",
+                "jessica",
+            ),
+        );
+        people(&mut v, &[ALICE, BOB], BOB);
+        speak_into(
+            &mut a,
+            &said_by(
+                "Almost, I still need one more chart for the budget.",
+                "liam",
+            ),
+        );
+        let quiet = ears.next(10);
+        eprintln!("during their chatter: {:?}", quiet);
+
+        // Alice asks Crawly; Bob adds to it right away
+        ears.clear();
+        people(&mut v, &[ALICE, BOB], ALICE);
+        let asked = Instant::now();
+        speak_into(
+            &mut a,
+            &said_by("Crawly, what's the capital of Australia?", "jessica"),
+        );
+        people(&mut v, &[ALICE, BOB], BOB);
+        speak_into(
+            &mut a,
+            &said_by("And roughly how many people live there?", "liam"),
+        );
+        let answer = ears.next(60);
+        eprintln!("answer after {:?}: {}", asked.elapsed(), answer);
+        let lower = answer.to_lowercase();
+        assert!(lower.contains("canberra"), "{}", answer);
+        assert!(
+            quiet.trim().is_empty() || quiet.len() < 60,
+            "talked during their chatter: {}",
+            quiet
+        );
+
+        // Bob asks to be called back later
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

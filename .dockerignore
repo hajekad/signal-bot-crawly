@@ -1,0 +1,8 @@
+.git
+target
+signal-cli-config
+vendor/*/.git
+vendor/signal-cli/build
+vendor/signal-cli/.gradle
+vendor/signal-call-tunnel/target
+vendor/signal-call-tunnel/signal-call-tunnel/target

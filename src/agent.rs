@@ -135,6 +135,150 @@ pub fn take_delivered() -> Vec<(String, String)> {
     std::mem::take(&mut *DELIVERED.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+thread_local! {
+    /// Who asked, in the answer being made: (number or UUID, name)
+    static REQUESTER: std::cell::RefCell<(String, String)> = Default::default();
+}
+
+/// Who the message being answered is from (for "call me").
+pub fn set_requester(id: &str, name: &str) {
+    REQUESTER.with(|r| *r.borrow_mut() = (id.to_string(), name.to_string()));
+}
+
+/// Whether a chat id is a DM (a number or a UUID) rather than a group.
+fn is_dm_chat(chat: &str) -> bool {
+    chat.starts_with('+') || (chat.len() == 36 && chat.chars().filter(|c| *c == '-').count() == 4)
+}
+
+/// The schedule_call tool: who, when, why.
+fn schedule_call(chat: &str, args: &Value) -> String {
+    use crate::call::{Planned, Target};
+    let purpose = args["purpose"].as_str().unwrap_or("").trim().to_string();
+    if purpose.is_empty() {
+        return "No call scheduled: say what the call is for (purpose).".to_string();
+    }
+    let now = crate::scheduler::now_timestamp();
+    let due = if let Some(minutes) = args["in_minutes"].as_f64().filter(|m| *m >= 0.0) {
+        now + (minutes * 60.0).round() as u64
+    } else if let Some(at) = args["at"].as_str() {
+        match crate::scheduler::parse_local(at, now) {
+            Some(t) => t,
+            None => {
+                return format!(
+                "No call scheduled: couldn't read the time \"{}\" (use HH:MM or YYYY-MM-DD HH:MM, \
+                     in the future).",
+                at
+            )
+            }
+        }
+    } else {
+        return "No call scheduled: give a time (at) or in_minutes.".to_string();
+    };
+    if due > now + 14 * 86400 {
+        return "No call scheduled: that's more than two weeks away.".to_string();
+    }
+    let (asker_id, asker_name) = REQUESTER.with(|r| r.borrow().clone());
+    let asker_id = if is_dm_chat(chat) {
+        chat.to_string()
+    } else {
+        asker_id
+    };
+    let asker_name = if asker_name.is_empty() {
+        "someone".to_string()
+    } else {
+        asker_name
+    };
+    let who = args["who"]
+        .as_str()
+        .unwrap_or("me")
+        .trim()
+        .trim_start_matches('@');
+    let lower = who.to_lowercase();
+    let group_words = [
+        "this group",
+        "the group",
+        "group",
+        "us",
+        "everyone",
+        "all",
+        "everybody",
+        "skupina",
+        "skupinu",
+        "tuhle skupinu",
+        "nás",
+        "nas",
+        "všechny",
+        "vsechny",
+    ];
+    let me_words = ["me", "myself", "", "mě", "me.", "mne", "mně"];
+    let target =
+        if me_words.contains(&lower.as_str()) {
+            if asker_id.is_empty() {
+                return "No call scheduled: I don't know who's asking.".to_string();
+            }
+            Target::Person {
+                id: asker_id.clone(),
+                name: asker_name.clone(),
+            }
+        } else if group_words.contains(&lower.as_str()) {
+            if is_dm_chat(chat) {
+                return "No call scheduled: this is a direct chat, not a group; ask in the group."
+                    .to_string();
+            }
+            let name = signal::list_groups()
+                .ok()
+                .and_then(|g| g.into_iter().find(|g| g.id == chat).map(|g| g.name))
+                .unwrap_or_else(|| "the group".to_string());
+            Target::Group {
+                id: chat.to_string(),
+                name,
+            }
+        } else {
+            let people = crate::call::people(chat);
+            let found = people
+                .iter()
+                .find(|(name, _)| name.to_lowercase() == lower)
+                .or_else(|| {
+                    people.iter().find(|(name, _)| {
+                        name.to_lowercase().contains(&lower) || lower.contains(&name.to_lowercase())
+                    })
+                });
+            match found {
+                Some((name, id)) => Target::Person {
+                    id: id.clone(),
+                    name: name.clone(),
+                },
+                None => {
+                    return format!(
+                    "No call scheduled: I don't know who \"{}\" is in this chat. People here: {}.",
+                    who,
+                    people.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+                )
+                }
+            }
+        };
+    let whom = match &target {
+        Target::Person { id, name } if *id == asker_id => format!("{} (who asked)", name),
+        Target::Person { name, .. } | Target::Group { name, .. } => name.clone(),
+    };
+    crate::call::plan(Planned {
+        due,
+        target,
+        purpose,
+        asked_by: asker_name,
+        report_to: chat.to_string(),
+        tries: 0,
+    });
+    println!("Call scheduled");
+    format!(
+        "Call scheduled: you'll call {} at {} (local time), and start with the purpose. If nobody \
+         answers you try {} times. It's not made yet: say when it will be.",
+        whom,
+        crate::scheduler::local_time(due),
+        3
+    )
+}
+
 /// Note that something was (or wasn't) sent to `chat` after its answer.
 pub fn note_delivered(chat: &str, note: &str) {
     DELIVERED
@@ -211,6 +355,7 @@ enum Route {
     ReadPage,
     GenerateImage,
     GenerateSong,
+    ScheduleCall,
     ViewImage,
     SetProfilePicture,
     LoadSkill,
@@ -366,6 +511,29 @@ fn build() -> Registry {
                 "with_image": {"type": "boolean", "description": "Give the music model the last image in this chat (an album cover, a photo, one you made) to shape the song"}},
                 "required": ["prompt"]}),
             Route::GenerateSong,
+        );
+    }
+    if crate::call::enabled() {
+        let now = crate::scheduler::local_time(crate::scheduler::now_timestamp());
+        reg.add(
+            "schedule_call",
+            &format!(
+                "Call someone on Signal later, with your voice: a wake-up call, a reminder, a \
+                 chat at a set time. You can call the person asking, this group (everyone gets \
+                 a ring), or a member of this group by name. When the time comes you call and \
+                 start right away with the purpose, so write it fully: what to say or do and \
+                 any details (e.g. \"wake them up with a warm, beautiful motivational speech for \
+                 the morning\", \"remind Petr it's his duty to press the button\"). Local time \
+                 (about now): {}.",
+                now
+            ),
+            json!({"type": "object", "properties": {
+                "who": {"type": "string", "description": "\"me\" (the person asking), \"this group\", or a group member's name as written in the chat"},
+                "at": {"type": "string", "description": "Local 24-hour time: \"HH:MM\" for its next occurrence (e.g. \"07:00\" is the nearest 7 am), or \"YYYY-MM-DD HH:MM\""},
+                "in_minutes": {"type": "number", "description": "Or: call in this many minutes"},
+                "purpose": {"type": "string", "description": "What to do on the call, in detail"}},
+                "required": ["who", "purpose"]}),
+            Route::ScheduleCall,
         );
     }
     if !s.vision_model.is_empty() {
@@ -669,6 +837,7 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                     .to_string()
             }
         }
+        Route::ScheduleCall => schedule_call(to, &args),
         Route::ViewImage => match last_image(to) {
             Some((png, request)) => {
                 look(s, &png, &request, args["question"].as_str().unwrap_or(""))
@@ -1549,6 +1718,62 @@ pub fn complete_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_schedule_call_resolves_who_and_when() {
+        use crate::call::Target;
+        let group = "R3JvdXAtc2NoZWR1bGU=";
+        crate::call::note_people(
+            group,
+            &[("Petr Novák".to_string(), "uuid-petr".to_string())],
+        );
+        set_requester("uuid-adam", "Adam");
+        let now = crate::scheduler::now_timestamp();
+        let out = schedule_call(
+            group,
+            &json!({"who": "@Petr", "in_minutes": 10, "purpose": "remind him to press the button"}),
+        );
+        assert!(out.starts_with("Call scheduled"), "{}", out);
+        let out = schedule_call(
+            group,
+            &json!({"who": "me", "at": "21:00", "purpose": "say hi"}),
+        );
+        assert!(out.starts_with("Call scheduled"), "{}", out);
+        let out = schedule_call(
+            "+15550009999",
+            &json!({"who": "me", "in_minutes": 1, "purpose": "wake up"}),
+        );
+        assert!(out.contains("(who asked)"), "{}", out);
+        assert!(schedule_call(
+            group,
+            &json!({"who": "Zdeněk", "in_minutes": 1, "purpose": "x"})
+        )
+        .contains("don't know who"));
+        assert!(schedule_call(
+            "+15550009999",
+            &json!({"who": "this group", "in_minutes": 1, "purpose": "x"})
+        )
+        .contains("not a group"));
+        assert!(schedule_call(
+            group,
+            &json!({"who": "me", "at": "nonsense", "purpose": "x"})
+        )
+        .contains("couldn't read"));
+        assert!(schedule_call(group, &json!({"who": "me", "purpose": "x"})).contains("give a time"));
+        let planned = crate::call::planned_for_tests();
+        let petr = planned
+            .iter()
+            .find(|p| matches!(&p.target, Target::Person { id, .. } if id == "uuid-petr"))
+            .unwrap();
+        assert!((petr.due as i64 - (now + 600) as i64).abs() <= 2);
+        assert_eq!(petr.asked_by, "Adam");
+        assert!(planned
+            .iter()
+            .any(|p| matches!(&p.target, Target::Person { id, .. } if id == "uuid-adam")));
+        assert!(planned
+            .iter()
+            .any(|p| matches!(&p.target, Target::Person { id, .. } if id == "+15550009999")));
+    }
 
     #[test]
     fn test_check_image_only_passes_real_images() {
