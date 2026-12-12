@@ -918,7 +918,21 @@ fn main() {
                                 match n {
                                     0 => format!("Persona off. I'm plain {} again.", config.bot_name),
                                     n => match cards.card(target_id, n) {
-                                        Ok(card) => format!("Now speaking as *{}* (character {}).", card.name, n),
+                                        Ok(card) => {
+                                            // Its voice is picked now, so a call needn't wait
+                                            let (chat, picked, model) = (
+                                                target_id.to_string(),
+                                                card.clone(),
+                                                group_models
+                                                    .get(target_id)
+                                                    .unwrap_or(config.model.as_str())
+                                                    .to_string(),
+                                            );
+                                            std::thread::spawn(move || {
+                                                voice::choose(&chat, None, Some(&picked), &model);
+                                            });
+                                            format!("Now speaking as *{}* (character {}).", card.name, n)
+                                        }
                                         Err(e) => e,
                                     },
                                 }

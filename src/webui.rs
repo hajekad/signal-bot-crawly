@@ -79,6 +79,144 @@ pub fn complete_message(
     allow_calls: bool,
     session: Option<&str>,
 ) -> Result<serde_json::Value, String> {
+    let body = message_body(model, messages, temperature, tools, allow_calls, session);
+    let raw = post_completion(host, port, api_key, &body.to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid chat response ({}): {}", e, truncate(&raw, 200)))?;
+    log_usage(&value["usage"]);
+    let message = value["choices"][0]["message"].clone();
+    if message.is_null() {
+        return Err(format!(
+            "No message in chat response: {}",
+            truncate(&raw, 200)
+        ));
+    }
+    Ok(message)
+}
+
+fn log_usage(usage: &serde_json::Value) {
+    if let Some(prompt) = usage["prompt_tokens"].as_u64() {
+        let cached = usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        println!("Tokens: {} in ({} cached)", prompt, cached);
+    }
+}
+
+/// `complete_message`, streamed: `on_text` gets the answer's text as it's written, so speech
+/// can start on the first sentence. The whole message (tool calls included) comes back.
+#[allow(clippy::too_many_arguments)]
+pub fn complete_message_streaming(
+    host: &str,
+    port: u16,
+    api_key: &str,
+    model: &str,
+    messages: &[serde_json::Value],
+    temperature: Option<f64>,
+    tools: Option<&[serde_json::Value]>,
+    allow_calls: bool,
+    session: Option<&str>,
+    on_text: &dyn Fn(&str),
+) -> Result<serde_json::Value, String> {
+    use std::io::BufRead;
+    let mut body = message_body(model, messages, temperature, tools, allow_calls, session);
+    body["stream"] = serde_json::json!(true);
+    body["stream_options"] = serde_json::json!({"include_usage": true});
+    let resp = crate::mcp::http_agent(std::time::Duration::from_secs(300))
+        .post(&format!("http://{}:{}/api/chat/completions", host, port))
+        .header("Authorization", &format!("Bearer {}", api_key))
+        .header("Content-Type", "application/json")
+        .send(body.to_string())
+        .map_err(|e| format!("Chat failed: {}", e))?;
+    let status = resp.status().as_u16();
+    let mut reader = std::io::BufReader::new(resp.into_body().into_reader());
+    if status != 200 {
+        let mut text = String::new();
+        let _ =
+            std::io::Read::read_to_string(&mut std::io::Read::take(&mut reader, 4096), &mut text);
+        return Err(format!(
+            "Chat failed (HTTP {}): {}",
+            status,
+            truncate(&text, 300)
+        ));
+    }
+    let mut content = String::new();
+    // Tool calls arrive in pieces, by index
+    let mut calls: Vec<serde_json::Value> = Vec::new();
+    let mut line = String::new();
+    // Some providers repeat it on every chunk: the last one counts
+    let mut usage = serde_json::Value::Null;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return Err(format!("Chat stream broke: {}", e)),
+        }
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        if chunk["usage"].is_object() {
+            usage = chunk["usage"].clone();
+        }
+        if let Some(err) = chunk.get("error") {
+            return Err(format!("Chat failed: {}", truncate(&err.to_string(), 300)));
+        }
+        let delta = &chunk["choices"][0]["delta"];
+        if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
+            content.push_str(text);
+            on_text(text);
+        }
+        for part in delta["tool_calls"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            let i = part["index"].as_u64().unwrap_or(calls.len() as u64) as usize;
+            while calls.len() <= i {
+                calls.push(serde_json::json!({"id": "", "type": "function",
+                    "function": {"name": "", "arguments": ""}}));
+            }
+            let call = &mut calls[i];
+            if let Some(id) = part["id"].as_str() {
+                call["id"] = serde_json::json!(id);
+            }
+            for key in ["name", "arguments"] {
+                if let Some(piece) = part["function"][key].as_str() {
+                    let joined =
+                        format!("{}{}", call["function"][key].as_str().unwrap_or(""), piece);
+                    call["function"][key] = serde_json::json!(joined);
+                }
+            }
+        }
+    }
+    log_usage(&usage);
+    let mut message = serde_json::json!({"role": "assistant", "content": content});
+    let calls: Vec<serde_json::Value> = calls
+        .into_iter()
+        .filter(|c| !c["function"]["name"].as_str().unwrap_or("").is_empty())
+        .collect();
+    if !calls.is_empty() {
+        message["tool_calls"] = serde_json::json!(calls);
+    }
+    Ok(message)
+}
+
+fn message_body(
+    model: &str,
+    messages: &[serde_json::Value],
+    temperature: Option<f64>,
+    tools: Option<&[serde_json::Value]>,
+    allow_calls: bool,
+    session: Option<&str>,
+) -> serde_json::Value {
     let messages: Vec<serde_json::Value> = messages
         .iter()
         .map(|m| {
@@ -105,24 +243,7 @@ pub fn complete_message(
         // stay on the provider that holds its prompt cache
         body["sticky_session_id"] = serde_json::json!(session);
     }
-    let raw = post_completion(host, port, api_key, &body.to_string())?;
-    let value: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("Invalid chat response ({}): {}", e, truncate(&raw, 200)))?;
-    let usage = &value["usage"];
-    if let Some(prompt) = usage["prompt_tokens"].as_u64() {
-        let cached = usage["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap_or(0);
-        println!("Tokens: {} in ({} cached)", prompt, cached);
-    }
-    let message = value["choices"][0]["message"].clone();
-    if message.is_null() {
-        return Err(format!(
-            "No message in chat response: {}",
-            truncate(&raw, 200)
-        ));
-    }
-    Ok(message)
+    body
 }
 
 fn post_completion(

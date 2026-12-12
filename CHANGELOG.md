@@ -28,6 +28,10 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
   the Docker image builds both.
 
 ### Changed
+- Calls speak at once: the answer streams from the model and each sentence goes to speech
+  synthesis as soon as it's written; the opening is made while the call rings and plays the
+  moment it's picked up; a persona's voice is picked when the persona is, never holding up a
+  call.
 - Calls on request: one planned call per person or group (asking again replaces it), tried
   twice, `cancel_call` stops them (also one ringing now), "now" means now, and a call made
   for someone else ends with a short report in the chat that asked.

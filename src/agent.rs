@@ -1706,6 +1706,8 @@ pub struct Hooks<'a> {
     pub tweak: &'a dyn Fn(&mut Value),
     /// Runs a tool call itself, given (name, JSON arguments); None leaves it to the registry
     pub run: &'a dyn Fn(&str, &str) -> Option<String>,
+    /// Gets the answer's text as the model writes it (streamed), e.g. to speak it right away
+    pub on_text: Option<&'a dyn Fn(&str)>,
 }
 
 /// A chat completion where the model may call tools first. `to` is the chat that receives
@@ -1720,6 +1722,7 @@ pub fn complete(
         extra_tools: Vec::new(),
         tweak: &|_| {},
         run: &|_, _| None,
+        on_text: None,
     };
     complete_with(model, messages, temperature, to, &hooks)
 }
@@ -1791,19 +1794,33 @@ pub fn complete_with(
     let mut must_answer = false;
     for round in 0..=MAX_ROUNDS {
         let offer = round + 1 < MAX_ROUNDS && !must_answer;
-        let message = webui::complete_message(
-            &s.webui_host,
-            s.webui_port,
-            &s.webui_api_key,
-            model,
-            &convo,
-            temperature,
-            // The tools stay listed even when calls are off: the prompt prefix stays the same,
-            // so the provider's cache still applies to the final answer
-            Some(tools.as_slice()),
-            offer,
-            Some(&session),
-        )?;
+        // The tools stay listed even when calls are off: the prompt prefix stays the same,
+        // so the provider's cache still applies to the final answer
+        let message = match hooks.on_text {
+            Some(on_text) => webui::complete_message_streaming(
+                &s.webui_host,
+                s.webui_port,
+                &s.webui_api_key,
+                model,
+                &convo,
+                temperature,
+                Some(tools.as_slice()),
+                offer,
+                Some(&session),
+                on_text,
+            )?,
+            None => webui::complete_message(
+                &s.webui_host,
+                s.webui_port,
+                &s.webui_api_key,
+                model,
+                &convo,
+                temperature,
+                Some(tools.as_slice()),
+                offer,
+                Some(&session),
+            )?,
+        };
         let calls = message["tool_calls"]
             .as_array()
             .cloned()

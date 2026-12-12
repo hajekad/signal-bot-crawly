@@ -128,7 +128,7 @@ or draws by itself.
   stays silent through chatter not meant for it and speaks when someone addresses it (by
   name, or a follow-up to its last answer). Whatever is said while it's still thinking joins
   its context (the conversation only grows, so the model's cache keeps it fast) and it
-  answers everything together; if it finishes before anyone speaks again, it speaks at once.
+  answers everything together; if it finishes before anyone speaks again, it speaks at once. Answers are spoken as they're written, sentence by sentence, and the opening of a call is ready before it's picked up.
   When someone talks over it, it stops, and remembers how far it got.
 - **Calls on request**: "call me in 10 minutes", "call this group in an hour", "wake me up at
   7 with a motivational speech", "call @Petr at 9 pm and remind him to press the button".

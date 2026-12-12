@@ -335,12 +335,15 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                     }
                 }
                 // Over, or accepted but never connected
-                if current.as_ref().is_some_and(|c| match &c.call {
-                    Some(call) => call.stopped(),
-                    None => c.accepted.elapsed() > Duration::from_secs(90),
+                let never_connected = |c: &Ringing| {
+                    c.accepted.elapsed() > Duration::from_secs(90)
+                        && !c.call.as_ref().is_some_and(|call| call.is_connected())
+                };
+                if current.as_ref().is_some_and(|c| {
+                    c.call.as_ref().is_some_and(|call| call.stopped()) || never_connected(c)
                 }) {
                     if let Some(c) = current.take() {
-                        if c.call.is_none() {
+                        if never_connected(&c) {
                             let _ = rpc.call("hangupCall", json!({ "callId": c.id }));
                         }
                         c.finish();
@@ -377,16 +380,21 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                                         id.clone()
                                     }
                                 };
+                                let kind = Kind {
+                                    group: matches!(planned.target, Target::Group { .. }),
+                                    planned: Some(planned),
+                                };
+                                // The opening is made while it rings
+                                let call = socket
+                                    .as_deref()
+                                    .map(|p| Call::begin(s.clone(), id, &chat, p, kind.clone()));
                                 current = Some(Ringing {
                                     id,
                                     chat,
                                     socket,
-                                    call: None,
+                                    call,
                                     accepted: Instant::now(),
-                                    kind: Kind {
-                                        group: matches!(planned.target, Target::Group { .. }),
-                                        planned: Some(planned),
-                                    },
+                                    kind,
                                 });
                             }
                             Err(e) => {
@@ -445,16 +453,21 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                             .and_then(|d| d.strip_prefix("unix:"))
                             .map(str::to_string)
                             .or(socket);
+                        let kind = Kind {
+                            group: group.is_some(),
+                            planned: None,
+                        };
+                        // The greeting is made while the call connects
+                        let call = socket
+                            .as_deref()
+                            .map(|p| Call::begin(s.clone(), id, &chat, p, kind.clone()));
                         current = Some(Ringing {
                             id,
                             chat,
                             socket,
-                            call: None,
+                            call,
                             accepted: Instant::now(),
-                            kind: Kind {
-                                group: group.is_some(),
-                                planned: None,
-                            },
+                            kind,
                         });
                     }
                     Err(e) => eprintln!("Accepting a call failed: {}", signal::redact_ids(&e)),
@@ -464,7 +477,11 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                 let Some(c) = current.as_mut().filter(|c| c.id == id) else {
                     continue;
                 };
-                if c.call.is_some() {
+                if let Some(call) = &c.call {
+                    if !call.is_connected() {
+                        println!("Call connected");
+                        call.connect_media();
+                    }
                     continue;
                 }
                 let Some(path) = c.socket.clone().or(socket) else {
@@ -475,7 +492,9 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                     continue;
                 };
                 println!("Call connected");
-                c.call = Some(Call::begin(s.clone(), id, &c.chat, &path, c.kind.clone()));
+                let call = Call::begin(s.clone(), id, &c.chat, &path, c.kind.clone());
+                call.connect_media();
+                c.call = Some(call);
             }
             "ENDED" => {
                 if let Some(c) = current.take() {
@@ -507,6 +526,138 @@ enum Input {
         respond: bool,
         then_play: Option<Vec<u8>>,
     },
+}
+
+/// Speaks an answer while the model is still writing it: each finished sentence goes to
+/// speech synthesis right away, in order, on its own thread.
+struct Voicer {
+    call: Arc<Call>,
+    persona: Option<tavern::Card>,
+    force: bool,
+    state: Mutex<VoicerState>,
+}
+
+#[derive(Default)]
+struct VoicerState {
+    buf: String,
+    /// Newer words overtook the answer before it started: it isn't spoken as it's written
+    held: bool,
+    first: bool,
+    tx: Option<mpsc::Sender<String>>,
+    worker: Option<thread::JoinHandle<bool>>,
+}
+
+impl Voicer {
+    fn new(call: Arc<Call>, persona: Option<tavern::Card>, force: bool) -> Voicer {
+        Voicer {
+            call,
+            persona,
+            force,
+            state: Mutex::new(VoicerState {
+                first: true,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn take(&self, piece: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.held {
+            return;
+        }
+        st.buf.push_str(piece);
+        while let Some(sentence) = next_sentence(&mut st.buf) {
+            if st.tx.is_none() && !self.force && self.call.must_redo() {
+                st.held = true;
+                return;
+            }
+            self.send(&mut st, &sentence);
+        }
+    }
+
+    fn send(&self, st: &mut VoicerState, sentence: &str) {
+        let sentence = match (&self.persona, st.first) {
+            (Some(card), true) => card.clean_reply(sentence),
+            _ => sentence.to_string(),
+        };
+        let (spoken, _) = voice::speakable(&sentence, self.persona.is_some());
+        if spoken.is_empty() {
+            return;
+        }
+        st.first = false;
+        if st.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<String>();
+            let call = self.call.clone();
+            st.worker = Some(thread::spawn(move || {
+                call.speaker.start();
+                for sentence in rx {
+                    if call.stopped() || call.speaker.cut.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let voice = *call.voice.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = voice::speak(&sentence, voice, |pcm| {
+                        call.speaker.push(pcm) && !call.stopped()
+                    }) {
+                        if !call.speaker.cut.load(Ordering::SeqCst) {
+                            eprintln!("Speaking failed: {}", e);
+                        }
+                        return false;
+                    }
+                }
+                !call.speaker.interrupted.load(Ordering::SeqCst)
+            }));
+            st.tx = Some(tx);
+        }
+        if let Some(tx) = &st.tx {
+            let _ = tx.send(spoken);
+        }
+    }
+
+    /// The answer is written: the rest goes out. Some(all of it was made) if it was spoken.
+    fn finish(&self) -> Option<bool> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.tx.as_ref()?;
+        let rest = std::mem::take(&mut st.buf);
+        if !rest.trim().is_empty() {
+            self.send(&mut st, &rest);
+        }
+        st.tx = None;
+        let worker = st.worker.take()?;
+        drop(st);
+        Some(worker.join().unwrap_or(false))
+    }
+}
+
+/// The first whole sentence at the start of `buf` (taken out of it), once one is complete: it
+/// ends in . ! ? or … before a space, or at a line break. Never inside an *action* or a
+/// [bracket].
+fn next_sentence(buf: &mut String) -> Option<String> {
+    let mut stars = 0;
+    let mut brackets = 0i32;
+    let mut prev: Option<char> = None;
+    for (i, c) in buf.char_indices() {
+        match c {
+            '*' => stars += 1,
+            '[' | '(' => brackets += 1,
+            ']' | ')' => brackets -= 1,
+            _ => {}
+        }
+        let closed = stars % 2 == 0 && brackets <= 0;
+        let end = match (prev, c) {
+            (_, '\n') => Some(i),
+            (Some('.' | '!' | '?' | '…'), w) if w.is_whitespace() => Some(i),
+            _ => None,
+        };
+        if let Some(at) = end.filter(|_| closed) {
+            let sentence = buf[..at].trim().to_string();
+            if sentence.chars().filter(|c| c.is_alphanumeric()).count() >= 2 {
+                buf.replace_range(..at, "");
+                return Some(sentence);
+            }
+        }
+        prev = Some(c);
+    }
+    None
 }
 
 /// Audio waiting to go into the call.
@@ -619,6 +770,9 @@ struct Call {
     camera_of: Mutex<Option<String>>,
     /// Someone was in the call with Crawly (a placed call was taken)
     reached: AtomicBool,
+    /// The call's media is up. Before that (while it rings) the opening is already made and
+    /// waits, so it plays the moment they pick up.
+    connected: AtomicBool,
     /// Names by UUID or number
     names: HashMap<String, String>,
     /// Utterances waiting for speech recognition, with who and when
@@ -646,7 +800,8 @@ impl Call {
             present: Mutex::new(Vec::new()),
             last_speaker: Mutex::new(None),
             camera_of: Mutex::new(None),
-            reached: AtomicBool::new(!kind.group),
+            reached: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
             names,
             stt: Mutex::new(None),
             last_reply: Mutex::new(None),
@@ -697,6 +852,18 @@ impl Call {
 
     fn stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// They picked up (or the group call is joined).
+    fn connect_media(&self) {
+        self.connected.store(true, Ordering::SeqCst);
+        if !self.group {
+            self.reached.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
     }
 
     fn stop(&self) {
@@ -775,6 +942,17 @@ impl Call {
                     _ => {}
                 }
                 self.hearing.store(vad.speaking(), Ordering::SeqCst);
+            }
+            // Nothing plays before they pick up: it waits in the queue
+            if !self.is_connected() {
+                next += tick;
+                let now = Instant::now();
+                if next > now {
+                    thread::sleep(next - now);
+                } else {
+                    next = now;
+                }
+                continue;
             }
             // A few windows of lead when speech starts, so jitter doesn't cause gaps
             let speaking = self.speaker.busy();
@@ -1032,8 +1210,20 @@ impl Call {
                     persona.as_ref().map(|c| c.name.as_str()),
                 ))
                 .map(str::to_string);
-        *self.voice.lock().unwrap_or_else(|e| e.into_inner()) =
-            voice::choose(&self.chat, chosen.as_deref(), persona.as_ref(), &model);
+        // Picking a persona's voice asks the model once; the call never waits long for it
+        let (tx, rx) = mpsc::channel();
+        let (chat, card, picker) = (self.chat.clone(), persona.clone(), model.clone());
+        thread::spawn(move || {
+            let _ = tx.send(voice::choose(
+                &chat,
+                chosen.as_deref(),
+                card.as_ref(),
+                &picker,
+            ));
+        });
+        *self.voice.lock().unwrap_or_else(|e| e.into_inner()) = rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or_else(|_| voice::default_voice());
         let (name, prior) = if self.group {
             ("everyone".to_string(), Vec::new())
         } else {
@@ -1067,19 +1257,20 @@ impl Call {
                 let user_turn = pending.join("\n");
                 pending.clear();
                 turns.push(ChatMessage::new("user", &user_turn));
-                match self.answer(&model, persona.as_ref(), &name, &prior, &turns) {
-                    // What came in meanwhile changes the answer: answer everything together
-                    // Newer words came in before the answer was out: take them in too and
-                    // answer again (the context up to here is cached). Someone who spoke to
-                    // Crawly gets their answer after at most two such catch-ups.
-                    Ok(_) if self.must_redo() && !(addressed && overtaken >= 2) => {
+                let force = addressed && overtaken >= 2;
+                match self.answer(&model, persona.as_ref(), &name, &prior, &turns, force) {
+                    // Newer words came in before the answer was out (and before any of it was
+                    // spoken): take them in too and answer again (the context up to here is
+                    // cached). Someone who spoke to Crawly gets their answer after at most two
+                    // such catch-ups.
+                    Ok((_, None)) if self.must_redo() && !force => {
                         turns.pop();
                         pending.push(user_turn);
                         heard_in_turn |= answering_words;
                         addressed_in_turn |= addressed;
                         overtaken += 1;
                     }
-                    Ok(reply) => {
+                    Ok((reply, streamed)) => {
                         overtaken = 0;
                         turns.push(ChatMessage::new("assistant", &reply));
                         let (spoken, links) = voice::speakable(&reply, persona.is_some());
@@ -1103,7 +1294,13 @@ impl Call {
                             *self.last_reply.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some((Instant::now(), whom));
                         }
-                        self.say(&spoken);
+                        match streamed {
+                            Some(made) => {
+                                *self.said.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some((spoken.clone(), made));
+                            }
+                            None => self.say(&spoken),
+                        }
                         for song in play_after.drain(..) {
                             self.wait_quiet();
                             self.speaker.start();
@@ -1254,7 +1451,8 @@ impl Call {
             .unwrap_or_else(|e| e.into_inner())
             .join("\n");
         let _ = self.show(None);
-        if transcript.is_empty() {
+        // Never picked up: what was made ahead was never heard
+        if transcript.is_empty() || !self.is_connected() {
             return;
         }
         if let Some(p) = self.planned.as_ref().filter(|p| p.report_to != self.chat) {
@@ -1387,7 +1585,9 @@ impl Call {
         *self.said.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.to_string(), made));
     }
 
-    /// The model's next words, in the persona when there is one.
+    /// The model's next words, in the persona when there is one. They're spoken as they're
+    /// written, a sentence at a time, unless newer words overtake them before the first
+    /// sentence (`force`: speak anyway). With them spoken, `Some(all made)` comes back too.
     fn answer(
         self: &Arc<Self>,
         model: &str,
@@ -1395,7 +1595,8 @@ impl Call {
         name: &str,
         prior: &[ChatMessage],
         turns: &[ChatMessage],
-    ) -> Result<String, String> {
+        force: bool,
+    ) -> Result<(String, Option<bool>), String> {
         let history: Vec<ChatMessage> = prior.iter().chain(turns.iter()).cloned().collect();
         let me = self.settings.bot_name.clone();
         let rules = if self.group {
@@ -1436,16 +1637,24 @@ impl Call {
             .join("\n");
         let call = self.clone();
         let run = move |name: &str, args: &str| call.tool(name, args, &context);
+        let voicer = Voicer::new(self.clone(), persona.cloned(), force);
+        let on_text = |piece: &str| voicer.take(piece);
         let hooks = agent::Hooks {
             extra_tools: call_tools(),
             tweak: &add_chat_note,
             run: &run,
+            on_text: Some(&on_text),
         };
-        let reply = agent::complete_with(model, &messages, None, &self.chat, &hooks)?;
-        Ok(match persona {
-            Some(card) => card.clean_reply(&reply),
-            None => reply,
-        })
+        let reply = agent::complete_with(model, &messages, None, &self.chat, &hooks);
+        let spoken = voicer.finish();
+        let reply = reply?;
+        Ok((
+            match persona {
+                Some(card) => card.clean_reply(&reply),
+                None => reply,
+            },
+            spoken,
+        ))
     }
 
     /// Call-only tools, and the slow ones moved to the background. None: run it normally.
@@ -1893,6 +2102,24 @@ fn camera_picture(image: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_next_sentence() {
+        let mut buf = "Hello there. How are".to_string();
+        assert_eq!(next_sentence(&mut buf).as_deref(), Some("Hello there."));
+        assert_eq!(next_sentence(&mut buf), None);
+        buf.push_str(" you? ");
+        assert_eq!(next_sentence(&mut buf).as_deref(), Some("How are you?"));
+        // Not inside an action or brackets, and not at 3.5
+        let mut buf = "*leans in. smiles* It costs 3.5 euros. [react 😂] ok\nnext".to_string();
+        assert_eq!(
+            next_sentence(&mut buf).as_deref(),
+            Some("*leans in. smiles* It costs 3.5 euros.")
+        );
+        assert_eq!(next_sentence(&mut buf).as_deref(), Some("[react 😂] ok"));
+        assert_eq!(next_sentence(&mut buf), None);
+        assert_eq!(buf.trim(), "next");
+    }
 
     fn tone(windows: usize, amp: f32) -> Vec<u8> {
         (0..windows * WINDOW / 2)
