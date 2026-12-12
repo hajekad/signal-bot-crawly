@@ -773,6 +773,8 @@ struct Call {
     /// The call's media is up. Before that (while it rings) the opening is already made and
     /// waits, so it plays the moment they pick up.
     connected: AtomicBool,
+    /// The tunnel's audio socket
+    socket: Mutex<Option<String>>,
     /// Names by UUID or number
     names: HashMap<String, String>,
     /// Utterances waiting for speech recognition, with who and when
@@ -802,6 +804,7 @@ impl Call {
             camera_of: Mutex::new(None),
             reached: AtomicBool::new(false),
             connected: AtomicBool::new(false),
+            socket: Mutex::new(None),
             names,
             stt: Mutex::new(None),
             last_reply: Mutex::new(None),
@@ -839,12 +842,7 @@ impl Call {
                 }
             }
         });
-        let audio_path = socket.to_string();
-        let c = call.clone();
-        thread::spawn(move || c.run_audio(&audio_path));
-        let video_path = format!("{}.video", socket);
-        let c = call.clone();
-        thread::spawn(move || c.run_video(&video_path));
+        *call.socket.lock().unwrap_or_else(|e| e.into_inner()) = Some(socket.to_string());
         let c = call.clone();
         thread::spawn(move || c.converse());
         call
@@ -854,12 +852,29 @@ impl Call {
         self.stopped.load(Ordering::SeqCst)
     }
 
-    /// They picked up (or the group call is joined).
-    fn connect_media(&self) {
-        self.connected.store(true, Ordering::SeqCst);
+    /// They picked up (or the group call is joined): the tunnel's audio and video sockets are
+    /// only touched from now on.
+    fn connect_media(self: &Arc<Self>) {
+        if self.connected.swap(true, Ordering::SeqCst) {
+            return;
+        }
         if !self.group {
             self.reached.store(true, Ordering::SeqCst);
         }
+        let Some(socket) = self
+            .socket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        let audio_path = socket.clone();
+        let c = self.clone();
+        thread::spawn(move || c.run_audio(&audio_path));
+        let video_path = format!("{}.video", socket);
+        let c = self.clone();
+        thread::spawn(move || c.run_video(&video_path));
     }
 
     fn is_connected(&self) -> bool {
@@ -942,17 +957,6 @@ impl Call {
                     _ => {}
                 }
                 self.hearing.store(vad.speaking(), Ordering::SeqCst);
-            }
-            // Nothing plays before they pick up: it waits in the queue
-            if !self.is_connected() {
-                next += tick;
-                let now = Instant::now();
-                if next > now {
-                    thread::sleep(next - now);
-                } else {
-                    next = now;
-                }
-                continue;
             }
             // A few windows of lead when speech starts, so jitter doesn't cause gaps
             let speaking = self.speaker.busy();
@@ -1880,15 +1884,18 @@ fn add_chat_note(tool: &mut Value) {
 
 /// The tunnel's socket, once it's there (it may take a moment).
 fn connect(path: &str, call: &Call) -> Option<UnixStream> {
+    let mut last = None;
     for _ in 0..100 {
         if call.stopped() {
             return None;
         }
-        if let Ok(s) = UnixStream::connect(path) {
-            return Some(s);
+        match UnixStream::connect(path) {
+            Ok(s) => return Some(s),
+            Err(e) => last = Some(e.kind()),
         }
         thread::sleep(Duration::from_millis(100));
     }
+    eprintln!("Call socket: {:?}", last);
     None
 }
 
