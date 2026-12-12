@@ -4,7 +4,7 @@ FROM rust:1.91.1-bookworm AS tunnel
 ARG TUNNEL_REPO=https://github.com/hara-seihun/signal-call-tunnel
 ARG TUNNEL_COMMIT=6fe3298844dd04166f513568ab24577594999ab6
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git python3 \
+    && apt-get install -y --no-install-recommends git python3 cmake protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 RUN git init -q . \
