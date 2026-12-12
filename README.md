@@ -133,7 +133,7 @@ or draws by itself.
 - **Calls on request**: "call me in 10 minutes", "call this group in an hour", "wake me up at
   7 with a motivational speech", "call @Petr at 9 pm and remind him to press the button".
   Crawly calls the person asking, the group (everyone gets a ring) or a member by name, and
-  opens with the purpose. Unanswered calls are tried 3 times, then the chat is told. Times
+  opens with the purpose. Unanswered calls are tried twice, then the chat is told; asking again replaces the planned call, "stop calling" calls it off, and a call made for someone else ends with a short report in the chat that asked (the person called is told). Times
   are local (`LOCAL_UTC_OFFSET`, Central European by default, with EU summer time). Planned
   calls are kept in memory only, so a restart drops them.
 - **What calls need**: Crawly's forks of signal-cli and signal-call-tunnel, in `vendor/` as

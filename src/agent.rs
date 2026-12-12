@@ -182,17 +182,9 @@ fn schedule_call(chat: &str, args: &Value) -> String {
         Ok(t) => t,
         Err(e) => return format!("No call scheduled: {}", e),
     };
-    // Nobody gets flooded with calls
-    let planned = crate::call::planned();
-    let target_id = match &target {
-        Target::Person { id, .. } | Target::Group { id, .. } => id.clone(),
-    };
-    let for_target = planned
-        .iter()
-        .filter(|p| matches!(&p.target, Target::Person { id, .. } | Target::Group { id, .. } if *id == target_id))
-        .count();
-    if for_target >= 3 || planned.len() >= 20 {
-        return "No call scheduled: there are already enough calls planned for them.".to_string();
+    // A new call replaces the one planned for them; only the total is capped
+    if crate::call::planned().len() >= 20 {
+        return "No call scheduled: there are already too many calls planned.".to_string();
     }
     let whom = match &target {
         Target::Person { id, name } if *id == asker_id => format!("{} (who asked)", name),
@@ -207,13 +199,41 @@ fn schedule_call(chat: &str, args: &Value) -> String {
         tries: 0,
     });
     println!("Call scheduled");
+    let when = if due <= now + 30 {
+        "right now".to_string()
+    } else {
+        format!("at {} (local time)", crate::scheduler::local_time(due))
+    };
     format!(
-        "Call scheduled: you'll call {} at {} (local time), and start with the purpose. If nobody \
-         answers you try {} times. It's not made yet: say when it will be.",
+        "Call scheduled: you'll call {} {}, and start with the purpose. If nobody answers you \
+         try {} times in all, then tell this chat. It replaces any call planned for them before. \
+         It's not made yet: say when it will be, nothing more.",
         whom,
-        crate::scheduler::local_time(due),
-        3
+        when,
+        crate::call::CALL_TRIES
     )
+}
+
+/// Call off calls asked for in this chat: to whom, or all of them.
+fn cancel_call(chat: &str, args: &Value) -> String {
+    let who = args["who"].as_str().unwrap_or("").trim();
+    let target = if who.is_empty()
+        || ["all", "everyone", "všechny", "vsechny"].contains(&who.to_lowercase().as_str())
+    {
+        None
+    } else {
+        match resolve_who(chat, who) {
+            Ok(t) => Some(t.id().to_string()),
+            Err(e) => return format!("Nothing called off: {}", e),
+        }
+    };
+    let names = crate::call::cancel(chat, target.as_deref());
+    if names.is_empty() {
+        "There were no calls planned from this chat.".to_string()
+    } else {
+        println!("Planned calls called off");
+        format!("Called off: no more calls to {}.", names.join(", "))
+    }
 }
 
 /// Who is asking in `chat`: (number or UUID, name).
@@ -385,6 +405,7 @@ enum Route {
     GenerateImage,
     GenerateSong,
     ScheduleCall,
+    CancelCall,
     ViewImage,
     SetProfilePicture,
     LoadSkill,
@@ -559,10 +580,18 @@ fn build() -> Registry {
             json!({"type": "object", "properties": {
                 "who": {"type": "string", "description": "\"me\" (the person asking), \"this group\", or a group member's name as written in the chat"},
                 "at": {"type": "string", "description": "Local 24-hour time: \"HH:MM\" for its next occurrence (e.g. \"07:00\" is the nearest 7 am), or \"YYYY-MM-DD HH:MM\""},
-                "in_minutes": {"type": "number", "description": "Or: call in this many minutes"},
+                "in_minutes": {"type": "number", "description": "Or: call in this many minutes; 0 when they want it now"},
                 "purpose": {"type": "string", "description": "What to do on the call, in detail"}},
                 "required": ["who", "purpose"]}),
             Route::ScheduleCall,
+        );
+        reg.add(
+            "cancel_call",
+            "Call off planned calls asked for in this chat, and stop one that's ringing now, \
+             when someone says to stop calling or not to call.",
+            json!({"type": "object", "properties": {
+                "who": {"type": "string", "description": "Whose call to call off (\"me\", \"this group\", a member's name); empty for all"}}}),
+            Route::CancelCall,
         );
     }
     if !s.vision_model.is_empty() {
@@ -877,6 +906,7 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
             }
         }
         Route::ScheduleCall => schedule_call(to, &args),
+        Route::CancelCall => cancel_call(to, &args),
         Route::ViewImage => match last_image(to) {
             Some((png, request)) => {
                 look(s, &png, &request, args["question"].as_str().unwrap_or(""))
@@ -1871,6 +1901,23 @@ mod tests {
         assert!(planned
             .iter()
             .any(|p| matches!(&p.target, Target::Person { id, .. } if id == "+15550009999")));
+        // Asking again replaces Petr's call, and "stop calling" calls them all off
+        schedule_call(
+            group,
+            &json!({"who": "Petr", "in_minutes": 30, "purpose": "again"}),
+        );
+        let petr: Vec<_> = crate::call::planned()
+            .into_iter()
+            .filter(|p| p.target.id() == "uuid-petr")
+            .collect();
+        assert_eq!(petr.len(), 1);
+        assert_eq!(petr[0].purpose, "again");
+        assert!(cancel_call(group, &json!({"who": "Petr"})).contains("Petr"));
+        assert!(!crate::call::planned()
+            .iter()
+            .any(|p| p.target.id() == "uuid-petr"));
+        assert!(cancel_call(group, &json!({})).contains("Adam"));
+        assert!(!crate::call::planned().iter().any(|p| p.report_to == group));
     }
 
     #[test]

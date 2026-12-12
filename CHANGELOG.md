@@ -18,7 +18,7 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
 
 - Calls: group calls (joins when one rings or starts in its groups), 1:1 video calls, and
   calls on request (`schedule_call`: "call me in 10 minutes", "wake me up at 7", "call @Petr
-  at 9 pm", "call this group in an hour"), tried 3 times.
+  at 9 pm", "call this group in an hour"), tried twice.
 - Turn-taking for group calls: every utterance is transcribed beside the conversation and
   processed as it arrives, labelled with speaker and time; Crawly stays silent through
   chatter, answers when addressed, folds in what's said while it thinks, and keeps how far it
@@ -28,6 +28,9 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
   the Docker image builds both.
 
 ### Changed
+- Calls on request: one planned call per person or group (asking again replaces it), tried
+  twice, `cancel_call` stops them (also one ringing now), "now" means now, and a call made
+  for someone else ends with a short report in the chat that asked.
 - The bot's name is the one on its Signal profile (`BOT_NAME` only if that has none); with a
   persona, the persona's name. Being called by name in stay mode and group calls follows it.
 - `TTS_VOICE` names a voice from the list (default `jessica`); `TTS_MODEL` is gone.

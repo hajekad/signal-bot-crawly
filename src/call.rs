@@ -43,7 +43,7 @@ const SECOND: usize = 96_000;
 /// After answering someone in a group call, their next words are for Crawly this long.
 const FOLLOW_UP: Duration = Duration::from_secs(25);
 /// A placed call nobody picks up is tried this often, this far apart.
-const CALL_TRIES: u32 = 3;
+pub const CALL_TRIES: u32 = 2;
 const RETRY_AFTER: u64 = 120;
 /// Background tasks at once per call.
 const MAX_JOBS: usize = 4;
@@ -116,11 +116,73 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
 }
 
-/// Place a call later.
+impl Target {
+    pub fn id(&self) -> &str {
+        match self {
+            Target::Person { id, .. } | Target::Group { id, .. } => id,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Target::Person { name, .. } | Target::Group { name, .. } => name,
+        }
+    }
+}
+
+/// Targets whose calls were called off, so a call ringing right now stops too.
+static CANCELLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Place a call later. One planned call per person or group: a new one replaces the old.
 pub fn plan(call: Planned) {
     let mut planned = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
+    planned.retain(|p| p.target.id() != call.target.id());
+    CANCELLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|id| id != call.target.id());
     planned.push(call);
     planned.sort_by_key(|p| p.due);
+}
+
+/// Call off the calls asked for in `chat` (to `target` only, if given), including one that's
+/// ringing now. Returns the names of whom they'd have called.
+pub fn cancel(chat: &str, target: Option<&str>) -> Vec<String> {
+    let mut planned = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut names = Vec::new();
+    let mut cancelled = CANCELLED.lock().unwrap_or_else(|e| e.into_inner());
+    planned.retain(|p| {
+        let hit = p.report_to == chat && target.is_none_or(|t| t == p.target.id());
+        if hit {
+            names.push(p.target.name().to_string());
+            cancelled.push(p.target.id().to_string());
+        }
+        !hit
+    });
+    let ringing = RINGING_NOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some((report_to, id, name)) = ringing {
+        if report_to == chat && target.is_none_or(|t| t == id) {
+            cancelled.push(id);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// The planned call ringing right now: (chat it was asked in, target id, target name).
+static RINGING_NOW: Mutex<Option<(String, String, String)>> = Mutex::new(None);
+
+fn is_cancelled(target: &str) -> bool {
+    CANCELLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|id| id == target)
 }
 
 /// The calls waiting to be placed.
@@ -136,6 +198,9 @@ fn take_due(now: u64) -> Option<Planned> {
 
 /// Nobody took the call: try again later, or tell the chat it was asked in.
 fn not_reached(mut call: Planned) {
+    if is_cancelled(call.target.id()) {
+        return;
+    }
     call.tries += 1;
     if call.tries < CALL_TRIES {
         println!("Planned call not answered, trying again later");
@@ -225,6 +290,7 @@ impl Ringing {
             call.stop();
         }
         if let Some(planned) = self.kind.planned {
+            *RINGING_NOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
             if !self.call.is_some_and(|c| c.reached.load(Ordering::SeqCst)) {
                 not_reached(planned);
             }
@@ -255,6 +321,19 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
         let n = match rpc.next_event()? {
             rpc::Event::Notification(n) => n,
             rpc::Event::Idle => {
+                // A planned call that was called off stops ringing (or talking)
+                if let Some(c) = current.as_ref() {
+                    if c.kind
+                        .planned
+                        .as_ref()
+                        .is_some_and(|p| is_cancelled(p.target.id()))
+                    {
+                        let _ = rpc.call("hangupCall", json!({ "callId": c.id }));
+                        if let Some(call) = &c.call {
+                            call.stop();
+                        }
+                    }
+                }
                 // Over, or accepted but never connected
                 if current.as_ref().is_some_and(|c| match &c.call {
                     Some(call) => call.stopped(),
@@ -288,6 +367,11 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                         match place(&mut rpc, &planned) {
                             Ok((id, socket)) => {
                                 println!("Placing a planned call");
+                                *RINGING_NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                                    planned.report_to.clone(),
+                                    planned.target.id().to_string(),
+                                    planned.target.name().to_string(),
+                                ));
                                 let chat = match &planned.target {
                                     Target::Person { id, .. } | Target::Group { id, .. } => {
                                         id.clone()
@@ -1107,8 +1191,18 @@ impl Call {
         match &self.planned {
             Some(p) => format!(
                 "[You placed this call because {} asked you to, for this: {}. They're on the line \
-                 now.{} Start with it right away.]",
-                p.asked_by, p.purpose, people
+                 now.{} Start with it right away.{}]",
+                p.asked_by,
+                p.purpose,
+                people,
+                if p.report_to != self.chat {
+                    format!(
+                        " Tell them early on that {} gets a short report of the call.",
+                        p.asked_by
+                    )
+                } else {
+                    String::new()
+                }
             ),
             None if self.group => format!(
                 "[You just joined the group's call.{} Greet everyone very briefly.]",
@@ -1160,11 +1254,55 @@ impl Call {
             .unwrap_or_else(|e| e.into_inner())
             .join("\n");
         let _ = self.show(None);
-        if !transcript.is_empty() {
-            FINISHED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((self.chat.clone(), transcript));
+        if transcript.is_empty() {
+            return;
+        }
+        if let Some(p) = self.planned.as_ref().filter(|p| p.report_to != self.chat) {
+            self.report(p, &transcript);
+        }
+        FINISHED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((self.chat.clone(), transcript));
+    }
+
+    /// A call someone asked for in another chat: a short report goes there.
+    fn report(&self, p: &Planned, transcript: &str) {
+        let ask = format!(
+            "You are {}. In a Signal chat, {} asked you to call {} for this: {}. Below is the \
+             call's transcript. Write a short report for that chat (2 to 4 sentences, in the \
+             language they asked in): whether you reached them, what was said, and the outcome. \
+             Only what happened in the call; no numbers or other private details beyond it.",
+            self.settings.bot_name,
+            p.asked_by,
+            p.target.name(),
+            p.purpose
+        );
+        let messages = [
+            ChatMessage::new("system", &ask),
+            ChatMessage::new("user", transcript),
+        ];
+        match agent::complete_plain(&self.settings.model, &messages, None) {
+            Ok(text) if !text.trim().is_empty() => {
+                let _ = signal::send_message(&p.report_to, text.trim());
+                agent::note_delivered(
+                    &p.report_to,
+                    &format!(
+                        "(Your report on the call with {}: {})",
+                        p.target.name(),
+                        text.trim()
+                    ),
+                );
+            }
+            _ => {
+                let _ = signal::send_message(
+                    &p.report_to,
+                    &format!(
+                        "I talked to {}, but couldn't write up the call.",
+                        p.target.name()
+                    ),
+                );
+            }
         }
     }
 
