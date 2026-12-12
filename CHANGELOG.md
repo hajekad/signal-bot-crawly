@@ -34,7 +34,7 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
 
 ### Still cannot
 - Video in calls: it needs the `crawly-video` tunnel branch, which isn't public.
-- The Docker images and calls have not been run end to end.
+- Calls have not been tested end to end with a live Signal call.
 
 ## [0.2.0] 2026-12-06
 
