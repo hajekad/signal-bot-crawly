@@ -3,6 +3,17 @@
 Still 0.x: the environment variables, the Docker layout and the call tunnel it depends on
 are still changing, and calls rely on a third-party signal-call-tunnel fork.
 
+## [Unreleased]
+
+### Added
+- Voices: 30 zero-data-retention voices, young women first (`voices`, `voice <name>`,
+  `voice auto`), one per chat and per persona. A persona without a chosen voice gets one
+  picked by the chat model to fit its card. Voice messages use the expressive model, calls
+  the fast one.
+
+### Changed
+- `TTS_VOICE` names a voice from the list (default `jessica`); `TTS_MODEL` is gone.
+
 ## [0.3.0] 2026-12-11
 
 ### Added
