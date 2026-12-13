@@ -2516,11 +2516,9 @@ fn state_line(raw: Option<&str>, default: &str) -> String {
     };
     let models = webui::chat_models(raw, default);
     let first = webui::model_list(&models).first().map(|m| m.to_string());
-    let last = webui::last_answer();
-    let answered = if last.is_empty() {
-        first.map(|m| format!("next: {}", model_label(&m)))
-    } else {
-        Some(format!("last answered by: {}", model_label(&last)))
+    let answered = match webui::last_answer(&models) {
+        Some(last) => Some(format!("last answered by: {}", model_label(&last))),
+        None => first.map(|m| format!("next: {}", model_label(&m))),
     };
     match answered {
         Some(a) => format!("{} · {}", using, a),

@@ -1188,17 +1188,14 @@ impl Call {
             .push(line);
     }
 
-    /// The chat's model (its override, or the default).
+    /// The models for this call: `CALL_MODEL`, or the chat's own (its pick, or the default).
     fn chat_model(&self) -> String {
         let s = &self.settings;
         let chosen =
             store::EncryptedStore::open_migrating(&s.store_path, &s.state_key, &s.state_key)
                 .get(&self.chat)
                 .map(str::to_string);
-        if !s.call_model.is_empty() {
-            return s.call_model.clone();
-        }
-        crate::webui::chat_models(chosen.as_deref(), &s.model)
+        crate::webui::call_models(chosen.as_deref(), &s.call_model, &s.model)
     }
 
     /// The conversation: their speech and the notes become turns, the replies are spoken.

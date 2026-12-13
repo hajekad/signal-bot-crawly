@@ -157,14 +157,40 @@ pub fn chat_models(chosen: Option<&str>, default: &str) -> String {
     model_list(&list.join(",")).join(",")
 }
 
-static LAST_ANSWER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// The model that answered last for each model list, so a chat is told about its own list,
+/// not about whichever chat was answered most recently.
+static LAST_ANSWER: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
-/// The model that wrote the latest answer.
-pub fn last_answer() -> String {
+fn list_key(models: &str) -> String {
+    model_list(models).join(",")
+}
+
+fn note_answer(models: &str, model: &str) {
+    let key = list_key(models);
+    let mut last = LAST_ANSWER.lock().unwrap_or_else(|e| e.into_inner());
+    last.retain(|(k, _)| *k != key);
+    last.push((key, model.to_string()));
+}
+
+/// The model that wrote the latest answer from `models` (a chat's list), if any yet.
+pub fn last_answer(models: &str) -> Option<String> {
+    let key = list_key(models);
     LAST_ANSWER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, m)| m.clone())
+}
+
+/// The models a call uses: `CALL_MODEL` replaces the chat's list, except when the chat picked
+/// a connection, which is never left on the bot's own initiative.
+pub fn call_models(chosen: Option<&str>, call_model: &str, default: &str) -> String {
+    if call_model.trim().is_empty() || Choice::parse(chosen).pinned().is_some() {
+        chat_models(chosen, default)
+    } else {
+        list_key(call_model)
+    }
 }
 
 /// True while `model` is being skipped because it just failed.
@@ -208,7 +234,7 @@ fn with_fallback<T>(
         match attempt(model) {
             Ok(v) => {
                 note_result(model, true);
-                *LAST_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = model.clone();
+                note_answer(models, model);
                 return Ok(v);
             }
             Err(e) => {
@@ -319,6 +345,7 @@ pub fn complete_message_streaming(
         match result {
             Ok(message) => {
                 note_result(m, true);
+                note_answer(model, m);
                 return Ok(message);
             }
             Err(e) => {
@@ -818,6 +845,12 @@ mod tests {
         assert_eq!(chat_models(None, "h,x"), "h,x");
         assert_eq!(Choice::parse(Some("kimi")).model.as_deref(), Some("kimi"));
         assert_eq!(Choice::parse(Some("2|b")).encode(), "2|b");
+        // CALL_MODEL replaces the chat's list, but never a picked connection
+        use super::call_models;
+        assert_eq!(call_models(None, "fast, quick", "h,x"), "fast,quick");
+        assert_eq!(call_models(Some("0|y"), "fast", "h,x"), "fast");
+        assert_eq!(call_models(Some("2|"), "fast", "h,x"), "x,y,z");
+        assert_eq!(call_models(Some("y"), " ", "h,x"), "y,h,x");
         super::set_connections("");
     }
 
@@ -842,6 +875,23 @@ mod tests {
         assert_eq!(all_down.unwrap_err(), "fb-y down");
         note_result("fb-down", true);
         assert_eq!(try_order("fb-down, fb-up"), vec!["fb-down", "fb-up"]);
+    }
+
+    #[test]
+    fn test_last_answer_is_per_model_list() {
+        use super::{last_answer, with_fallback};
+        assert_eq!(last_answer("la-a, la-b"), None);
+        let _ = with_fallback("la-a, la-b", |m| {
+            if m == "la-a" {
+                Err("offline".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        let _ = with_fallback("la-c", |_| Ok(()));
+        // Another chat's answer doesn't overwrite this list's, and spacing doesn't matter
+        assert_eq!(last_answer("la-a,la-b").as_deref(), Some("la-b"));
+        assert_eq!(last_answer("la-c").as_deref(), Some("la-c"));
     }
 
     #[test]
