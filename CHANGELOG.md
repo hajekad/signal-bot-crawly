@@ -6,8 +6,11 @@ settings keep their old names working.
 ## [Unreleased]
 
 ### Added
-- `LOCAL_MODELS`: models on your own hardware are always tried first, even before a model a chat
-  picked with `use`.
+- Connections: `CONNECTIONS` names the hosts behind your models. `connection` lists them,
+  `connection <n>` picks one for a chat (it stays picked and the bot never moves to another
+  host by itself), `connection auto` goes back to the priority list. Models are lettered per
+  connection (`use a`), and `use default` resets a chat's model. The help and `connection` say
+  which connection and model answered last.
 - Model lists: `OLLAMA_MODEL` (and `VISION_MODEL`, `AUDIO_MODEL`) take models in priority order;
   when one is offline or fails the next answers, and one that just failed is skipped for a
   minute. A streamed answer only moves on before its first words. `CALL_MODEL` sets the models

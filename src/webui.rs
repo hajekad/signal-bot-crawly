@@ -67,25 +67,103 @@ pub fn model_list(models: &str) -> Vec<&str> {
     list
 }
 
-/// Models on our own hardware (`LOCAL_MODELS`): tried before anything a chat picked, and skipped
-/// at once while they are offline.
-static LOCAL_MODELS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-
-pub fn set_local_models(models: &str) {
-    *LOCAL_MODELS.lock().unwrap_or_else(|e| e.into_inner()) = models.to_string();
+/// A named set of models behind one host (`CONNECTIONS`): your own machine, a hosted API.
+/// Its models are lettered a, b, c in the order they are configured.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Connection {
+    pub name: String,
+    pub models: Vec<String>,
 }
 
-/// A chat's models: the local ones first, then its own choice (from `use`), then the default
-/// list as fallback.
+static CONNECTIONS: std::sync::Mutex<Vec<Connection>> = std::sync::Mutex::new(Vec::new());
+
+/// `Home PC=local-model;Cloud=model-a,model-b,model-c`
+pub fn parse_connections(spec: &str) -> Vec<Connection> {
+    spec.split(';')
+        .filter_map(|part| {
+            let (name, models) = part.split_once('=')?;
+            let models: Vec<String> = model_list(models).iter().map(|m| m.to_string()).collect();
+            let name = name.trim();
+            (!name.is_empty() && !models.is_empty()).then(|| Connection {
+                name: name.to_string(),
+                models,
+            })
+        })
+        .collect()
+}
+
+pub fn set_connections(spec: &str) {
+    *CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner()) = parse_connections(spec);
+}
+
+pub fn connections() -> Vec<Connection> {
+    CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// What a chat picked: a connection (1-based, 0 = automatic, the whole default list in order)
+/// and optionally one model to try first. Stored as `n|model`; a plain model name is an older
+/// choice without a connection.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Choice {
+    pub connection: usize,
+    pub model: Option<String>,
+}
+
+impl Choice {
+    pub fn parse(raw: Option<&str>) -> Choice {
+        let raw = raw.map(str::trim).unwrap_or("");
+        if let Some((n, model)) = raw.split_once('|') {
+            if let Ok(connection) = n.parse() {
+                let model = Some(model.trim().to_string()).filter(|m| !m.is_empty());
+                return Choice { connection, model };
+            }
+        }
+        Choice {
+            connection: 0,
+            model: Some(raw.to_string()).filter(|m| !m.is_empty()),
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        format!("{}|{}", self.connection, self.model.as_deref().unwrap_or(""))
+    }
+
+    /// The connection it pins, when that one is configured.
+    pub fn pinned(&self) -> Option<Connection> {
+        let list = connections();
+        self.connection
+            .checked_sub(1)
+            .and_then(|i| list.get(i).cloned())
+    }
+}
+
+/// A chat's models, in the order they are tried. With a connection picked, only that
+/// connection's models (the chosen one first): the bot never moves to another host on its own.
+/// Otherwise the chosen model first, then the default list.
 pub fn chat_models(chosen: Option<&str>, default: &str) -> String {
-    let local = LOCAL_MODELS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let chosen = chosen.map(str::trim).filter(|c| !c.is_empty());
-    [Some(local.as_str()), chosen, Some(default)]
-        .into_iter()
-        .flatten()
-        .filter(|m| !m.is_empty())
-        .collect::<Vec<_>>()
-        .join(",")
+    let choice = Choice::parse(chosen);
+    let mut list: Vec<String> = choice.model.iter().cloned().collect();
+    match choice.pinned() {
+        Some(c) => list.extend(c.models),
+        None => list.extend(model_list(default).iter().map(|m| m.to_string())),
+    }
+    model_list(&list.join(",")).join(",")
+}
+
+static LAST_ANSWER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The model that wrote the latest answer.
+pub fn last_answer() -> String {
+    LAST_ANSWER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// True while `model` is being skipped because it just failed.
+pub fn recently_failed(model: &str) -> bool {
+    let now = std::time::Instant::now();
+    let failed = FAILED_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    failed
+        .iter()
+        .any(|(f, at)| f == model && now.duration_since(*at) < FAILED_MODEL_PAUSE)
 }
 
 /// The models to try, in order: the ones that failed in the last minute go last.
@@ -120,6 +198,7 @@ fn with_fallback<T>(
         match attempt(model) {
             Ok(v) => {
                 note_result(model, true);
+                *LAST_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = model.clone();
                 return Ok(v);
             }
             Err(e) => {
@@ -713,17 +792,23 @@ pub fn format_search_results_for_test(body: &str) -> String {
 mod tests {
     #[test]
     fn test_model_list_and_chat_models() {
-        use super::{chat_models, model_list};
+        use super::{chat_models, model_list, Choice};
         assert_eq!(model_list(" a , b,,a, c "), vec!["a", "b", "c"]);
         assert_eq!(model_list("solo"), vec!["solo"]);
         assert_eq!(chat_models(Some("x"), "a,b"), "x,a,b");
         assert_eq!(chat_models(None, "a,b"), "a,b");
         assert_eq!(chat_models(Some(" "), "a"), "a");
         assert_eq!(model_list(&chat_models(Some("a"), "a,b")), vec!["a", "b"]);
-        super::set_local_models("home");
-        assert_eq!(model_list(&chat_models(Some("x"), "home,b")), vec!["home", "x", "b"]);
-        assert_eq!(model_list(&chat_models(None, "b")), vec!["home", "b"]);
-        super::set_local_models("");
+        super::set_connections("Home=h;Cloud=x,y,z");
+        assert_eq!(chat_models(Some("2|"), "h,x"), "x,y,z");
+        assert_eq!(chat_models(Some("2|z"), "h,x"), "z,x,y");
+        assert_eq!(chat_models(Some("1|"), "h,x"), "h");
+        assert_eq!(chat_models(Some("0|y"), "h,x"), "y,h,x");
+        assert_eq!(chat_models(Some("9|"), "h,x"), "h,x");
+        assert_eq!(chat_models(None, "h,x"), "h,x");
+        assert_eq!(Choice::parse(Some("kimi")).model.as_deref(), Some("kimi"));
+        assert_eq!(Choice::parse(Some("2|b")).encode(), "2|b");
+        super::set_connections("");
     }
 
     #[test]
