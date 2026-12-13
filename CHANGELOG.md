@@ -25,7 +25,7 @@ settings keep their old names working.
   the fast one.
 
 - Calls: group calls (joins when one rings or starts in its groups), 1:1 video calls, and
-  calls on request (`schedule_call`: "call me in 10 minutes", "wake me up at 7", "call @Petr
+  calls on request (`schedule_call`: "call me in 10 minutes", "wake me up at 7", "call Petr
   at 9 pm", "call this group in an hour"), tried twice.
 - Turn-taking for group calls: every utterance is transcribed beside the conversation and
   processed as it arrives, labelled with speaker and time; Crawly stays silent through
