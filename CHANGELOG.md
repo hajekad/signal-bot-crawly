@@ -15,11 +15,18 @@ settings keep their old names working.
   in memory (tmpfs volumes in Docker, the runtime directory under systemd), signal-cli runs
   with `--disable-send-log`, and both containers have read-only root filesystems. Docker
   logs are capped at 1 MB.
-- CI builds the signal-cli image too (set `SUBMODULES_TOKEN` while the forks are private).
+- CI builds the signal-cli image too (set `SUBMODULES_TOKEN` while the forks are private), and
+  fails when the code reads a setting the README doesn't list.
 - Model lists: `OLLAMA_MODEL` (and `VISION_MODEL`, `AUDIO_MODEL`) take models in priority order;
   when one is offline or fails the next answers, and one that just failed is skipped for a
   minute. A streamed answer only moves on before its first words. `CALL_MODEL` sets the models
   for calls.
+
+### Fixed
+- `CALL_MODEL` no longer overrides a chat's picked connection: a pinned host is never left.
+- "Last answered by" is per chat's model list and counts streamed answers too; it was shared
+  across chats and missed calls.
+- `connection <n>` without `CONNECTIONS` says none are configured.
 
 ## [0.4.0] 2026-12-13
 
