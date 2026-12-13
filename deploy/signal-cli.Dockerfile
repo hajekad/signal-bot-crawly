@@ -5,17 +5,18 @@
 # calls over unix sockets the bot connects to.
 FROM rust:1.91.1-trixie AS tunnel
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git python3 cmake protobuf-compiler clang \
+    && apt-get install -y --no-install-recommends git patch python3 cmake protobuf-compiler clang \
        libclang-dev pkg-config libpulse-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY vendor/signal-call-tunnel /src
 WORKDIR /src
 # build.rs applies these patches and then stops, asking for a second build. Applying them
-# first makes one build enough (git apply works without the submodule's .git).
+# first makes one build enough. Use patch(1): a CI submodule's .git file points to the host's
+# .git/modules, which isn't in the Docker build context, so git apply fails there.
 RUN test -f third-party/ringrtc/src/rust/Cargo.toml \
        || { echo "vendor/signal-call-tunnel/third-party/ringrtc is empty: git submodule update --init --recursive" >&2; exit 1; } \
     && cd third-party/ringrtc \
-    && git apply ../../signal-call-tunnel/patches/ringrtc-custom-audio-backend.patch
+    && patch -p1 < ../../signal-call-tunnel/patches/ringrtc-custom-audio-backend.patch
 # The prebuilt WebRTC download is checked against ringrtc's pinned checksums.
 RUN cd signal-call-tunnel && cargo build --release --locked
 
