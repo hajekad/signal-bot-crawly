@@ -40,10 +40,10 @@ cargo clippy
 | `IMAGE_API_URL` / `IMAGE_API_KEY` | No | Open WebUI's engine | OpenAI-compatible image API for the agent's generate_image |
 | `IMAGE_MODEL` / `IMAGE_MODELS` | No | `z-image-turbo` / all | Default image model / allow-list the agent picks from |
 | `AUDIO_MODEL` | No | `xiaomi/mimo-v2.6-pro` | Listens to voice messages and music (`none` turns it off) |
-| `OPENROUTER_API_KEY` / `STT_MODEL` / `TTS_VOICE` | No | off / Voxtral / `jessica` | Speech on OpenRouter (ZDR): voice-message replies and calls |
+| `SPEECH_API_URL` / `SPEECH_API_KEY` / `STT_MODEL` / `TTS_VOICE` | No | off / off / Voxtral / `jessica` | OpenAI-compatible audio API (ZDR): voice-message replies and calls (`OPENROUTER_*` still read) |
 | `CALLS` | No | on with speech | Answer Signal calls through signal-cli's call tunnel |
 | `LOCAL_UTC_OFFSET` / `LOCAL_EU_DST` | No | `1` / `true` | Local time for planned calls |
-| `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` / `SONG_MODELS` | No | off / off / `google/lyria-3-pro` | `generate_song` on Cloudflare's AI API (zero data retention) |
+| `SONG_API_URL` / `SONG_API_KEY` / `SONG_MODELS` | No | off / off / `google/lyria-3-pro` | `generate_song` model-run endpoint (`CLOUDFLARE_*` still read) |
 | `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
 | `OPEN_WEBUI_URL` | No | `http://open-webui:8080` | Open WebUI endpoint |
 | `OLLAMA_MODEL` | No | `gpt-oss:20b` | Default LLM model |
@@ -83,7 +83,7 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 | `agent.rs` | Tools for the model (web search, art-directed images, Open WebUI skills, MCP tools) and the tool loop |
 | `mcp.rs` | MCP client: Streamable HTTP (HTTPS via ureq/rustls) and stdio; parses Open WebUI connections and `mcpServers` JSON |
 | `audio.rs` | Audio format sniffing, PCM to WAV, ffmpeg conversion over pipes (voice notes, call audio) |
-| `voice.rs` | Speech recognition and synthesis on OpenRouter (ZDR), streamed into calls |
+| `voice.rs` | Speech recognition and synthesis on an OpenAI-compatible audio API (ZDR), streamed into calls |
 | `call.rs` | Signal calls (1:1 voice/video, group calls, planned calls): tunnel sockets, utterance detection, speech recognition beside the conversation, turn-taking and barge-in with cut-off accounting, background tools, camera in and out |
 | `web.rs` | `read_page` tool: public-only fetch (no loopback/private, per-hop redirect checks), HTML to text with JSON-LD |
 | `json.rs` | Key-extractor scanner still used for some Open WebUI responses (everything else uses `serde_json`) |

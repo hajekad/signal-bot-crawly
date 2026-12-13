@@ -47,8 +47,7 @@ pub struct Settings {
     pub vision_model: String,
     /// Model that listens to audio people send (empty: none)
     pub audio_model: String,
-    /// Cloudflare's AI endpoint for generate_song: it runs music models with zero data
-    /// retention, which OpenRouter can't. Off without a URL and token.
+    /// The model-run endpoint for generate_song (SONG_API_URL). Off without a URL and key.
     pub song_api_url: String,
     pub song_api_key: String,
     /// Music models in order; the next one is tried when one fails or refuses
@@ -1357,8 +1356,8 @@ fn rewrite_song_request(
     ))
 }
 
-/// One song from `model` on Cloudflare. The answer is a link to the audio, fetched right away.
-/// Gateway logging is off for the request.
+/// One song from `model` on the song endpoint. The answer is a link to the audio, fetched
+/// right away. Gateway logging is off for the request.
 fn song_from_model(
     s: &Settings,
     model: &str,

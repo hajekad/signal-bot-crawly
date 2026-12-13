@@ -28,6 +28,7 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
   the Docker image builds both.
 
 ### Changed
+- Provider-neutral settings: `SPEECH_API_URL`/`SPEECH_API_KEY` and `SONG_API_URL`/`SONG_API_KEY` (the `OPENROUTER_*` and `CLOUDFLARE_*` names still work). README rewritten for the full scope.
 - License: MPL-2.0 (was AGPL-3.0), with the contributors' agreement.
 - Calls speak at once: the answer streams from the model and each sentence goes to speech
   synthesis as soon as it's written; the opening is made while the call rings and plays the
@@ -46,9 +47,9 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
 - Agent tools: web search, `read_page`, art-directed images checked by a vision model,
   Open WebUI skills and any MCP server (`IMAGE_MODELS`, `VISION_MODEL`, `MCP_CONFIG`).
 - Audio: voice messages and music are heard (`AUDIO_MODEL`); voice messages get voice
-  replies; `generate_song` on Cloudflare's AI API (`SONG_MODELS`).
+  replies; `generate_song` (`SONG_API_URL`, `SONG_MODELS`).
 - Signal calls: 1:1 calls with speech in and out, background tools and the camera
-  (`OPENROUTER_API_KEY`, `CALLS`).
+  (`SPEECH_API_URL`, `CALLS`).
 - Groups: swipe-replies, emoji reactions, reply chains and quotes reach the model, stable
   aliases for unnamed people, a `reset` command, compaction of long histories.
 - Docker: ffmpeg in the bot image; the signal-cli image builds a pipe-mode call tunnel and

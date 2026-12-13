@@ -573,7 +573,9 @@ fn main() {
                     };
                     if let Err(e) = signal::send_message(send_id,
                         &format!(
-                            "**Available commands:**\n\n\
+                            "_Just ask: I search, read links, look at pictures, draw, make \
+                             songs, answer voice messages and calls, and call you when you ask._\n\n\
+                             **Shortcuts:**\n\n\
                              *{}summarize* — Summarize messages\n\
                              *{}search <query>* — Search the web\n\
                              *{}imagine <prompt>* — Generate an image\n\
