@@ -60,6 +60,8 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
 - Prompt caching: each chat keeps a sticky session id.
 
 ### Fixed
+- Blank (all-black) images from the image service's filter are no longer sent; the model is told to rephrase or switch models. JPEGs are sent as JPEG, not labelled PNG.
+- Group calls: Crawly leaves the call properly when it hangs up, so the call no longer lingers with a Join button.
 - Reply chains, fact-checks and summaries only look up messages in the same chat.
 - `read_page` only opens links from the conversation or search results, and only public
   addresses, checked in the resolver it connects with.

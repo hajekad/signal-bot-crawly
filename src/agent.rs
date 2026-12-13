@@ -1066,32 +1066,47 @@ fn check_image(bytes: &[u8]) -> Result<(), String> {
     if image_kind(bytes).is_none() {
         return Err("the image model gave no image file".to_string());
     }
-    if audio::has_ffmpeg()
-        && audio::ffmpeg(
-            bytes,
-            &[
-                "-i",
-                "pipe:0",
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=16:16",
-                "-pix_fmt",
-                "gray",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ],
-        )
-        .is_none_or(|px| px.len() != 256)
-    {
-        return Err("the image file doesn't decode".to_string());
+    if !audio::has_ffmpeg() {
+        return Ok(());
     }
-    Ok(())
+    let px = audio::ffmpeg(
+        bytes,
+        &[
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=16:16",
+            "-pix_fmt",
+            "gray",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ],
+    );
+    match px {
+        Some(px) if px.len() == 256 => blank_check(&px),
+        _ => Err("the image file doesn't decode".to_string()),
+    }
+}
+
+/// Image services hand back a plain black (or one-colour) frame when their filter blocks a
+/// prompt; that's not worth sending.
+fn blank_check(px: &[u8]) -> Result<(), String> {
+    let (lo, hi) = (px.iter().min().copied(), px.iter().max().copied());
+    match (lo, hi) {
+        (Some(lo), Some(hi)) if hi <= 12 || hi - lo <= 2 => Err(
+            "the image came back blank (one flat colour, usually the image service's filter \
+             blocking the prompt). Nothing was sent. Rephrase it or try the other model."
+                .to_string(),
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// An image's MIME type and file extension, from its first bytes.
-fn image_kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+pub fn image_kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if bytes.starts_with(b"\x89PNG") {
         Some(("image/png", "png"))
     } else if bytes.starts_with(b"\xFF\xD8\xFF") {
@@ -1944,26 +1959,31 @@ mod tests {
         if !audio::has_ffmpeg() {
             return;
         }
-        let png = audio::ffmpeg(
-            &[200u8; 8 * 8 * 3],
-            &[
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-s",
-                "8x8",
-                "-i",
-                "pipe:0",
-                "-f",
-                "image2pipe",
-                "-c:v",
-                "png",
-                "pipe:1",
-            ],
-        )
-        .unwrap();
-        assert!(check_image(&png).is_ok());
+        let to_png = |rgb: &[u8]| {
+            audio::ffmpeg(
+                rgb,
+                &[
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-s",
+                    "8x8",
+                    "-i",
+                    "pipe:0",
+                    "-f",
+                    "image2pipe",
+                    "-c:v",
+                    "png",
+                    "pipe:1",
+                ],
+            )
+            .unwrap()
+        };
+        let gradient: Vec<u8> = (0..8 * 8 * 3).map(|i| (i * 4) as u8).collect();
+        assert!(check_image(&to_png(&gradient)).is_ok());
+        assert!(check_image(&to_png(&[0u8; 8 * 8 * 3])).is_err());
+        assert!(check_image(&to_png(&[200u8; 8 * 8 * 3])).is_err());
     }
 
     /// A real song on Cloudflare, through the retrying, checking path:
@@ -2064,6 +2084,17 @@ mod tests {
         let minimax = song_input("minimax/music-2.6", "lofi", None);
         assert_eq!(minimax["is_instrumental"], json!(true));
         assert!(minimax.get("lyrics").is_none());
+    }
+
+    #[test]
+    fn test_blank_check() {
+        assert!(blank_check(&[0; 256]).is_err());
+        assert!(blank_check(&[200; 256]).is_err());
+        let mut dark: Vec<u8> = vec![3; 256];
+        dark[17] = 9;
+        assert!(blank_check(&dark).is_err());
+        let picture: Vec<u8> = (0..=255).collect();
+        assert!(blank_check(&picture).is_ok());
     }
 
     #[test]

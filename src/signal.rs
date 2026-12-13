@@ -646,7 +646,7 @@ pub fn take_sent() -> Vec<(String, Message)> {
     std::mem::take(&mut *SENT.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Send a PNG as an attachment, with a caption.
+/// Send an image as an attachment, with a caption.
 pub fn send_image(to: &str, caption: &str, png: &[u8]) -> Result<(), String> {
     send_images(to, caption, &[("image.png".to_string(), png.to_vec())])
 }
@@ -655,7 +655,14 @@ pub fn send_image(to: &str, caption: &str, png: &[u8]) -> Result<(), String> {
 pub fn send_images(to: &str, caption: &str, images: &[(String, Vec<u8>)]) -> Result<(), String> {
     let files: Vec<(String, &str, Vec<u8>)> = images
         .iter()
-        .map(|(name, data)| (name.clone(), "image/png", data.clone()))
+        .map(|(name, data)| {
+            // Label each file as what it is: some image models return JPEG
+            let (mime, ext) = crate::agent::image_kind(data).unwrap_or(("image/png", "png"));
+            let stem = name
+                .rsplit_once('.')
+                .map_or(name.as_str(), |(stem, _)| stem);
+            (format!("{}.{}", stem, ext), mime, data.clone())
+        })
         .collect();
     send_files(to, caption, &files)
 }
