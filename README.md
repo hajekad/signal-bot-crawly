@@ -128,7 +128,9 @@ phone attach it with 📎 → File. A card's `.json` works too.
 - **Fact-checks**: reply to a message with `@bot is this true?` and it checks every claim in the
   thread, with a web search when it helps.
 - **Per-chat model**: `models` lists what your Open WebUI offers, `use <model>` switches the
-  chat to it.
+  chat to it; the default list stays behind it as fallback.
+- **Fallback across providers**: give `OLLAMA_MODEL` several models (say, one on your own
+  machine and a hosted one) and the bot moves to the next whenever one is offline or fails.
 
 ## Commands
 
@@ -276,7 +278,8 @@ Everything is set through environment variables. Only the first two are required
 | `SIGNAL_PHONE_NUMBER` | *required* | The bot's Signal number |
 | `OPEN_WEBUI_API_KEY` | *required* | The bot user's Open WebUI API key |
 | `OPEN_WEBUI_URL` | `http://open-webui:8080` | Open WebUI, on localhost or a private network (plain HTTP) |
-| `OLLAMA_MODEL` | | Default chat model id (any model Open WebUI serves) |
+| `OLLAMA_MODEL` | | Chat models in priority order, comma separated (`own-box-model, hosted-model`): the first that answers wins, and when one is offline or fails the next takes over. One that just failed is skipped for a minute. A chat's `use <model>` goes first, the list after it |
+| `CALL_MODEL` | the chat's | Models for calls instead, same format: e.g. without a slow thinking model, since calls need the first words fast |
 | `BOT_STATE_KEY` | the API key | Encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |
 | `BOT_STORE_PATH` | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; cards go in `cards/` next to it |
 | `BOT_NAME` | its Signal profile name | Only for a profile without a name |

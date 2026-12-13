@@ -3,6 +3,14 @@
 Still 0.x: the environment variables and the Docker layout can still change; renamed
 settings keep their old names working.
 
+## [Unreleased]
+
+### Added
+- Model lists: `OLLAMA_MODEL` (and `VISION_MODEL`, `AUDIO_MODEL`) take models in priority order;
+  when one is offline or fails the next answers, and one that just failed is skipped for a
+  minute. A streamed answer only moves on before its first words. `CALL_MODEL` sets the models
+  for calls.
+
 ## [0.4.0] 2026-12-13
 
 ### Added

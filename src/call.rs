@@ -57,6 +57,8 @@ pub struct Settings {
     pub endpoint: rpc::Endpoint,
     pub dm_allow: Vec<String>,
     pub model: String,
+    /// Models for calls instead of the chat's (CALL_MODEL; empty = the chat's)
+    pub call_model: String,
     pub bot_name: String,
     pub dm_prompt: String,
     pub store_path: String,
@@ -1189,10 +1191,14 @@ impl Call {
     /// The chat's model (its override, or the default).
     fn chat_model(&self) -> String {
         let s = &self.settings;
-        store::EncryptedStore::open_migrating(&s.store_path, &s.state_key, &s.state_key)
-            .get(&self.chat)
-            .unwrap_or(&s.model)
-            .to_string()
+        let chosen =
+            store::EncryptedStore::open_migrating(&s.store_path, &s.state_key, &s.state_key)
+                .get(&self.chat)
+                .map(str::to_string);
+        if !s.call_model.is_empty() {
+            return s.call_model.clone();
+        }
+        crate::webui::chat_models(chosen.as_deref(), &s.model)
     }
 
     /// The conversation: their speech and the notes become turns, the replies are spoken.
@@ -2368,6 +2374,7 @@ mod end_to_end {
             dm_allow: vec!["*".to_string()],
             model: std::env::var("CALL_TEST_MODEL")
                 .unwrap_or_else(|_| "deepseek/deepseek-v4.1-flash-abliterated:floor".to_string()),
+            call_model: String::new(),
             bot_name: "Crawly".to_string(),
             dm_prompt: "You are Crawly, a helpful assistant.".to_string(),
             store_path: dir.join("state.enc").to_string_lossy().into_owned(),
@@ -2678,6 +2685,7 @@ mod end_to_end {
             dm_allow: vec!["*".to_string()],
             model: std::env::var("CALL_TEST_MODEL")
                 .unwrap_or_else(|_| "deepseek/deepseek-v4.1-flash-abliterated:floor".to_string()),
+            call_model: String::new(),
             bot_name: "Crawly".to_string(),
             dm_prompt: "You are Crawly, a helpful assistant.".to_string(),
             store_path: dir.join("state.enc").to_string_lossy().into_owned(),

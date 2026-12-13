@@ -49,8 +49,80 @@ pub fn completion_body(model: &str, messages: &[ChatMessage], temperature: Optio
     body.to_string()
 }
 
+/// How long a model that just failed is skipped, so an offline backend doesn't slow every
+/// request.
+const FAILED_MODEL_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
+
+static FAILED_MODELS: std::sync::Mutex<Vec<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A model setting: one model id, or a priority list ("local-model, cloud-model"), in order.
+pub fn model_list(models: &str) -> Vec<&str> {
+    let mut list: Vec<&str> = Vec::new();
+    for m in models.split(',').map(str::trim).filter(|m| !m.is_empty()) {
+        if !list.contains(&m) {
+            list.push(m);
+        }
+    }
+    list
+}
+
+/// A chat's models: its own choice first (from `use`), then the default list as fallback.
+pub fn chat_models(chosen: Option<&str>, default: &str) -> String {
+    match chosen.filter(|c| !c.trim().is_empty()) {
+        Some(c) => format!("{},{}", c, default),
+        None => default.to_string(),
+    }
+}
+
+/// The models to try, in order: the ones that failed in the last minute go last.
+fn try_order(models: &str) -> Vec<String> {
+    let now = std::time::Instant::now();
+    let mut failed = FAILED_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    failed.retain(|(_, at)| now.duration_since(*at) < FAILED_MODEL_PAUSE);
+    let (mut ready, resting): (Vec<String>, Vec<String>) = model_list(models)
+        .into_iter()
+        .map(str::to_string)
+        .partition(|m| !failed.iter().any(|(f, _)| f == m));
+    ready.extend(resting);
+    ready
+}
+
+fn note_result(model: &str, ok: bool) {
+    let mut failed = FAILED_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    failed.retain(|(f, _)| f != model);
+    if !ok {
+        failed.push((model.to_string(), std::time::Instant::now()));
+    }
+}
+
+/// `attempt` on each model in turn until one works; the last error when none does.
+fn with_fallback<T>(
+    models: &str,
+    mut attempt: impl FnMut(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let order = try_order(models);
+    let mut last = "no model configured".to_string();
+    for (i, model) in order.iter().enumerate() {
+        match attempt(model) {
+            Ok(v) => {
+                note_result(model, true);
+                return Ok(v);
+            }
+            Err(e) => {
+                note_result(model, false);
+                if i + 1 < order.len() {
+                    println!("Model {} failed, trying the next one", i + 1);
+                }
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
 /// Run a chat completion through Open WebUI's OpenAI-compatible endpoint, which routes to
-/// whichever connection (OpenRouter, allmodels.io, ...) serves the model.
+/// whichever connection serves the model. `model` may be a priority list.
 pub fn complete(
     host: &str,
     port: u16,
@@ -59,9 +131,11 @@ pub fn complete(
     messages: &[ChatMessage],
     temperature: Option<f64>,
 ) -> Result<String, String> {
-    let json_body = completion_body(model, messages, temperature);
-    let body = post_completion(host, port, api_key, &json_body)?;
-    extract_reply(&body)
+    with_fallback(model, |m| {
+        let json_body = completion_body(m, messages, temperature);
+        let body = post_completion(host, port, api_key, &json_body)?;
+        extract_reply(&body)
+    })
 }
 
 /// One model turn with `tools` offered: the assistant message, which may hold `tool_calls`.
@@ -79,19 +153,21 @@ pub fn complete_message(
     allow_calls: bool,
     session: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    let body = message_body(model, messages, temperature, tools, allow_calls, session);
-    let raw = post_completion(host, port, api_key, &body.to_string())?;
-    let value: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("Invalid chat response ({}): {}", e, truncate(&raw, 200)))?;
-    log_usage(&value["usage"]);
-    let message = value["choices"][0]["message"].clone();
-    if message.is_null() {
-        return Err(format!(
-            "No message in chat response: {}",
-            truncate(&raw, 200)
-        ));
-    }
-    Ok(message)
+    with_fallback(model, |m| {
+        let body = message_body(m, messages, temperature, tools, allow_calls, session);
+        let raw = post_completion(host, port, api_key, &body.to_string())?;
+        let value: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid chat response ({}): {}", e, truncate(&raw, 200)))?;
+        log_usage(&value["usage"]);
+        let message = value["choices"][0]["message"].clone();
+        if message.is_null() {
+            return Err(format!(
+                "No message in chat response: {}",
+                truncate(&raw, 200)
+            ));
+        }
+        Ok(message)
+    })
 }
 
 fn log_usage(usage: &serde_json::Value) {
@@ -107,6 +183,59 @@ fn log_usage(usage: &serde_json::Value) {
 /// can start on the first sentence. The whole message (tool calls included) comes back.
 #[allow(clippy::too_many_arguments)]
 pub fn complete_message_streaming(
+    host: &str,
+    port: u16,
+    api_key: &str,
+    model: &str,
+    messages: &[serde_json::Value],
+    temperature: Option<f64>,
+    tools: Option<&[serde_json::Value]>,
+    allow_calls: bool,
+    session: Option<&str>,
+    on_text: &dyn Fn(&str),
+) -> Result<serde_json::Value, String> {
+    // The next model only while nothing was said yet: half an answer can't be taken back
+    let order = try_order(model);
+    let mut last = "no model configured".to_string();
+    for (i, m) in order.iter().enumerate() {
+        let spoke = std::cell::Cell::new(false);
+        let result = stream_once(
+            host,
+            port,
+            api_key,
+            m,
+            messages,
+            temperature,
+            tools,
+            allow_calls,
+            session,
+            &|t| {
+                spoke.set(true);
+                on_text(t)
+            },
+        );
+        match result {
+            Ok(message) => {
+                note_result(m, true);
+                return Ok(message);
+            }
+            Err(e) => {
+                note_result(m, false);
+                if spoke.get() {
+                    return Err(e);
+                }
+                if i + 1 < order.len() {
+                    println!("Model {} failed, trying the next one", i + 1);
+                }
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_once(
     host: &str,
     port: u16,
     api_key: &str,
@@ -569,6 +698,40 @@ pub fn format_search_results_for_test(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_model_list_and_chat_models() {
+        use super::{chat_models, model_list};
+        assert_eq!(model_list(" a , b,,a, c "), vec!["a", "b", "c"]);
+        assert_eq!(model_list("solo"), vec!["solo"]);
+        assert_eq!(chat_models(Some("x"), "a,b"), "x,a,b");
+        assert_eq!(chat_models(None, "a,b"), "a,b");
+        assert_eq!(chat_models(Some(" "), "a"), "a");
+        assert_eq!(model_list(&chat_models(Some("a"), "a,b")), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn test_fallback_order_and_pause() {
+        use super::{note_result, try_order, with_fallback};
+        let tried = std::cell::RefCell::new(Vec::new());
+        let r = with_fallback("fb-down, fb-up, fb-other", |m| {
+            tried.borrow_mut().push(m.to_string());
+            if m == "fb-down" {
+                Err("offline".to_string())
+            } else {
+                Ok(m.to_string())
+            }
+        });
+        assert_eq!(r.unwrap(), "fb-up");
+        assert_eq!(*tried.borrow(), vec!["fb-down", "fb-up"]);
+        // The one that just failed waits at the back for a minute
+        assert_eq!(try_order("fb-down, fb-up"), vec!["fb-up", "fb-down"]);
+        let all_down: Result<(), String> =
+            with_fallback("fb-x, fb-y", |m| Err(format!("{} down", m)));
+        assert_eq!(all_down.unwrap_err(), "fb-y down");
+        note_result("fb-down", true);
+        assert_eq!(try_order("fb-down, fb-up"), vec!["fb-down", "fb-up"]);
+    }
+
     #[test]
     fn test_legacy_bot_chat_titles() {
         assert!(is_legacy_bot_chat_title("DM-+15555550123"));

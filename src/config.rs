@@ -14,6 +14,8 @@ pub struct Config {
     /// Ask the provider router for zero data retention on every request (REQUIRE_ZDR, default on)
     pub require_zdr: bool,
     pub model: String,
+    /// Models for calls instead of the chat's, e.g. without a slow thinking model (CALL_MODEL)
+    pub call_model: String,
     pub signal_phone: String,
     pub bot_name: String,
     pub schedule: Schedule,
@@ -374,6 +376,8 @@ impl Config {
         let model = env::var("OLLAMA_MODEL")
             .unwrap_or_else(|_| "gurubot/jackrong-qwen3.5-claude-reasoning:latest".to_string());
 
+        let call_model = var("CALL_MODEL").unwrap_or_default();
+
         let group_refresh_interval = match env::var("GROUP_REFRESH_INTERVAL") {
             Ok(val) => val.parse::<u64>().map_err(|_| {
                 format!("Invalid GROUP_REFRESH_INTERVAL '{}': must be a number", val)
@@ -391,6 +395,7 @@ impl Config {
             state_key,
             require_zdr,
             model,
+            call_model,
             signal_phone,
             bot_name,
             schedule,

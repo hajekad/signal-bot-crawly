@@ -164,6 +164,7 @@ fn main() {
             endpoint: config.signal_cli.clone(),
             dm_allow: config.dm_allow.clone(),
             model: config.model.clone(),
+            call_model: config.call_model.clone(),
             bot_name: config.bot_name.clone(),
             dm_prompt: config.dm_prompt.clone(),
             store_path: store_path.clone(),
@@ -188,7 +189,7 @@ fn main() {
     let mut sessions = memory::SessionManager::new();
     for g in &groups {
         if group_models.get(&stay_key(&g.id)).is_some() {
-            let model = group_models.get(&g.id).unwrap_or(config.model.as_str());
+            let model = &webui::chat_models(group_models.get(&g.id), &config.model);
             sessions.start_stay(&g.id, model, 0);
             println!("Stay mode restored");
         }
@@ -299,7 +300,7 @@ fn main() {
                 log.push(memory::ChatMessage::new("assistant", "(The call ended.)"));
                 call::note_history(&chat, "", log);
             } else {
-                let model = group_models.get(&chat).unwrap_or(config.model.as_str());
+                let model = &webui::chat_models(group_models.get(&chat), &config.model);
                 let session = sessions.get_or_create_dm(&chat, model);
                 session
                     .messages
@@ -558,7 +559,7 @@ fn main() {
             match cmd {
                 Command::Help => {
                     let current_model =
-                        group_models.get(target_id).unwrap_or(config.model.as_str());
+                        &webui::chat_models(group_models.get(target_id), &config.model);
                     let is_dm = group.is_none();
                     let prefix = if is_dm { "" } else { "@bot " };
                     let fact_check_line = if is_dm {
@@ -614,7 +615,7 @@ fn main() {
                                 " and tag me in its caption"
                             },
                             prefix,
-                            current_model,
+                            webui::model_list(current_model).join(" → "),
                             persona.as_ref().map(|c| c.name.as_str()).unwrap_or("none"),
                             dm_note
                         ),
@@ -630,7 +631,7 @@ fn main() {
                     ) {
                         Ok(models) => {
                             let current =
-                                group_models.get(target_id).unwrap_or(config.model.as_str());
+                                &webui::chat_models(group_models.get(target_id), &config.model);
                             let list: String = models
                                 .iter()
                                 .map(|m| {
@@ -742,7 +743,7 @@ fn main() {
                     }
                 }
                 Command::Summarize => {
-                    let model = group_models.get(target_id).unwrap_or(config.model.as_str());
+                    let model = &webui::chat_models(group_models.get(target_id), &config.model);
                     if let Some(stored) = store.remove(target_id) {
                         send_typing(&config, send_id);
                         println!("Summarization requested");
@@ -760,7 +761,7 @@ fn main() {
                     }
                 }
                 Command::Search(query) => {
-                    let model = group_models.get(target_id).unwrap_or(config.model.as_str());
+                    let model = &webui::chat_models(group_models.get(target_id), &config.model);
                     send_typing(&config, send_id);
                     println!("Search requested");
                     handle_search(
@@ -790,7 +791,7 @@ fn main() {
                     }
                 }
                 Command::FactCheck { claim, ref quote } => {
-                    let model = group_models.get(target_id).unwrap_or(config.model.as_str());
+                    let model = &webui::chat_models(group_models.get(target_id), &config.model);
                     send_typing(&config, send_id);
                     let chain = build_reply_chain(target_id, quote, &archive, 50);
                     let _ = claim;
@@ -818,7 +819,7 @@ fn main() {
                             "I'm already here. Use *@bot shut* to make me leave.",
                         );
                     } else {
-                        let model = group_models.get(target_id).unwrap_or(config.model.as_str());
+                        let model = &webui::chat_models(group_models.get(target_id), &config.model);
                         let already_seen = store.get(target_id.as_str()).map_or(0, |m| m.len());
                         sessions.start_stay(target_id, model, already_seen);
                         group_models.set(&stay_key(target_id), "1");
@@ -925,10 +926,10 @@ fn main() {
                                             let (chat, picked, model) = (
                                                 target_id.to_string(),
                                                 card.clone(),
-                                                group_models
-                                                    .get(target_id)
-                                                    .unwrap_or(config.model.as_str())
-                                                    .to_string(),
+                                                webui::chat_models(
+                                                    group_models.get(target_id),
+                                                    &config.model,
+                                                ),
                                             );
                                             std::thread::spawn(move || {
                                                 voice::choose(&chat, None, Some(&picked), &model);
@@ -1023,7 +1024,7 @@ fn main() {
                     continue;
                 }
                 send_typing(&config, &send_id);
-                let model = group_models.get(&group_id).unwrap_or(config.model.as_str());
+                let model = &webui::chat_models(group_models.get(&group_id), &config.model);
                 let (candidates, context) = recent_context(
                     store.get(&group_id),
                     20,
@@ -1241,7 +1242,7 @@ fn main() {
         for (sender, text, msg) in &dm_chats {
             println!("DM received");
             send_typing(&config, sender);
-            let model = group_models.get(sender).unwrap_or(config.model.as_str());
+            let model = &webui::chat_models(group_models.get(sender), &config.model);
             let user_name = sender_label(msg);
             agent::set_requester(sender, user_name);
 
@@ -1317,9 +1318,7 @@ fn main() {
                     let group = find_group(&groups, &internal_id);
                     let send_id = group.map(|g| g.id.as_str()).unwrap_or(internal_id.as_str());
                     let group_name = group.map(|g| g.name.as_str()).unwrap_or("unknown");
-                    let model = group_models
-                        .get(&internal_id)
-                        .unwrap_or(config.model.as_str());
+                    let model = &webui::chat_models(group_models.get(&internal_id), &config.model);
                     let persona = cards.active(&internal_id);
                     let prompt = persona_task_prompt(
                         persona.as_ref(),
@@ -1704,7 +1703,7 @@ struct Speech<'a> {
     persona: Option<&'a tavern::Card>,
     /// The voice they chose for this chat (and persona), if any
     chosen: Option<&'a str>,
-    model: &'a str,
+    model: String,
 }
 
 fn speech_for<'a>(
@@ -1717,7 +1716,7 @@ fn speech_for<'a>(
         chat,
         persona,
         chosen: settings.get(&voice::key(chat, persona.map(|c| c.name.as_str()))),
-        model: settings.get(chat).unwrap_or(config.model.as_str()),
+        model: webui::chat_models(settings.get(chat), &config.model),
     }
 }
 
@@ -1747,7 +1746,7 @@ fn deliver(
     if target.voice_note && voice::enabled() {
         let (spoken, links) = voice::speakable(&answer.text, persona);
         if !spoken.is_empty() {
-            let voice = voice::choose(speech.chat, speech.chosen, speech.persona, speech.model);
+            let voice = voice::choose(speech.chat, speech.chosen, speech.persona, &speech.model);
             match voice::voice_note(&spoken, voice)
                 .and_then(|aac| signal::send_voice_note(to, &aac, &spoken, swipe.then_some(target)))
             {
@@ -3395,6 +3394,7 @@ mod tests {
             state_key: "test".to_string(),
             require_zdr: true,
             model: "test".to_string(),
+            call_model: String::new(),
             signal_phone: "+1234567890".to_string(),
             bot_name: "TestBot".to_string(),
             schedule: config::Schedule::Weekly,
