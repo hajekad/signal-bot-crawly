@@ -166,6 +166,12 @@ Built for small groups of friends who don't want their chats anywhere they didn'
   - Received files are encrypted as they arrive, with a key that exists only in signal-cli's
     memory. They are deleted after use, and unreadable after a restart.
   - Generated images are kept in memory and deleted from Open WebUI right after download.
+  - With Docker, attachments, avatars, sticker packs and call sockets are tmpfs volumes, and
+    both containers have read-only root filesystems. With the systemd unit, those downloads
+    are symlinks into the runtime directory. They are fetched again after a restart.
+  - signal-cli runs with `--disable-send-log`, so sent messages aren't kept in its database.
+    Docker logs are capped at 1 MB. Memory can still reach disk through swap: use zram or
+    encrypted swap, or none.
   - Settings and character cards are encrypted (XChaCha20-Poly1305, key from `BOT_STATE_KEY`),
     with file names that reveal nothing.
 - **No identifiers to models.** Phone numbers and UUIDs are replaced by display names, and any
@@ -187,7 +193,7 @@ Built for small groups of friends who don't want their chats anywhere they didn'
 
 **What's still on you:**
 - **The disk.** Signal's encryption ends at the device that runs the bot. signal-cli's account
-  data (keys, contacts, groups, profile pictures, stickers) and the bot's state belong on an
+  data (keys, contacts and groups) and the bot's state belong on an
   encrypted volume whose key isn't stored on the same disk, for example LUKS unlocked over SSH
   after boot. Whoever controls the running host can still read its memory.
 - **The signal-cli socket is unauthenticated.** Keep it a unix socket or on the compose
@@ -359,12 +365,16 @@ then the bot.
   received files, Open WebUI chats it created (`DM-…`, `Stay-…`), and generated images in its
   Open WebUI account. Once, by hand, with the bot and signal-cli stopped:
   1. Move signal-cli's data directory and the bot's state to an encrypted volume (see Privacy).
-  2. Overwrite the free space of every disk that held them:
+  2. Delete signal-cli's old download folders. With Docker, the memory-only volumes hide them
+     but don't remove them: `rm -rf signal-cli-config/attachments signal-cli-config/avatars
+     signal-cli-config/stickers` with the containers stopped. The systemd unit replaces them
+     itself on first start.
+  3. Overwrite the free space of every disk that held them:
      `dd if=/dev/zero of=<mount>/wipe bs=4M; rm <mount>/wipe; sync`, plus `fstrim <mount>` on
      SSDs. Delete filesystem snapshots and VPS backups from that time too.
-  3. In Open WebUI's data directory, empty `cache/image/generations/` and reset the vector
+  4. In Open WebUI's data directory, empty `cache/image/generations/` and reset the vector
      storage (*Admin → Documents*).
-  4. Versions before December 2026 logged phone numbers in errors. Clear the logs:
+  5. Versions before December 2026 logged phone numbers in errors. Clear the logs:
      `journalctl --rotate && journalctl --vacuum-time=1s`, or recreate the containers.
 - **From signal-cli-rest-api:** the bot now talks to a signal-cli daemon. Set
   `SIGNAL_CLI_SOCKET` or `SIGNAL_CLI_TCP` (`SIGNAL_API_URL` and `POLL_INTERVAL` are gone), and

@@ -1,3 +1,20 @@
+# Nothing from chats reaches the host's disk: both containers have read-only root
+# filesystems, and everything signal-cli downloads (attachments, avatars, stickers) and the
+# call sockets live in memory (tmpfs). Only signal-cli's account and the bot's encrypted
+# settings are on disk.
+x-memory-only: &memory-only
+  driver_opts:
+    type: tmpfs
+    device: tmpfs
+    o: "uid=1000,gid=1000,mode=0700"
+
+# Logs carry no message content or numbers; keep little of them anyway.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "1m"
+    max-file: "1"
+
 services:
   signal-cli:
     build:
@@ -6,13 +23,23 @@ services:
       dockerfile: deploy/signal-cli.Dockerfile
     restart: unless-stopped
     # JSON-RPC on the compose network only. It is unauthenticated: never publish this port.
-    command: ["-a", "${SIGNAL_PHONE_NUMBER}", "daemon", "--tcp", "0.0.0.0:7583",
-              "--receive-mode=manual"]
+    # --disable-send-log: signal-cli otherwise keeps sent messages in its database for a day,
+    # to resend them if a recipient can't decrypt them.
+    command: ["-a", "${SIGNAL_PHONE_NUMBER}", "--disable-send-log", "daemon",
+              "--tcp", "0.0.0.0:7583", "--receive-mode=manual"]
+    read_only: true
+    tmpfs:
+      # libsignal_jni is extracted here and executed; Docker's tmpfs is noexec by default
+      - /tmp:exec
+    logging: *logging
     volumes:
       - ./signal-cli-config:/data
       # Received files live in memory only, stored encrypted with a key only signal-cli's
       # memory holds, and the bot deletes them after use
       - attachments:/data/attachments
+      # Profile pictures and sticker packs: fetched again when needed after a restart
+      - avatars:/data/avatars
+      - stickers:/data/stickers
       # Call audio sockets, one per call; the bot connects to them at the same path
       - call-sockets:/run/signal-calls
 
@@ -40,6 +67,10 @@ services:
       # Optional: a music endpoint for songs; empty = off
       - SONG_API_URL=
       - SONG_API_KEY=
+    read_only: true
+    tmpfs:
+      - /tmp
+    logging: *logging
     volumes:
       # Settings, character cards and the picked personas survive container rebuilds
       - bot-data:/data
@@ -52,13 +83,7 @@ services:
 
 volumes:
   bot-data:
-  attachments:
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
-      o: "uid=1000,gid=1000,mode=0700"
-  call-sockets:
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
-      o: "uid=1000,gid=1000,mode=0700"
+  attachments: *memory-only
+  avatars: *memory-only
+  stickers: *memory-only
+  call-sockets: *memory-only

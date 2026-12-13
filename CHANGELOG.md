@@ -11,6 +11,11 @@ settings keep their old names working.
   host by itself), `connection auto` goes back to the priority list. Models are lettered per
   connection (`use a`), and `use default` resets a chat's model. The help and `connection` say
   which connection and model answered last.
+- Nothing signal-cli downloads touches the disk: avatars and sticker packs join attachments
+  in memory (tmpfs volumes in Docker, the runtime directory under systemd), signal-cli runs
+  with `--disable-send-log`, and both containers have read-only root filesystems. Docker
+  logs are capped at 1 MB.
+- CI builds the signal-cli image too (set `SUBMODULES_TOKEN` while the forks are private).
 - Model lists: `OLLAMA_MODEL` (and `VISION_MODEL`, `AUDIO_MODEL`) take models in priority order;
   when one is offline or fails the next answers, and one that just failed is skipped for a
   minute. A streamed answer only moves on before its first words. `CALL_MODEL` sets the models
