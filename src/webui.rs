@@ -97,7 +97,10 @@ pub fn set_connections(spec: &str) {
 }
 
 pub fn connections() -> Vec<Connection> {
-    CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    CONNECTIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// What a chat picked: a connection (1-based, 0 = automatic, the whole default list in order)
@@ -125,7 +128,11 @@ impl Choice {
     }
 
     pub fn encode(&self) -> String {
-        format!("{}|{}", self.connection, self.model.as_deref().unwrap_or(""))
+        format!(
+            "{}|{}",
+            self.connection,
+            self.model.as_deref().unwrap_or("")
+        )
     }
 
     /// The connection it pins, when that one is configured.
@@ -154,7 +161,10 @@ static LAST_ANSWER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new
 
 /// The model that wrote the latest answer.
 pub fn last_answer() -> String {
-    LAST_ANSWER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    LAST_ANSWER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// True while `model` is being skipped because it just failed.

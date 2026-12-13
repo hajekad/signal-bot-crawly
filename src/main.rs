@@ -752,11 +752,15 @@ fn main() {
                     }
                     let _ = signal::send_message(
                         send_id,
-                        &format!("Back to the default model. {}", state_line(Some(&choice.encode()), &config.model)),
+                        &format!(
+                            "Back to the default model. {}",
+                            state_line(Some(&choice.encode()), &config.model)
+                        ),
                     );
                 }
                 Command::Use(model_name)
-                    if model_name.len() == 1 && model_name.chars().all(|c| c.is_ascii_alphabetic()) =>
+                    if model_name.len() == 1
+                        && model_name.chars().all(|c| c.is_ascii_alphabetic()) =>
                 {
                     let prefix = if group.is_none() { "" } else { "@bot " };
                     let mut choice = webui::Choice::parse(group_models.get(target_id));
@@ -1682,7 +1686,10 @@ fn learn_people(known: &mut Vec<(String, String)>, msg: &signal::Message, bot_uu
 /// Tells the model how to tag people and who can be tagged.
 fn tagging_hint(known: &[(String, String)]) -> String {
     if known.is_empty() {
-        return format!("You can't tag anyone in this group yet. {}", SHORT_AND_COMMANDS);
+        return format!(
+            "You can't tag anyone in this group yet. {}",
+            SHORT_AND_COMMANDS
+        );
     }
     let names: Vec<&str> = known.iter().map(|(n, _)| n.as_str()).collect();
     format!(
@@ -2530,17 +2537,29 @@ fn connections_text(raw: Option<&str>, default: &str, prefix: &str) -> String {
     let mut out = String::from("**Connections:**\n\n");
     out.push_str(&format!(
         "0. Automatic: the priority list{}\n",
-        if choice.pinned().is_none() { " _(picked)_" } else { "" }
+        if choice.pinned().is_none() {
+            " _(picked)_"
+        } else {
+            ""
+        }
     ));
     for (i, c) in list.iter().enumerate() {
         out.push_str(&format!(
             "{}. {}{}\n",
             i + 1,
             c.name,
-            if choice.connection == i + 1 { " _(picked)_" } else { "" }
+            if choice.connection == i + 1 {
+                " _(picked)_"
+            } else {
+                ""
+            }
         ));
         for (j, m) in c.models.iter().enumerate() {
-            let note = if webui::recently_failed(m) { " _(not answering just now)_" } else { "" };
+            let note = if webui::recently_failed(m) {
+                " _(not answering just now)_"
+            } else {
+                ""
+            };
             let on = if choice.connection == i + 1 && choice.model.as_deref() == Some(m.as_str()) {
                 " _(picked)_"
             } else {
@@ -2949,9 +2968,16 @@ mod tests {
     #[test]
     fn test_command_lines() {
         let known = vec![("Helperbot".to_string(), "u1".to_string())];
-        let text = "I understand now. Let me try again with the correct format:\n\n@Helperbot /usage";
-        assert_eq!(super::command_lines(text, &known), vec!["@Helperbot /usage"]);
-        assert_eq!(super::command_lines("`@Helperbot /help`", &known), vec!["@Helperbot /help"]);
+        let text =
+            "I understand now. Let me try again with the correct format:\n\n@Helperbot /usage";
+        assert_eq!(
+            super::command_lines(text, &known),
+            vec!["@Helperbot /usage"]
+        );
+        assert_eq!(
+            super::command_lines("`@Helperbot /help`", &known),
+            vec!["@Helperbot /help"]
+        );
         assert!(super::command_lines("@Helperbot how are you?", &known).is_empty());
         assert!(super::command_lines("use /help, @Helperbot", &known).is_empty());
         assert!(super::command_lines("@Someone /help", &known).is_empty());
