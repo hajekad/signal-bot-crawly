@@ -583,7 +583,7 @@ fn main() {
                              *{}search <query>* — Search the web\n\
                              *{}imagine <prompt>* — Generate an image\n\
                              *{}models* — List available LLMs\n\
-                             *{}use <model>* — Switch LLM ("use default" resets)\n\
+                             *{}use <model>* — Switch LLM (use default resets)\n\
                              *{}voices* — List voices; *{}voice <name>* — Pick one\n\
                              *{}stay* — Join the conversation and listen\n\
                              *{}shut* — Leave and wipe session memory\n\
