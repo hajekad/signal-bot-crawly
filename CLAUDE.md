@@ -27,6 +27,8 @@ cargo clippy
 
 ## Required Environment Variables
 
+The main ones; README's Configuration section is the full list, and CI fails when the code reads a variable it doesn't name (`tests/settings_documented.rs`).
+
 | Variable | Required | Default | Purpose |
 |----------|----------|---------|---------|
 | `SIGNAL_PHONE_NUMBER` | Yes | — | Bot's registered Signal phone number |
@@ -46,7 +48,7 @@ cargo clippy
 | `SONG_API_URL` / `SONG_API_KEY` / `SONG_MODELS` | No | off / off / `google/lyria-3-pro` | `generate_song` model-run endpoint (`CLOUDFLARE_*` still read) |
 | `MCP_CONFIG` | No | `~/.config/signal-bot-crawly/mcp.json` | Extra MCP servers (standard `mcpServers` JSON) |
 | `OPEN_WEBUI_URL` | No | `http://open-webui:8080` | Open WebUI endpoint |
-| `OLLAMA_MODEL` | No | `gpt-oss:20b` | Default LLM model |
+| `OLLAMA_MODEL` | No | `gurubot/jackrong-qwen3.5-claude-reasoning:latest` | Chat models in priority order, comma separated |
 | `BOT_NAME` | No | its Signal profile name | Only when the bot's profile has no name. With a persona, the persona's name comes first |
 | `SCHEDULE` | No | `weekly` | Summary frequency: daily/weekly/monthly |
 | `SUMMARY_PROMPT` | No | built-in | Custom system prompt for summarization |
