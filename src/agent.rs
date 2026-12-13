@@ -851,9 +851,7 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                     .to_string()
             } else {
                 IMAGES_THIS_ANSWER.with(|n| n.set(made + 1));
-                match generate_image(s, &args)
-                    .and_then(|(m, png)| check_image(&png).map(|_| (m, png)))
-                {
+                match make_image(s, &args) {
                     Ok((_, png)) => {
                         let request = args["prompt"].as_str().unwrap_or("").to_string();
                         remember_image(to, &png, &request);
@@ -997,8 +995,7 @@ pub fn execute_detached(name: &str, arguments: &str, to: &str, context: &str) ->
 /// image; with what the vision model sees in it, when it could look.
 pub fn create_image(chat: &str, args: &Value) -> Result<(Vec<u8>, Option<String>), String> {
     let s = settings();
-    let (_, png) = generate_image(s, args)?;
-    check_image(&png)?;
+    let (_, png) = make_image(s, args)?;
     let request = args["prompt"].as_str().unwrap_or("").to_string();
     remember_image(chat, &png, &request);
     let seen = look(s, &png, &request, "");
@@ -1098,7 +1095,7 @@ fn blank_check(px: &[u8]) -> Result<(), String> {
     match (lo, hi) {
         (Some(lo), Some(hi)) if hi <= 12 || hi - lo <= 2 => Err(
             "the image came back blank (one flat colour, usually the image service's filter \
-             blocking the prompt). Nothing was sent. Rephrase it or try the other model."
+             blocking the prompt), on every model tried. Nothing was sent. Rephrase the prompt."
                 .to_string(),
         ),
         _ => Ok(()),
@@ -1588,6 +1585,37 @@ fn read_skill_file(s: &Settings, skill: &Skill, file: &str) -> Result<String, St
         Ok((status, _)) => Err(format!("Could not read {} (HTTP {}).", file, status)),
         Err(e) => Err(format!("Could not read {}: {}", file, e)),
     }
+}
+
+/// A checked image: a blank or broken result is retried once on the same model, then on
+/// each other allowed model, before giving up.
+fn make_image(s: &Settings, args: &Value) -> Result<(String, Vec<u8>), String> {
+    let first = args["model"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .filter(|m| s.image_models.is_empty() || s.image_models.iter().any(|w| w == m))
+        .unwrap_or(&s.image_model)
+        .to_string();
+    let mut models = vec![first.clone(), first.clone()];
+    if !s.image_api_url.is_empty() {
+        models.extend(s.image_models.iter().filter(|m| **m != first).cloned());
+    } else {
+        models.truncate(2);
+    }
+    let mut last = String::new();
+    for model in models {
+        let mut try_args = args.clone();
+        try_args["model"] = json!(model);
+        match generate_image(s, &try_args).and_then(|(m, png)| check_image(&png).map(|_| (m, png)))
+        {
+            Ok(made) => return Ok(made),
+            Err(e) => {
+                eprintln!("Image attempt failed, trying again");
+                last = e;
+            }
+        }
+    }
+    Err(last)
 }
 
 /// (model used, image bytes) from the image API, or Open WebUI's engine when none is set.
