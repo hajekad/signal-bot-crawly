@@ -278,7 +278,8 @@ Everything is set through environment variables. Only the first two are required
 | `SIGNAL_PHONE_NUMBER` | *required* | The bot's Signal number |
 | `OPEN_WEBUI_API_KEY` | *required* | The bot user's Open WebUI API key |
 | `OPEN_WEBUI_URL` | `http://open-webui:8080` | Open WebUI, on localhost or a private network (plain HTTP) |
-| `OLLAMA_MODEL` | | Chat models in priority order, comma separated (`own-box-model, hosted-model`): the first that answers wins, and when one is offline or fails the next takes over. One that just failed is skipped for a minute. A chat's `use <model>` goes first, the list after it |
+| `OLLAMA_MODEL` | | Chat models in priority order, comma separated (`own-box-model, hosted-model`): the first that answers wins, and when one is offline or fails the next takes over. One that just failed is skipped for a minute. `LOCAL_MODELS` first, then a chat's `use <model>`, then the list; `use default` resets a chat |
+| `LOCAL_MODELS` | | Models on your own hardware, always tried first, even before a model a chat picked with `use`; they are skipped at once while offline |
 | `CALL_MODEL` | the chat's | Models for calls instead, same format: e.g. without a slow thinking model, since calls need the first words fast |
 | `BOT_STATE_KEY` | the API key | Encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |
 | `BOT_STORE_PATH` | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; cards go in `cards/` next to it |

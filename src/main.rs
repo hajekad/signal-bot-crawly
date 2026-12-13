@@ -47,6 +47,8 @@ fn main() {
         }
     };
 
+    webui::set_local_models(&config.local_models);
+
     // ring builds anywhere without cmake; it lacks only post-quantum key exchange
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -581,7 +583,7 @@ fn main() {
                              *{}search <query>* — Search the web\n\
                              *{}imagine <prompt>* — Generate an image\n\
                              *{}models* — List available LLMs\n\
-                             *{}use <model>* — Switch LLM\n\
+                             *{}use <model>* — Switch LLM ("use default" resets)\n\
                              *{}voices* — List voices; *{}voice <name>* — Pick one\n\
                              *{}stay* — Join the conversation and listen\n\
                              *{}shut* — Leave and wipe session memory\n\
@@ -711,6 +713,13 @@ fn main() {
                             );
                         }
                     }
+                }
+                Command::Use(model_name) if model_name.eq_ignore_ascii_case("default") => {
+                    group_models.remove(target_id);
+                    let _ = signal::send_message(
+                        send_id,
+                        "Back to the default models for this group.",
+                    );
                 }
                 Command::Use(model_name) => {
                     // Validate the model exists
@@ -3395,6 +3404,7 @@ mod tests {
             require_zdr: true,
             model: "test".to_string(),
             call_model: String::new(),
+            local_models: String::new(),
             signal_phone: "+1234567890".to_string(),
             bot_name: "TestBot".to_string(),
             schedule: config::Schedule::Weekly,

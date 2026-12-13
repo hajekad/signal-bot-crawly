@@ -67,12 +67,25 @@ pub fn model_list(models: &str) -> Vec<&str> {
     list
 }
 
-/// A chat's models: its own choice first (from `use`), then the default list as fallback.
+/// Models on our own hardware (`LOCAL_MODELS`): tried before anything a chat picked, and skipped
+/// at once while they are offline.
+static LOCAL_MODELS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn set_local_models(models: &str) {
+    *LOCAL_MODELS.lock().unwrap_or_else(|e| e.into_inner()) = models.to_string();
+}
+
+/// A chat's models: the local ones first, then its own choice (from `use`), then the default
+/// list as fallback.
 pub fn chat_models(chosen: Option<&str>, default: &str) -> String {
-    match chosen.filter(|c| !c.trim().is_empty()) {
-        Some(c) => format!("{},{}", c, default),
-        None => default.to_string(),
-    }
+    let local = LOCAL_MODELS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let chosen = chosen.map(str::trim).filter(|c| !c.is_empty());
+    [Some(local.as_str()), chosen, Some(default)]
+        .into_iter()
+        .flatten()
+        .filter(|m| !m.is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The models to try, in order: the ones that failed in the last minute go last.
@@ -707,6 +720,10 @@ mod tests {
         assert_eq!(chat_models(None, "a,b"), "a,b");
         assert_eq!(chat_models(Some(" "), "a"), "a");
         assert_eq!(model_list(&chat_models(Some("a"), "a,b")), vec!["a", "b"]);
+        super::set_local_models("home");
+        assert_eq!(model_list(&chat_models(Some("x"), "home,b")), vec!["home", "x", "b"]);
+        assert_eq!(model_list(&chat_models(None, "b")), vec!["home", "b"]);
+        super::set_local_models("");
     }
 
     #[test]
