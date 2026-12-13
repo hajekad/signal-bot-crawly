@@ -1,10 +1,10 @@
 [package]
 name = "signal-bot-crawly"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Self-hosted Signal bot bridging group chats with Open WebUI for LLM summaries, web search, and image generation. Rust with a few standard crates (serde_json, RustCrypto, regex, base64)."
-license = "AGPL-3.0-only"
+license = "MPL-2.0"
 repository = "https://github.com/hajekad/signal-bot-crawly"
 readme = "README.md"
 

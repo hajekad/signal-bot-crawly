@@ -1,4 +1,4 @@
-//! Speech: recognition and synthesis on OpenRouter, always with zero data retention. Used
+//! Speech: recognition and synthesis on an OpenAI-compatible audio API, with zero data retention. Used
 //! for voice-message replies and calls. Audio is converted over pipes, never written to disk.
 
 use crate::{audio, mcp, webui};
@@ -9,7 +9,7 @@ use std::time::Duration;
 
 #[derive(Clone)]
 pub struct Settings {
-    /// OpenRouter's API base, e.g. https://openrouter.ai/api/v1
+    /// The audio API's base URL (SPEECH_API_URL)
     pub api_url: String,
     /// Empty: no speech
     pub api_key: String,
@@ -18,7 +18,7 @@ pub struct Settings {
     pub tts_voice: String,
 }
 
-/// A voice Crawly can speak in: on OpenRouter, zero data retention.
+/// A voice Crawly can speak in, from the speech API's catalog (zero data retention).
 pub struct Voice {
     pub name: &'static str,
     /// Model for voice messages (quality first)

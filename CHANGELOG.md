@@ -1,9 +1,27 @@
 # Changelog
 
-Still 0.x: the environment variables, the Docker layout and the call tunnel it depends on
-are still changing, and calls rely on a third-party signal-call-tunnel fork.
+Still 0.x: the environment variables and the Docker layout can still change; renamed
+settings keep their old names working.
 
 ## [Unreleased]
+
+### Added
+- Connections: `CONNECTIONS` names the hosts behind your models. `connection` lists them,
+  `connection <n>` picks one for a chat (it stays picked and the bot never moves to another
+  host by itself), `connection auto` goes back to the priority list. Models are lettered per
+  connection (`use a`), and `use default` resets a chat's model. The help and `connection` say
+  which connection and model answered last.
+- Nothing signal-cli downloads touches the disk: avatars and sticker packs join attachments
+  in memory (tmpfs volumes in Docker, the runtime directory under systemd), signal-cli runs
+  with `--disable-send-log`, and both containers have read-only root filesystems. Docker
+  logs are capped at 1 MB.
+- CI builds the signal-cli image too (set `SUBMODULES_TOKEN` while the forks are private).
+- Model lists: `OLLAMA_MODEL` (and `VISION_MODEL`, `AUDIO_MODEL`) take models in priority order;
+  when one is offline or fails the next answers, and one that just failed is skipped for a
+  minute. A streamed answer only moves on before its first words. `CALL_MODEL` sets the models
+  for calls.
+
+## [0.4.0] 2026-12-13
 
 ### Added
 - Stickers people send are seen like pictures; `view_profile` reads a member's profile
@@ -28,6 +46,8 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
   the Docker image builds both.
 
 ### Changed
+- Provider-neutral settings: `SPEECH_API_URL`/`SPEECH_API_KEY` and `SONG_API_URL`/`SONG_API_KEY` (the `OPENROUTER_*` and `CLOUDFLARE_*` names still work). README rewritten for the full scope.
+- License: MPL-2.0 (was AGPL-3.0), with the contributors' agreement.
 - Calls speak at once: the answer streams from the model and each sentence goes to speech
   synthesis as soon as it's written; the opening is made while the call rings and plays the
   moment it's picked up; a persona's voice is picked when the persona is, never holding up a
@@ -38,11 +58,10 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
 - The bot's name is the one on its Signal profile (`BOT_NAME` only if that has none); with a
   persona, the persona's name. Being called by name in stay mode and group calls follows it.
 - `TTS_VOICE` names a voice from the list (default `jessica`); `TTS_MODEL` is gone.
-- Nothing signal-cli downloads touches the disk: avatars and sticker packs join attachments
-  in memory (tmpfs volumes in Docker, the runtime directory under systemd), signal-cli runs
-  with `--disable-send-log`, and both containers have read-only root filesystems. Docker
-  logs are capped at 1 MB.
-- CI builds the signal-cli image too (set `SUBMODULES_TOKEN` while the forks are private).
+
+### Fixed
+- Blank (all-black) images from the image service's filter are no longer sent; they're retried once, then on the other image models. JPEGs are sent as JPEG, not labelled PNG.
+- Group calls: Crawly leaves the call properly when it hangs up, so the call no longer lingers with a Join button.
 
 ## [0.3.0] 2026-12-11
 
@@ -50,9 +69,9 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
 - Agent tools: web search, `read_page`, art-directed images checked by a vision model,
   Open WebUI skills and any MCP server (`IMAGE_MODELS`, `VISION_MODEL`, `MCP_CONFIG`).
 - Audio: voice messages and music are heard (`AUDIO_MODEL`); voice messages get voice
-  replies; `generate_song` on Cloudflare's AI API (`SONG_MODELS`).
+  replies; `generate_song` (`SONG_API_URL`, `SONG_MODELS`).
 - Signal calls: 1:1 calls with speech in and out, background tools and the camera
-  (`OPENROUTER_API_KEY`, `CALLS`).
+  (`SPEECH_API_URL`, `CALLS`).
 - Groups: swipe-replies, emoji reactions, reply chains and quotes reach the model, stable
   aliases for unnamed people, a `reset` command, compaction of long histories.
 - Docker: ffmpeg in the bot image; the signal-cli image builds a pipe-mode call tunnel and

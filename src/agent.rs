@@ -47,8 +47,7 @@ pub struct Settings {
     pub vision_model: String,
     /// Model that listens to audio people send (empty: none)
     pub audio_model: String,
-    /// Cloudflare's AI endpoint for generate_song: it runs music models with zero data
-    /// retention, which OpenRouter can't. Off without a URL and token.
+    /// The model-run endpoint for generate_song (SONG_API_URL). Off without a URL and key.
     pub song_api_url: String,
     pub song_api_key: String,
     /// Music models in order; the next one is tried when one fails or refuses
@@ -851,9 +850,7 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                     .to_string()
             } else {
                 IMAGES_THIS_ANSWER.with(|n| n.set(made + 1));
-                match generate_image(s, &args)
-                    .and_then(|(m, png)| check_image(&png).map(|_| (m, png)))
-                {
+                match make_image(s, &args) {
                     Ok((_, png)) => {
                         let request = args["prompt"].as_str().unwrap_or("").to_string();
                         remember_image(to, &png, &request);
@@ -997,8 +994,7 @@ pub fn execute_detached(name: &str, arguments: &str, to: &str, context: &str) ->
 /// image; with what the vision model sees in it, when it could look.
 pub fn create_image(chat: &str, args: &Value) -> Result<(Vec<u8>, Option<String>), String> {
     let s = settings();
-    let (_, png) = generate_image(s, args)?;
-    check_image(&png)?;
+    let (_, png) = make_image(s, args)?;
     let request = args["prompt"].as_str().unwrap_or("").to_string();
     remember_image(chat, &png, &request);
     let seen = look(s, &png, &request, "");
@@ -1066,32 +1062,47 @@ fn check_image(bytes: &[u8]) -> Result<(), String> {
     if image_kind(bytes).is_none() {
         return Err("the image model gave no image file".to_string());
     }
-    if audio::has_ffmpeg()
-        && audio::ffmpeg(
-            bytes,
-            &[
-                "-i",
-                "pipe:0",
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=16:16",
-                "-pix_fmt",
-                "gray",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ],
-        )
-        .is_none_or(|px| px.len() != 256)
-    {
-        return Err("the image file doesn't decode".to_string());
+    if !audio::has_ffmpeg() {
+        return Ok(());
     }
-    Ok(())
+    let px = audio::ffmpeg(
+        bytes,
+        &[
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=16:16",
+            "-pix_fmt",
+            "gray",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ],
+    );
+    match px {
+        Some(px) if px.len() == 256 => blank_check(&px),
+        _ => Err("the image file doesn't decode".to_string()),
+    }
+}
+
+/// Image services hand back a plain black (or one-colour) frame when their filter blocks a
+/// prompt; that's not worth sending.
+fn blank_check(px: &[u8]) -> Result<(), String> {
+    let (lo, hi) = (px.iter().min().copied(), px.iter().max().copied());
+    match (lo, hi) {
+        (Some(lo), Some(hi)) if hi <= 12 || hi - lo <= 2 => Err(
+            "the image came back blank (one flat colour, usually the image service's filter \
+             blocking the prompt), on every model tried. Nothing was sent. Rephrase the prompt."
+                .to_string(),
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// An image's MIME type and file extension, from its first bytes.
-fn image_kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+pub fn image_kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if bytes.starts_with(b"\x89PNG") {
         Some(("image/png", "png"))
     } else if bytes.starts_with(b"\xFF\xD8\xFF") {
@@ -1345,8 +1356,8 @@ fn rewrite_song_request(
     ))
 }
 
-/// One song from `model` on Cloudflare. The answer is a link to the audio, fetched right away.
-/// Gateway logging is off for the request.
+/// One song from `model` on the song endpoint. The answer is a link to the audio, fetched
+/// right away. Gateway logging is off for the request.
 fn song_from_model(
     s: &Settings,
     model: &str,
@@ -1573,6 +1584,37 @@ fn read_skill_file(s: &Settings, skill: &Skill, file: &str) -> Result<String, St
         Ok((status, _)) => Err(format!("Could not read {} (HTTP {}).", file, status)),
         Err(e) => Err(format!("Could not read {}: {}", file, e)),
     }
+}
+
+/// A checked image: a blank or broken result is retried once on the same model, then on
+/// each other allowed model, before giving up.
+fn make_image(s: &Settings, args: &Value) -> Result<(String, Vec<u8>), String> {
+    let first = args["model"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .filter(|m| s.image_models.is_empty() || s.image_models.iter().any(|w| w == m))
+        .unwrap_or(&s.image_model)
+        .to_string();
+    let mut models = vec![first.clone(), first.clone()];
+    if !s.image_api_url.is_empty() {
+        models.extend(s.image_models.iter().filter(|m| **m != first).cloned());
+    } else {
+        models.truncate(2);
+    }
+    let mut last = String::new();
+    for model in models {
+        let mut try_args = args.clone();
+        try_args["model"] = json!(model);
+        match generate_image(s, &try_args).and_then(|(m, png)| check_image(&png).map(|_| (m, png)))
+        {
+            Ok(made) => return Ok(made),
+            Err(e) => {
+                eprintln!("Image attempt failed, trying again");
+                last = e;
+            }
+        }
+    }
+    Err(last)
 }
 
 /// (model used, image bytes) from the image API, or Open WebUI's engine when none is set.
@@ -1944,26 +1986,31 @@ mod tests {
         if !audio::has_ffmpeg() {
             return;
         }
-        let png = audio::ffmpeg(
-            &[200u8; 8 * 8 * 3],
-            &[
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-s",
-                "8x8",
-                "-i",
-                "pipe:0",
-                "-f",
-                "image2pipe",
-                "-c:v",
-                "png",
-                "pipe:1",
-            ],
-        )
-        .unwrap();
-        assert!(check_image(&png).is_ok());
+        let to_png = |rgb: &[u8]| {
+            audio::ffmpeg(
+                rgb,
+                &[
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-s",
+                    "8x8",
+                    "-i",
+                    "pipe:0",
+                    "-f",
+                    "image2pipe",
+                    "-c:v",
+                    "png",
+                    "pipe:1",
+                ],
+            )
+            .unwrap()
+        };
+        let gradient: Vec<u8> = (0..8 * 8 * 3).map(|i| (i * 4) as u8).collect();
+        assert!(check_image(&to_png(&gradient)).is_ok());
+        assert!(check_image(&to_png(&[0u8; 8 * 8 * 3])).is_err());
+        assert!(check_image(&to_png(&[200u8; 8 * 8 * 3])).is_err());
     }
 
     /// A real song on Cloudflare, through the retrying, checking path:
@@ -2064,6 +2111,17 @@ mod tests {
         let minimax = song_input("minimax/music-2.6", "lofi", None);
         assert_eq!(minimax["is_instrumental"], json!(true));
         assert!(minimax.get("lyrics").is_none());
+    }
+
+    #[test]
+    fn test_blank_check() {
+        assert!(blank_check(&[0; 256]).is_err());
+        assert!(blank_check(&[200; 256]).is_err());
+        let mut dark: Vec<u8> = vec![3; 256];
+        dark[17] = 9;
+        assert!(blank_check(&dark).is_err());
+        let picture: Vec<u8> = (0..=255).collect();
+        assert!(blank_check(&picture).is_ok());
     }
 
     #[test]

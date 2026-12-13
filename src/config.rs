@@ -14,6 +14,9 @@ pub struct Config {
     /// Ask the provider router for zero data retention on every request (REQUIRE_ZDR, default on)
     pub require_zdr: bool,
     pub model: String,
+    /// Models for calls instead of the chat's, e.g. without a slow thinking model (CALL_MODEL)
+    pub call_model: String,
+    pub connections: String,
     pub signal_phone: String,
     pub bot_name: String,
     pub schedule: Schedule,
@@ -147,18 +150,27 @@ impl Config {
             Ok(m) if !m.trim().is_empty() => m.trim().to_string(),
             _ => "xiaomi/mimo-v2.6-pro".to_string(),
         };
-        // Songs: Cloudflare's AI API, which runs the music models with zero data retention
-        let song_api_url = match env::var("CLOUDFLARE_ACCOUNT_ID") {
-            Ok(id) if !id.trim().is_empty() => format!(
-                "https://api.cloudflare.com/client/v4/accounts/{}/ai/run",
-                id.trim()
-            ),
-            _ => String::new(),
+        let var = |name: &str| {
+            env::var(name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
         };
-        let song_api_key = env::var("CLOUDFLARE_API_TOKEN")
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        // Songs: a model-run endpoint taking {"model", "input"}. The CLOUDFLARE_* names are
+        // the older way to set it.
+        let song_api_url = var("SONG_API_URL")
+            .or_else(|| {
+                var("CLOUDFLARE_ACCOUNT_ID").map(|id| {
+                    format!(
+                        "https://api.cloudflare.com/client/v4/accounts/{}/ai/run",
+                        id
+                    )
+                })
+            })
+            .unwrap_or_default();
+        let song_api_key = var("SONG_API_KEY")
+            .or_else(|| var("CLOUDFLARE_API_TOKEN"))
+            .unwrap_or_default();
         let mut song_models: Vec<String> = env::var("SONG_MODELS")
             .unwrap_or_default()
             .split(',')
@@ -175,14 +187,30 @@ impl Config {
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| default.to_string())
         };
+        // Speech: an OpenAI-compatible audio API (/audio/transcriptions, /audio/speech).
+        // OPENROUTER_API_KEY and OPENROUTER_URL are the older names.
+        let legacy_speech_key = var("OPENROUTER_API_KEY");
+        let speech_key = var("SPEECH_API_KEY")
+            .or(legacy_speech_key.clone())
+            .unwrap_or_default();
+        let speech_url = var("SPEECH_API_URL")
+            .or_else(|| var("OPENROUTER_URL"))
+            .or_else(|| {
+                legacy_speech_key
+                    .as_ref()
+                    .map(|_| "https://openrouter.ai/api/v1".to_string())
+            })
+            .unwrap_or_default();
+        if !speech_key.is_empty() && speech_url.is_empty() {
+            eprintln!("Warning: SPEECH_API_KEY is set without SPEECH_API_URL; speech is off");
+        }
         let speech = crate::voice::Settings {
-            api_url: pick("OPENROUTER_URL", "https://openrouter.ai/api/v1")
-                .trim_end_matches('/')
-                .to_string(),
-            api_key: env::var("OPENROUTER_API_KEY")
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
+            api_url: speech_url.trim_end_matches('/').to_string(),
+            api_key: if speech_url.is_empty() {
+                String::new()
+            } else {
+                speech_key
+            },
             stt_model: pick("STT_MODEL", "mistralai/voxtral-mini-transcribe-3-0"),
             tts_voice: pick("TTS_VOICE", "jessica"),
         };
@@ -349,6 +377,9 @@ impl Config {
         let model = env::var("OLLAMA_MODEL")
             .unwrap_or_else(|_| "gurubot/jackrong-qwen3.5-claude-reasoning:latest".to_string());
 
+        let call_model = var("CALL_MODEL").unwrap_or_default();
+        let connections = var("CONNECTIONS").unwrap_or_default();
+
         let group_refresh_interval = match env::var("GROUP_REFRESH_INTERVAL") {
             Ok(val) => val.parse::<u64>().map_err(|_| {
                 format!("Invalid GROUP_REFRESH_INTERVAL '{}': must be a number", val)
@@ -366,6 +397,8 @@ impl Config {
             state_key,
             require_zdr,
             model,
+            call_model,
+            connections,
             signal_phone,
             bot_name,
             schedule,

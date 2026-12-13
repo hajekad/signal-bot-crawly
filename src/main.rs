@@ -47,6 +47,8 @@ fn main() {
         }
     };
 
+    webui::set_connections(&config.connections);
+
     // ring builds anywhere without cmake; it lacks only post-quantum key exchange
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -164,6 +166,7 @@ fn main() {
             endpoint: config.signal_cli.clone(),
             dm_allow: config.dm_allow.clone(),
             model: config.model.clone(),
+            call_model: config.call_model.clone(),
             bot_name: config.bot_name.clone(),
             dm_prompt: config.dm_prompt.clone(),
             store_path: store_path.clone(),
@@ -188,7 +191,7 @@ fn main() {
     let mut sessions = memory::SessionManager::new();
     for g in &groups {
         if group_models.get(&stay_key(&g.id)).is_some() {
-            let model = group_models.get(&g.id).unwrap_or(config.model.as_str());
+            let model = &webui::chat_models(group_models.get(&g.id), &config.model);
             sessions.start_stay(&g.id, model, 0);
             println!("Stay mode restored");
         }
@@ -299,7 +302,7 @@ fn main() {
                 log.push(memory::ChatMessage::new("assistant", "(The call ended.)"));
                 call::note_history(&chat, "", log);
             } else {
-                let model = group_models.get(&chat).unwrap_or(config.model.as_str());
+                let model = &webui::chat_models(group_models.get(&chat), &config.model);
                 let session = sessions.get_or_create_dm(&chat, model);
                 session
                     .messages
@@ -557,8 +560,6 @@ fn main() {
 
             match cmd {
                 Command::Help => {
-                    let current_model =
-                        group_models.get(target_id).unwrap_or(config.model.as_str());
                     let is_dm = group.is_none();
                     let prefix = if is_dm { "" } else { "@bot " };
                     let fact_check_line = if is_dm {
@@ -573,12 +574,15 @@ fn main() {
                     };
                     if let Err(e) = signal::send_message(send_id,
                         &format!(
-                            "**Available commands:**\n\n\
+                            "_Just ask: I search, read links, look at pictures, draw, make \
+                             songs, answer voice messages and calls, and call you when you ask._\n\n\
+                             **Shortcuts:**\n\n\
                              *{}summarize* — Summarize messages\n\
                              *{}search <query>* — Search the web\n\
                              *{}imagine <prompt>* — Generate an image\n\
                              *{}models* — List available LLMs\n\
-                             *{}use <model>* — Switch LLM\n\
+                             *{}use <model>* — Switch LLM (use default resets)\n\
+                             *{}connection* — List hosts; *{}connection <n>* — Pick one\n\
                              *{}voices* — List voices; *{}voice <name>* — Pick one\n\
                              *{}stay* — Join the conversation and listen\n\
                              *{}shut* — Leave and wipe session memory\n\
@@ -590,7 +594,9 @@ fn main() {
                              *{}remove character <n>* — Delete a character card\n\
                              _To add a character, send its card PNG{} (on desktop, renamed to .card)._\n\
                              *{}help* — Show this help message\n\n\
-                             _Current model: {}_\n_Persona: {}_{}",
+                             _{}_\n_Persona: {}_{}",
+                            prefix,
+                            prefix,
                             prefix,
                             prefix,
                             prefix,
@@ -612,7 +618,7 @@ fn main() {
                                 " and tag me in its caption"
                             },
                             prefix,
-                            current_model,
+                            state_line(group_models.get(target_id), &config.model),
                             persona.as_ref().map(|c| c.name.as_str()).unwrap_or("none"),
                             dm_note
                         ),
@@ -628,7 +634,7 @@ fn main() {
                     ) {
                         Ok(models) => {
                             let current =
-                                group_models.get(target_id).unwrap_or(config.model.as_str());
+                                &webui::chat_models(group_models.get(target_id), &config.model);
                             let list: String = models
                                 .iter()
                                 .map(|m| {
@@ -709,6 +715,75 @@ fn main() {
                         }
                     }
                 }
+                Command::Connection(arg) => {
+                    let prefix = if group.is_none() { "" } else { "@bot " };
+                    let raw = group_models.get(target_id).map(str::to_string);
+                    let reply = match arg {
+                        None => connections_text(raw.as_deref(), &config.model, prefix),
+                        Some(a) => match pick_connection(a) {
+                            Ok(n) => {
+                                let choice = webui::Choice {
+                                    connection: n,
+                                    model: None,
+                                };
+                                if n == 0 {
+                                    group_models.remove(target_id);
+                                } else {
+                                    group_models.set(target_id, &choice.encode());
+                                }
+                                format!(
+                                    "{}\n\n{}",
+                                    state_line(Some(&choice.encode()), &config.model),
+                                    connections_text(Some(&choice.encode()), &config.model, prefix)
+                                )
+                            }
+                            Err(e) => e,
+                        },
+                    };
+                    let _ = signal::send_message(send_id, &reply);
+                }
+                Command::Use(model_name) if model_name.eq_ignore_ascii_case("default") => {
+                    let mut choice = webui::Choice::parse(group_models.get(target_id));
+                    choice.model = None;
+                    if choice.connection == 0 {
+                        group_models.remove(target_id);
+                    } else {
+                        group_models.set(target_id, &choice.encode());
+                    }
+                    let _ = signal::send_message(
+                        send_id,
+                        &format!("Back to the default model. {}", state_line(Some(&choice.encode()), &config.model)),
+                    );
+                }
+                Command::Use(model_name)
+                    if model_name.len() == 1 && model_name.chars().all(|c| c.is_ascii_alphabetic()) =>
+                {
+                    let prefix = if group.is_none() { "" } else { "@bot " };
+                    let mut choice = webui::Choice::parse(group_models.get(target_id));
+                    let reply = match choice.pinned() {
+                        None => format!(
+                            "Pick a connection first with *{}connection <number>*; its models are lettered.",
+                            prefix
+                        ),
+                        Some(c) => {
+                            let i = (model_name.to_ascii_lowercase().as_bytes()[0] - b'a') as usize;
+                            match c.models.get(i) {
+                                Some(m) => {
+                                    choice.model = Some(m.clone());
+                                    group_models.set(target_id, &choice.encode());
+                                    format!("Now answering with *{}* on {}.", m, c.name)
+                                }
+                                None => format!(
+                                    "{} has {} model(s): a to {}.",
+                                    c.name,
+                                    c.models.len(),
+                                    (b'a' + c.models.len().saturating_sub(1) as u8) as char
+                                ),
+                            }
+                        }
+                    };
+                    let _ = signal::send_message(send_id, &reply);
+                }
                 Command::Use(model_name) => {
                     // Validate the model exists
                     let valid = match webui::list_models(
@@ -724,7 +799,9 @@ fn main() {
 
                     if valid {
                         println!("Model switched to '{}'", model_name);
-                        group_models.set(target_id, model_name);
+                        let mut choice = webui::Choice::parse(group_models.get(target_id));
+                        choice.model = Some(model_name.clone());
+                        group_models.set(target_id, &choice.encode());
                         let _ = signal::send_message(
                             send_id,
                             &format!("Model switched to *{}* for this group.", model_name),
@@ -740,7 +817,7 @@ fn main() {
                     }
                 }
                 Command::Summarize => {
-                    let model = group_models.get(target_id).unwrap_or(config.model.as_str());
+                    let model = &webui::chat_models(group_models.get(target_id), &config.model);
                     if let Some(stored) = store.remove(target_id) {
                         send_typing(&config, send_id);
                         println!("Summarization requested");
@@ -758,7 +835,7 @@ fn main() {
                     }
                 }
                 Command::Search(query) => {
-                    let model = group_models.get(target_id).unwrap_or(config.model.as_str());
+                    let model = &webui::chat_models(group_models.get(target_id), &config.model);
                     send_typing(&config, send_id);
                     println!("Search requested");
                     handle_search(
@@ -788,7 +865,7 @@ fn main() {
                     }
                 }
                 Command::FactCheck { claim, ref quote } => {
-                    let model = group_models.get(target_id).unwrap_or(config.model.as_str());
+                    let model = &webui::chat_models(group_models.get(target_id), &config.model);
                     send_typing(&config, send_id);
                     let chain = build_reply_chain(target_id, quote, &archive, 50);
                     let _ = claim;
@@ -816,7 +893,7 @@ fn main() {
                             "I'm already here. Use *@bot shut* to make me leave.",
                         );
                     } else {
-                        let model = group_models.get(target_id).unwrap_or(config.model.as_str());
+                        let model = &webui::chat_models(group_models.get(target_id), &config.model);
                         let already_seen = store.get(target_id.as_str()).map_or(0, |m| m.len());
                         sessions.start_stay(target_id, model, already_seen);
                         group_models.set(&stay_key(target_id), "1");
@@ -923,10 +1000,10 @@ fn main() {
                                             let (chat, picked, model) = (
                                                 target_id.to_string(),
                                                 card.clone(),
-                                                group_models
-                                                    .get(target_id)
-                                                    .unwrap_or(config.model.as_str())
-                                                    .to_string(),
+                                                webui::chat_models(
+                                                    group_models.get(target_id),
+                                                    &config.model,
+                                                ),
                                             );
                                             std::thread::spawn(move || {
                                                 voice::choose(&chat, None, Some(&picked), &model);
@@ -1021,7 +1098,7 @@ fn main() {
                     continue;
                 }
                 send_typing(&config, &send_id);
-                let model = group_models.get(&group_id).unwrap_or(config.model.as_str());
+                let model = &webui::chat_models(group_models.get(&group_id), &config.model);
                 let (candidates, context) = recent_context(
                     store.get(&group_id),
                     20,
@@ -1080,7 +1157,10 @@ fn main() {
                         eprintln!("Tag reply failed: {}", e);
                         let _ = signal::send_message(
                             &send_id,
-                            "Sorry, I couldn't put an answer together just now. Try asking again?",
+                            &format!(
+                                "Sorry, I couldn't put an answer together just now. Try asking again?{}",
+                                failure_hint(group_models.get(&group_id))
+                            ),
                         );
                     }
                 }
@@ -1226,7 +1306,10 @@ fn main() {
                             if addressed {
                                 let _ = signal::send_message(
                                     send_id_for(&groups, &group_id),
-                                    "Sorry, I couldn't put an answer together just now. Try asking again?",
+                                    &format!(
+                                        "Sorry, I couldn't put an answer together just now. Try asking again?{}",
+                                        failure_hint(group_models.get(&group_id))
+                                    ),
                                 );
                             }
                         }
@@ -1239,7 +1322,7 @@ fn main() {
         for (sender, text, msg) in &dm_chats {
             println!("DM received");
             send_typing(&config, sender);
-            let model = group_models.get(sender).unwrap_or(config.model.as_str());
+            let model = &webui::chat_models(group_models.get(sender), &config.model);
             let user_name = sender_label(msg);
             agent::set_requester(sender, user_name);
 
@@ -1299,7 +1382,10 @@ fn main() {
                     eprintln!("DM chat failed: {}", e);
                     let _ = signal::send_message(
                         sender,
-                        "Sorry, I couldn't answer that right now. Please try again.",
+                        &format!(
+                            "Sorry, I couldn't answer that right now. Please try again.{}",
+                            failure_hint(group_models.get(sender))
+                        ),
                     );
                 }
             }
@@ -1315,9 +1401,7 @@ fn main() {
                     let group = find_group(&groups, &internal_id);
                     let send_id = group.map(|g| g.id.as_str()).unwrap_or(internal_id.as_str());
                     let group_name = group.map(|g| g.name.as_str()).unwrap_or("unknown");
-                    let model = group_models
-                        .get(&internal_id)
-                        .unwrap_or(config.model.as_str());
+                    let model = &webui::chat_models(group_models.get(&internal_id), &config.model);
                     let persona = cards.active(&internal_id);
                     let prompt = persona_task_prompt(
                         persona.as_ref(),
@@ -1598,16 +1682,50 @@ fn learn_people(known: &mut Vec<(String, String)>, msg: &signal::Message, bot_uu
 /// Tells the model how to tag people and who can be tagged.
 fn tagging_hint(known: &[(String, String)]) -> String {
     if known.is_empty() {
-        return "You can't tag anyone in this group yet.".to_string();
+        return format!("You can't tag anyone in this group yet. {}", SHORT_AND_COMMANDS);
     }
     let names: Vec<&str> = known.iter().map(|(n, _)| n.as_str()).collect();
     format!(
         "To tag (ping) someone, write @ followed by their name, e.g. @{}. \
          People you can tag: {}. Only those names work: @everyone and @someone don't exist, \
-         so if the person isn't listed, use their name without the @.",
+         so if the person isn't listed, use their name without the @. {}",
         names[0],
-        names.join(", ")
+        names.join(", "),
+        SHORT_AND_COMMANDS
     )
+}
+
+/// Every word of an answer is sent: thinking stays in the model's reasoning. Other bots in a
+/// chat take commands like a terminal, so a command goes out alone.
+const SHORT_AND_COMMANDS: &str = "Everything you write is sent to the chat exactly as written, \
+     so think in your reasoning, never in the message: no narrating what you are about to do, \
+     no \"let me try\", no explaining the format. Short is good; one word or one line is a fine \
+     message. Some members are bots that take commands, like a terminal: to run a command on one, \
+     your whole message is just the command, e.g. \"@Name /help\", with nothing before or after \
+     it. Send one command per message, read its answer when it comes, then send the next.";
+
+/// The lines of an answer that are commands to someone in the chat ("@Name /help"), when the
+/// model wrapped them in talk anyway. Each goes out as its own message, without the talk.
+fn command_lines(text: &str, known: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim().trim_matches('`').trim();
+        let Some(rest) = line.strip_prefix('@') else {
+            continue;
+        };
+        let is_command = known.iter().any(|(name, _)| {
+            rest.strip_prefix(name.as_str())
+                .map(|after| {
+                    let after = after.trim_start();
+                    after.starts_with('/') && after.len() > 1
+                })
+                .unwrap_or(false)
+        });
+        if is_command {
+            out.push(line.to_string());
+        }
+    }
+    out
 }
 
 /// The last `n` stored group messages, as the slice and as numbered "#N name: text" lines
@@ -1702,7 +1820,7 @@ struct Speech<'a> {
     persona: Option<&'a tavern::Card>,
     /// The voice they chose for this chat (and persona), if any
     chosen: Option<&'a str>,
-    model: &'a str,
+    model: String,
 }
 
 fn speech_for<'a>(
@@ -1715,7 +1833,7 @@ fn speech_for<'a>(
         chat,
         persona,
         chosen: settings.get(&voice::key(chat, persona.map(|c| c.name.as_str()))),
-        model: settings.get(chat).unwrap_or(config.model.as_str()),
+        model: webui::chat_models(settings.get(chat), &config.model),
     }
 }
 
@@ -1730,6 +1848,16 @@ fn deliver(
 ) {
     let persona = speech.persona.is_some();
     let answer = parse_answer(raw, candidates);
+    let commands = command_lines(&answer.text, known);
+    if !commands.is_empty() {
+        for (target, emoji) in &answer.reactions {
+            let _ = signal::send_reaction(to, emoji, target.unwrap_or(default));
+        }
+        for c in &commands {
+            let _ = signal::send_message_tagging(to, c, known);
+        }
+        return;
+    }
     for (target, emoji) in &answer.reactions {
         if let Err(e) = signal::send_reaction(to, emoji, target.unwrap_or(default)) {
             eprintln!("Reaction failed: {}", e);
@@ -1745,7 +1873,7 @@ fn deliver(
     if target.voice_note && voice::enabled() {
         let (spoken, links) = voice::speakable(&answer.text, persona);
         if !spoken.is_empty() {
-            let voice = voice::choose(speech.chat, speech.chosen, speech.persona, speech.model);
+            let voice = voice::choose(speech.chat, speech.chosen, speech.persona, &speech.model);
             match voice::voice_note(&spoken, voice)
                 .and_then(|aac| signal::send_voice_note(to, &aac, &spoken, swipe.then_some(target)))
             {
@@ -2121,8 +2249,8 @@ fn persona_notes(card: &tavern::Card, group: bool, known: &[(String, String)]) -
         )
     } else {
         format!(
-            "This roleplay happens in a private Signal chat. Write only {}'s next message, with no name prefix.",
-            me
+            "This roleplay happens in a private Signal chat. Write only {}'s next message, with no name prefix. {}",
+            me, SHORT_AND_COMMANDS
         )
     };
     format!(
@@ -2198,6 +2326,8 @@ enum Command {
     },
     FactCheckUsage,
     Models,
+    /// `connection` (list) or `connection <n|auto>` (pick)
+    Connection(Option<String>),
     Use(String),
     /// `voices`, or `voice` (show)
     Voices,
@@ -2286,6 +2416,15 @@ fn extract_command(text: &str, quote: &Option<signal::Quote>) -> Command {
         "reset" | "forget" | "clear" | "new chat" | "start over" | "forget everything"
     ) {
         Command::Reset
+    } else if matches!(
+        lower.as_str(),
+        "connection" | "connections" | "connection list" | "connections list" | "list connections"
+    ) {
+        Command::Connection(None)
+    } else if let Some(arg) = strip_command_prefix(&lower, cleaned, "connection ")
+        .or_else(|| strip_command_prefix(&lower, cleaned, "connections "))
+    {
+        Command::Connection(Some(arg))
     } else if let Some(model) = strip_command_prefix(&lower, cleaned, "use") {
         Command::Use(model)
     } else if let Some(query) = strip_command_prefix(&lower, cleaned, "search") {
@@ -2346,6 +2485,103 @@ fn build_reply_chain(
 }
 
 /// Strip a command prefix and return the argument, preserving original case.
+/// The letter of a connection's nth model: a, b, c.
+fn model_letter(i: usize) -> char {
+    (b'a' + (i.min(25)) as u8) as char
+}
+
+/// "Cloud (2) · b kimi", or the bare name when it belongs to no connection.
+fn model_label(model: &str) -> String {
+    for (i, c) in webui::connections().iter().enumerate() {
+        if let Some(j) = c.models.iter().position(|m| m == model) {
+            return format!("{} ({}) · {} {}", c.name, i + 1, model_letter(j), model);
+        }
+    }
+    model.to_string()
+}
+
+/// Which connection a chat uses and which model answered last.
+fn state_line(raw: Option<&str>, default: &str) -> String {
+    let choice = webui::Choice::parse(raw);
+    let using = match choice.pinned() {
+        Some(c) => format!("Connection: {} ({})", c.name, choice.connection),
+        None => "Connection: automatic".to_string(),
+    };
+    let models = webui::chat_models(raw, default);
+    let first = webui::model_list(&models).first().map(|m| m.to_string());
+    let last = webui::last_answer();
+    let answered = if last.is_empty() {
+        first.map(|m| format!("next: {}", model_label(&m)))
+    } else {
+        Some(format!("last answered by: {}", model_label(&last)))
+    };
+    match answered {
+        Some(a) => format!("{} · {}", using, a),
+        None => using,
+    }
+}
+
+fn connections_text(raw: Option<&str>, default: &str, prefix: &str) -> String {
+    let list = webui::connections();
+    if list.is_empty() {
+        return "No connections are configured (see CONNECTIONS).".to_string();
+    }
+    let choice = webui::Choice::parse(raw);
+    let mut out = String::from("**Connections:**\n\n");
+    out.push_str(&format!(
+        "0. Automatic: the priority list{}\n",
+        if choice.pinned().is_none() { " _(picked)_" } else { "" }
+    ));
+    for (i, c) in list.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. {}{}\n",
+            i + 1,
+            c.name,
+            if choice.connection == i + 1 { " _(picked)_" } else { "" }
+        ));
+        for (j, m) in c.models.iter().enumerate() {
+            let note = if webui::recently_failed(m) { " _(not answering just now)_" } else { "" };
+            let on = if choice.connection == i + 1 && choice.model.as_deref() == Some(m.as_str()) {
+                " _(picked)_"
+            } else {
+                ""
+            };
+            out.push_str(&format!("    {}) {}{}{}\n", model_letter(j), m, on, note));
+        }
+    }
+    out.push_str(&format!(
+        "\n_{}_\n_Pick: *{}connection <number>* (0 = automatic), then *{}use a*, *b*, ... A picked connection stays, and I never move to another one by myself._",
+        state_line(raw, default),
+        prefix,
+        prefix
+    ));
+    out
+}
+
+/// "2" or "auto" to a connection number.
+fn pick_connection(arg: &str) -> Result<usize, String> {
+    let a = arg.trim().to_lowercase();
+    if a == "auto" || a == "automatic" || a == "0" {
+        return Ok(0);
+    }
+    let count = webui::connections().len();
+    match a.parse::<usize>() {
+        Ok(n) if (1..=count).contains(&n) => Ok(n),
+        _ => Err(format!("Pick a number from 1 to {}, or *auto*.", count)),
+    }
+}
+
+/// Appended to "couldn't answer" messages when the chat is tied to one connection.
+fn failure_hint(raw: Option<&str>) -> String {
+    match webui::Choice::parse(raw).pinned() {
+        Some(c) => format!(
+            " You picked *{}*; it may be offline or busy. *connection auto* lets me use the others.",
+            c.name
+        ),
+        None => String::new(),
+    }
+}
+
 fn strip_command_prefix(lower: &str, original: &str, prefix: &str) -> Option<String> {
     if lower.starts_with(prefix) {
         let rest = original[prefix.len()..].trim().to_string();
@@ -2710,6 +2946,17 @@ mod answer_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_command_lines() {
+        let known = vec![("Helperbot".to_string(), "u1".to_string())];
+        let text = "I understand now. Let me try again with the correct format:\n\n@Helperbot /usage";
+        assert_eq!(super::command_lines(text, &known), vec!["@Helperbot /usage"]);
+        assert_eq!(super::command_lines("`@Helperbot /help`", &known), vec!["@Helperbot /help"]);
+        assert!(super::command_lines("@Helperbot how are you?", &known).is_empty());
+        assert!(super::command_lines("use /help, @Helperbot", &known).is_empty());
+        assert!(super::command_lines("@Someone /help", &known).is_empty());
+    }
+
     #[test]
     fn test_card_upload_candidates() {
         let a = |ct: &str, name: Option<&str>| signal::Attachment {
@@ -3393,6 +3640,8 @@ mod tests {
             state_key: "test".to_string(),
             require_zdr: true,
             model: "test".to_string(),
+            call_model: String::new(),
+            connections: String::new(),
             signal_phone: "+1234567890".to_string(),
             bot_name: "TestBot".to_string(),
             schedule: config::Schedule::Weekly,
