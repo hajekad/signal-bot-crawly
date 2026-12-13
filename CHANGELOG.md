@@ -1,9 +1,9 @@
 # Changelog
 
-Still 0.x: the environment variables, the Docker layout and the call tunnel it depends on
-are still changing, and calls rely on a third-party signal-call-tunnel fork.
+Versions follow semantic versioning from 1.0.0: settings and the Docker layout change only in
+a major release, and renamed settings keep their old names working.
 
-## [Unreleased]
+## [1.0.0] 2026-12-13
 
 ### Added
 - Stickers people send are seen like pictures; `view_profile` reads a member's profile
@@ -41,6 +41,10 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
   persona, the persona's name. Being called by name in stay mode and group calls follows it.
 - `TTS_VOICE` names a voice from the list (default `jessica`); `TTS_MODEL` is gone.
 
+### Fixed
+- Blank (all-black) images from the image service's filter are no longer sent; they're retried once, then on the other image models. JPEGs are sent as JPEG, not labelled PNG.
+- Group calls: Crawly leaves the call properly when it hangs up, so the call no longer lingers with a Join button.
+
 ## [0.3.0] 2026-12-11
 
 ### Added
@@ -61,8 +65,6 @@ are still changing, and calls rely on a third-party signal-call-tunnel fork.
 - Prompt caching: each chat keeps a sticky session id.
 
 ### Fixed
-- Blank (all-black) images from the image service's filter are no longer sent; they're retried once, then on the other image models. JPEGs are sent as JPEG, not labelled PNG.
-- Group calls: Crawly leaves the call properly when it hangs up, so the call no longer lingers with a Join button.
 - Reply chains, fact-checks and summaries only look up messages in the same chat.
 - `read_page` only opens links from the conversation or search results, and only public
   addresses, checked in the resolver it connects with.
