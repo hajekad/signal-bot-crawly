@@ -1,9 +1,9 @@
 # Changelog
 
-Versions follow semantic versioning from 1.0.0: settings and the Docker layout change only in
-a major release, and renamed settings keep their old names working.
+Still 0.x: the environment variables and the Docker layout can still change; renamed
+settings keep their old names working.
 
-## [1.0.0] 2026-12-13
+## [0.4.0] 2026-12-13
 
 ### Added
 - Stickers people send are seen like pictures; `view_profile` reads a member's profile
