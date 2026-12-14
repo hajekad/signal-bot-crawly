@@ -92,6 +92,8 @@ through open standards:
 - **Tools during calls**: searches, pages, pictures and songs run in the background while it
   keeps talking. Pictures appear on its camera and songs play in the call; both are also sent to
   the chat.
+- **Persona on camera**: the active character card's image is the default outgoing picture. With
+  no persona, the default bot's profile picture is used. Camera/image tools can replace either.
 - **Your camera**: with your camera on, it notices when the picture changes and can talk about
   what it sees. In a group call it watches the latest speaker.
 - **Afterwards** the call's transcript joins the chat's conversation, so you can follow up in

@@ -1814,7 +1814,8 @@ pub struct Hooks<'a> {
 }
 
 /// A chat completion where the model may call tools first. `to` is the chat that receives
-/// any images. Only the final text comes back.
+/// any images. Without streaming, only the final text comes back; with streaming, all spoken
+/// rounds are joined so the caller's context includes what it already said.
 pub fn complete(
     model: &str,
     messages: &[ChatMessage],
@@ -1828,6 +1829,13 @@ pub fn complete(
         on_text: None,
     };
     complete_with(model, messages, temperature, to, &hooks)
+}
+
+fn append_streamed_round(reply: &mut String, text: &str) {
+    if !reply.is_empty() {
+        reply.push('\n');
+    }
+    reply.push_str(text);
 }
 
 /// `complete`, with the tool loop changed by `hooks`.
@@ -1895,6 +1903,10 @@ pub fn complete_with(
     // Once the tools are taken away (rounds used up, or an empty answer), the model gets one
     // plain request to answer from what it has
     let mut must_answer = false;
+    // A call speaks every round that contains text. Return all of those rounds, not just the
+    // final post-tool one, so its later context matches what happened (persona actions included).
+    let streaming = hooks.on_text.is_some();
+    let mut streamed_reply = String::new();
     for round in 0..=MAX_ROUNDS {
         let offer = round + 1 < MAX_ROUNDS && !must_answer;
         // The tools stay listed even when calls are off: the prompt prefix stays the same,
@@ -1932,9 +1944,18 @@ pub fn complete_with(
             .as_str()
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        if streaming {
+            if let Some(text) = text.as_deref() {
+                append_streamed_round(&mut streamed_reply, text);
+            }
+        }
         if calls.is_empty() || !offer {
             if let Some(text) = text {
-                return Ok(text);
+                return Ok(if streaming {
+                    std::mem::take(&mut streamed_reply)
+                } else {
+                    text
+                });
             }
             if must_answer {
                 break;
@@ -2153,6 +2174,20 @@ mod tests {
         assert_eq!(
             links_in("see https://auto.bazos.cz/inzerat/1.php, and (https://a.de/x?y=1)."),
             vec!["https://auto.bazos.cz/inzerat/1.php", "https://a.de/x?y=1"]
+        );
+    }
+
+    #[test]
+    fn test_streamed_tool_rounds_keep_persona_text() {
+        let mut reply = String::new();
+        append_streamed_round(
+            &mut reply,
+            "Captain Barnacle: *adjusts his hat* Arr, matey.",
+        );
+        append_streamed_round(&mut reply, "The picture is ready, ye landlubber.");
+        assert_eq!(
+            reply,
+            "Captain Barnacle: *adjusts his hat* Arr, matey.\nThe picture is ready, ye landlubber."
         );
     }
 

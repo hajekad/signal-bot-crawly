@@ -168,6 +168,11 @@ fn main() {
             model: config.model.clone(),
             call_model: config.call_model.clone(),
             bot_name: config.bot_name.clone(),
+            own_id: if config.bot_uuid.is_empty() {
+                config.signal_phone.clone()
+            } else {
+                config.bot_uuid.clone()
+            },
             dm_prompt: config.dm_prompt.clone(),
             store_path: store_path.clone(),
             cards_dir: cards_dir.to_string_lossy().into_owned(),

@@ -64,6 +64,8 @@ pub struct Settings {
     /// Models for calls instead of the chat's (CALL_MODEL; empty = the chat's)
     pub call_model: String,
     pub bot_name: String,
+    /// The bot account's UUID or number, for its default profile picture when no persona is on.
+    pub own_id: String,
     pub dm_prompt: String,
     pub store_path: String,
     pub cards_dir: String,
@@ -549,8 +551,6 @@ struct VoicerState {
     /// Newer words overtook the answer before it started: it isn't spoken as it's written
     held: bool,
     first: bool,
-    /// Exactly what was handed to speech synthesis, across every tool round.
-    spoken: String,
     tx: Option<mpsc::Sender<String>>,
     worker: Option<thread::JoinHandle<bool>>,
 }
@@ -588,19 +588,15 @@ impl Voicer {
     }
 
     fn send(&self, st: &mut VoicerState, sentence: &str) {
-        let sentence = match (&self.persona, st.first) {
-            (Some(card), true) => card.clean_reply(sentence),
-            _ => sentence.to_string(),
+        let sentence = match &self.persona {
+            Some(card) => card.clean_reply(sentence),
+            None => sentence.to_string(),
         };
         let (spoken, _) = voice::speakable(&sentence, self.persona.is_some());
         if spoken.is_empty() {
             return;
         }
         st.first = false;
-        if !st.spoken.is_empty() {
-            st.spoken.push(' ');
-        }
-        st.spoken.push_str(&spoken);
         if st.tx.is_none() {
             let (tx, rx) = mpsc::channel::<String>();
             let call = self.call.clone();
@@ -643,9 +639,8 @@ impl Voicer {
         }
     }
 
-    /// The answer is written: the rest goes out. Returns whether it was all made and exactly
-    /// what was handed to speech synthesis (which can include more than the last tool round).
-    fn finish(&self) -> Option<(bool, String)> {
+    /// The answer is written: the rest goes out. Some(all of it was made) if it was spoken.
+    fn finish(&self) -> Option<bool> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.tx.as_ref()?;
         let rest = std::mem::take(&mut st.buf);
@@ -654,9 +649,8 @@ impl Voicer {
         }
         st.tx = None;
         let worker = st.worker.take()?;
-        let spoken = std::mem::take(&mut st.spoken);
         drop(st);
-        Some((worker.join().unwrap_or(false), spoken))
+        Some(worker.join().unwrap_or(false))
     }
 }
 
@@ -827,6 +821,8 @@ struct Call {
     tts: AtomicBool,
     /// Writer for the tunnel's video socket
     video: Mutex<Option<UnixStream>>,
+    /// A tool deliberately replaced or switched off the default persona/bot picture.
+    camera_overridden: AtomicBool,
     jobs: AtomicUsize,
     /// Identical background requests already running; chat_note is narration, not job identity.
     running_jobs: Mutex<HashSet<String>>,
@@ -898,6 +894,7 @@ impl Call {
             answering: AtomicBool::new(false),
             tts: AtomicBool::new(false),
             video: Mutex::new(None),
+            camera_overridden: AtomicBool::new(false),
             jobs: AtomicUsize::new(0),
             running_jobs: Mutex::new(HashSet::new()),
             song_running: AtomicBool::new(false),
@@ -1326,8 +1323,56 @@ impl Call {
         })
     }
 
-    /// Show `image` on Crawly's camera, or turn the camera off with None.
+    /// The persona's card image is the default outgoing camera picture. With no persona, use
+    /// the bot's own profile picture. A tool can replace either; the default then stays out of
+    /// the way for the rest of the call.
+    fn start_default_camera(self: &Arc<Self>, has_persona: bool, card: Option<Vec<u8>>) {
+        let call = self.clone();
+        thread::spawn(move || {
+            let profile = (!has_persona && !call.settings.own_id.is_empty())
+                .then(|| signal::avatar(Some(&call.settings.own_id), None).ok())
+                .flatten();
+            let image = default_camera_image(has_persona, card, profile);
+            let Some(image) = image else {
+                return;
+            };
+            for _ in 0..100 {
+                if call.stopped() || call.camera_overridden.load(Ordering::SeqCst) {
+                    return;
+                }
+                if call
+                    .video
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+                {
+                    if !call.camera_overridden.load(Ordering::SeqCst) {
+                        if let Err(e) = call.show_frame(Some(&image)) {
+                            if std::env::var("CALL_TRACE").is_ok() {
+                                eprintln!("Call default camera failed: {}", e);
+                            }
+                        } else if std::env::var("CALL_TRACE").is_ok() {
+                            eprintln!(
+                                "Call default camera: {}",
+                                if has_persona { "persona" } else { "profile" }
+                            );
+                        }
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
+
+    /// A deliberate camera/tool change, which supersedes the default picture.
     fn show(&self, image: Option<&[u8]>) -> Result<(), String> {
+        self.camera_overridden.store(true, Ordering::SeqCst);
+        self.show_frame(image)
+    }
+
+    /// Show `image` on Crawly's camera, or turn the camera off with None.
+    fn show_frame(&self, image: Option<&[u8]>) -> Result<(), String> {
         let mut guard = self.video.lock().unwrap_or_else(|e| e.into_inner());
         let stream = guard.as_mut().ok_or("no camera in this call")?;
         match image {
@@ -1373,9 +1418,23 @@ impl Call {
     fn converse(self: Arc<Self>) {
         let s = self.settings.clone();
         let model = self.chat_model();
-        let persona = cards::CardStore::open_migrating(&s.cards_dir, &s.state_key, &s.state_key)
-            .active(&self.chat);
+        let mut card_store =
+            cards::CardStore::open_migrating(&s.cards_dir, &s.state_key, &s.state_key);
+        let persona_number = card_store.persona(&self.chat);
+        let persona = card_store.active(&self.chat);
+        let persona_image = if persona_number == 0 {
+            None
+        } else {
+            card_store.png(&self.chat, persona_number).ok().flatten()
+        };
+        self.start_default_camera(persona_number != 0, persona_image);
         let persona_name = persona.as_ref().map(|c| c.display_name().to_string());
+        if std::env::var("CALL_TRACE").is_ok() {
+            eprintln!(
+                "Call persona: {}",
+                persona_name.as_deref().unwrap_or("none")
+            );
+        }
         let chosen =
             store::EncryptedStore::open_migrating(&s.store_path, &s.state_key, &s.state_key)
                 .get(&voice::key(
@@ -1397,6 +1456,12 @@ impl Call {
         *self.voice.lock().unwrap_or_else(|e| e.into_inner()) = rx
             .recv_timeout(Duration::from_secs(3))
             .unwrap_or_else(|_| voice::default_voice());
+        if std::env::var("CALL_TRACE").is_ok() {
+            eprintln!(
+                "Call voice: {}",
+                self.voice.lock().unwrap_or_else(|e| e.into_inner()).name
+            );
+        }
         let (name, prior) = if self.group {
             ("everyone".to_string(), Vec::new())
         } else {
@@ -1723,7 +1788,7 @@ impl Call {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .join("\n");
-        let _ = self.show(None);
+        let _ = self.show_frame(None);
         // Never picked up: what was made ahead was never heard
         if transcript.is_empty() || !self.is_connected() {
             return;
@@ -1919,17 +1984,15 @@ impl Call {
             on_text: Some(&on_text),
         };
         let reply = agent::complete_with(model, &messages, None, &self.chat, &hooks);
-        let streamed = voicer.finish();
-        let mut reply = match persona {
-            Some(card) => card.clean_reply(&reply?),
-            None => reply?,
-        };
-        // Tool rounds can each contain spoken text. The final round alone is not the answer the
-        // person actually heard; keep the transcript and the next prompt faithful to the speech.
-        if let Some((_, spoken)) = streamed.as_ref().filter(|(_, s)| !s.trim().is_empty()) {
-            reply = spoken.clone();
-        }
-        Ok((reply, streamed.map(|(made, _)| made)))
+        let spoken = voicer.finish();
+        let reply = reply?;
+        Ok((
+            match persona {
+                Some(card) => card.clean_reply(&reply),
+                None => reply,
+            },
+            spoken,
+        ))
     }
 
     /// Call-only tools, and the slow ones moved to the background. None: run it normally.
@@ -2404,6 +2467,20 @@ fn describe_frame(w: u32, h: u32, rgba: &[u8]) -> Option<String> {
     )
 }
 
+/// The card image wins whenever a persona is configured; a profile picture is only for the
+/// default bot. A JSON-only persona has no picture and deliberately doesn't inherit the bot's.
+fn default_camera_image(
+    has_persona: bool,
+    card: Option<Vec<u8>>,
+    profile: Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if has_persona {
+        card
+    } else {
+        profile
+    }
+}
+
 /// `image` letterboxed into Crawly's square camera picture, as RGBA.
 fn camera_picture(image: &[u8]) -> Option<Vec<u8>> {
     let side = CAMERA_SIDE.to_string();
@@ -2520,6 +2597,21 @@ mod tests {
         assert!(feed(&mut vad, &audio)
             .iter()
             .all(|h| !matches!(h, Heard::Utterance(_))));
+    }
+
+    #[test]
+    fn test_persona_image_is_the_call_camera_default() {
+        let card = vec![1, 2, 3];
+        let profile = vec![9, 9, 9];
+        assert_eq!(
+            default_camera_image(true, Some(card.clone()), Some(profile.clone())),
+            Some(card)
+        );
+        assert_eq!(
+            default_camera_image(false, None, Some(profile.clone())),
+            Some(profile.clone())
+        );
+        assert_eq!(default_camera_image(true, None, Some(profile)), None);
     }
 
     #[test]
@@ -2725,6 +2817,7 @@ mod end_to_end {
                 .unwrap_or_else(|_| "deepseek/deepseek-v4.1-flash-abliterated:floor".to_string()),
             call_model: String::new(),
             bot_name: "Crawly".to_string(),
+            own_id: "+15550000000".to_string(),
             dm_prompt: "You are Crawly, a helpful assistant.".to_string(),
             store_path: dir.join("state.enc").to_string_lossy().into_owned(),
             cards_dir: dir.join("cards").to_string_lossy().into_owned(),
@@ -3036,6 +3129,7 @@ mod end_to_end {
                 .unwrap_or_else(|_| "deepseek/deepseek-v4.1-flash-abliterated:floor".to_string()),
             call_model: String::new(),
             bot_name: "Crawly".to_string(),
+            own_id: "+15550000000".to_string(),
             dm_prompt: "You are Crawly, a helpful assistant.".to_string(),
             store_path: dir.join("state.enc").to_string_lossy().into_owned(),
             cards_dir,
