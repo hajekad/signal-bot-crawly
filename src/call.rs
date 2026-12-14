@@ -12,7 +12,7 @@
 use crate::memory::ChatMessage;
 use crate::{agent, audio, cards, rpc, signal, store, tavern, voice};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -549,6 +549,8 @@ struct VoicerState {
     /// Newer words overtook the answer before it started: it isn't spoken as it's written
     held: bool,
     first: bool,
+    /// Exactly what was handed to speech synthesis, across every tool round.
+    spoken: String,
     tx: Option<mpsc::Sender<String>>,
     worker: Option<thread::JoinHandle<bool>>,
 }
@@ -595,6 +597,10 @@ impl Voicer {
             return;
         }
         st.first = false;
+        if !st.spoken.is_empty() {
+            st.spoken.push(' ');
+        }
+        st.spoken.push_str(&spoken);
         if st.tx.is_none() {
             let (tx, rx) = mpsc::channel::<String>();
             let call = self.call.clone();
@@ -606,10 +612,21 @@ impl Voicer {
                     }
                     let voice = *call.voice.lock().unwrap_or_else(|e| e.into_inner());
                     call.tts.store(true, Ordering::SeqCst);
+                    let started = Instant::now();
+                    let mut pcm_bytes = 0;
                     let result = voice::speak(&sentence, voice, |pcm| {
+                        pcm_bytes += pcm.len();
                         call.speaker.push(pcm) && !call.stopped()
                     });
                     call.tts.store(false, Ordering::SeqCst);
+                    if std::env::var("CALL_TRACE").is_ok() {
+                        eprintln!(
+                            "Call speech: {:?}, pcm_ms={}, text={}",
+                            started.elapsed(),
+                            pcm_bytes * 1000 / SECOND,
+                            sentence
+                        );
+                    }
                     if let Err(e) = result {
                         if !call.speaker.cut.load(Ordering::SeqCst) {
                             eprintln!("Speaking failed: {}", e);
@@ -626,8 +643,9 @@ impl Voicer {
         }
     }
 
-    /// The answer is written: the rest goes out. Some(all of it was made) if it was spoken.
-    fn finish(&self) -> Option<bool> {
+    /// The answer is written: the rest goes out. Returns whether it was all made and exactly
+    /// what was handed to speech synthesis (which can include more than the last tool round).
+    fn finish(&self) -> Option<(bool, String)> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.tx.as_ref()?;
         let rest = std::mem::take(&mut st.buf);
@@ -636,8 +654,9 @@ impl Voicer {
         }
         st.tx = None;
         let worker = st.worker.take()?;
+        let spoken = std::mem::take(&mut st.spoken);
         drop(st);
-        Some(worker.join().unwrap_or(false))
+        Some((worker.join().unwrap_or(false), spoken))
     }
 }
 
@@ -809,6 +828,8 @@ struct Call {
     /// Writer for the tunnel's video socket
     video: Mutex<Option<UnixStream>>,
     jobs: AtomicUsize,
+    /// Identical background requests already running; chat_note is narration, not job identity.
+    running_jobs: Mutex<HashSet<String>>,
     /// The voice Crawly speaks in (the chat's, or the persona's)
     voice: Mutex<&'static voice::Voice>,
     group: bool,
@@ -878,6 +899,7 @@ impl Call {
             tts: AtomicBool::new(false),
             video: Mutex::new(None),
             jobs: AtomicUsize::new(0),
+            running_jobs: Mutex::new(HashSet::new()),
             song_running: AtomicBool::new(false),
             hang_up: AtomicBool::new(false),
             transcript: Mutex::new(Vec::new()),
@@ -892,8 +914,16 @@ impl Call {
                     break;
                 }
                 let pcm_ms = pcm.len() * 1000 / SECOND;
+                let started = Instant::now();
                 let result = voice::transcribe(&audio::call_pcm_to_wav16k(&pcm));
                 c.stt_waiting.fetch_sub(1, Ordering::SeqCst);
+                if std::env::var("CALL_TRACE").is_ok() {
+                    eprintln!(
+                        "Call recognition timing: {:?}, audio_ms={}",
+                        started.elapsed(),
+                        pcm_ms
+                    );
+                }
                 match result {
                     Ok(text) if text.chars().filter(|c| c.is_alphanumeric()).count() >= 2 => {
                         c.post(Input::Heard { text, who, at });
@@ -1082,6 +1112,9 @@ impl Call {
             // A few windows of lead when speech starts, so jitter doesn't cause gaps
             let speaking = self.speaker.busy();
             let windows = if speaking && !was_speaking { 3 } else { 1 };
+            if speaking && !was_speaking && std::env::var("CALL_TRACE").is_ok() {
+                eprintln!("Call playback: first window");
+            }
             was_speaking = speaking;
             for _ in 0..windows {
                 if let Some(w) = self.speaker.window() {
@@ -1409,7 +1442,11 @@ impl Call {
                 respond = false;
                 let answering_words = std::mem::take(&mut heard_in_turn);
                 let addressed = std::mem::take(&mut addressed_in_turn);
-                self.keep_what_was_heard(&mut turns);
+                if let Some(note) = self.keep_what_was_heard() {
+                    // Append the correction instead of rewriting the previous assistant message:
+                    // the provider can reuse the whole cached prefix up to this new turn.
+                    pending.push(note);
+                }
                 let user_turn = pending.join("\n");
                 pending.clear();
                 turns.push(ChatMessage::new("user", &user_turn));
@@ -1740,26 +1777,24 @@ impl Call {
         }
     }
 
-    /// The last reply, cut down to what was heard of it when someone talked over it.
-    fn keep_what_was_heard(&self, turns: &mut [ChatMessage]) {
-        let Some((text, made)) = self.said.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return;
-        };
-        let Some(heard) = self.speaker.heard_of(&text, made) else {
-            return;
-        };
-        if let Some(last) = turns.iter_mut().rev().find(|m| m.role == "assistant") {
-            last.content = if heard.is_empty() {
-                "[You started to answer but were talked over before saying anything.]".to_string()
-            } else {
-                format!("{}… [you were cut off here]", heard)
-            };
-        }
+    /// What was actually heard of the last reply when someone talked over it. The old assistant
+    /// message stays immutable for prompt-cache reuse; this correction joins the next user turn.
+    fn keep_what_was_heard(&self) -> Option<String> {
+        let (text, made) = self.said.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let heard = self.speaker.heard_of(&text, made)?;
         self.log(format!(
             "[{}] (You were cut off after: {}…)",
             clock(self.started.elapsed()),
             heard
         ));
+        Some(if heard.is_empty() {
+            "[You started to answer, but were talked over before anything was heard.]".to_string()
+        } else {
+            format!(
+                "[Your previous answer was cut off; only this much was heard: {}…]",
+                heard
+            )
+        })
     }
 
     /// Whether what came in while Crawly was thinking overtakes its answer. One-on-one:
@@ -1884,19 +1919,24 @@ impl Call {
             on_text: Some(&on_text),
         };
         let reply = agent::complete_with(model, &messages, None, &self.chat, &hooks);
-        let spoken = voicer.finish();
-        let reply = reply?;
-        Ok((
-            match persona {
-                Some(card) => card.clean_reply(&reply),
-                None => reply,
-            },
-            spoken,
-        ))
+        let streamed = voicer.finish();
+        let mut reply = match persona {
+            Some(card) => card.clean_reply(&reply?),
+            None => reply?,
+        };
+        // Tool rounds can each contain spoken text. The final round alone is not the answer the
+        // person actually heard; keep the transcript and the next prompt faithful to the speech.
+        if let Some((_, spoken)) = streamed.as_ref().filter(|(_, s)| !s.trim().is_empty()) {
+            reply = spoken.clone();
+        }
+        Ok((reply, streamed.map(|(made, _)| made)))
     }
 
     /// Call-only tools, and the slow ones moved to the background. None: run it normally.
     fn tool(self: &Arc<Self>, name: &str, arguments: &str, context: &str) -> Option<String> {
+        if std::env::var("CALL_TRACE").is_ok() {
+            eprintln!("Call tool: {} requested", name);
+        }
         let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
         let text = |k: &str| args[k].as_str().unwrap_or("").trim().to_string();
         match name {
@@ -1922,23 +1962,60 @@ impl Call {
                 self.hang_up.store(true, Ordering::SeqCst);
                 Some("The call ends after you say goodbye.".to_string())
             }
-            // Quick ones, or ones that only make sense right away
-            "view_image" | "load_skill" | "read_skill_file" | "set_profile_picture" => None,
+            // Local files are quick. Vision and profile changes are network work too: like the
+            // other slow tools, they must not leave the call silent inside the model loop.
+            "load_skill" | "read_skill_file" => None,
             _ => Some(self.background(name, args, arguments, context)),
         }
+    }
+
+    fn background_key(name: &str, args: &Value) -> String {
+        let mut args = args.clone();
+        if let Some(object) = args.as_object_mut() {
+            object.remove("chat_note");
+        }
+        format!("{}:{}", name, args)
     }
 
     fn background(self: &Arc<Self>, name: &str, args: Value, raw: &str, context: &str) -> String {
         if name == "generate_song" && self.song_running.swap(true, Ordering::SeqCst) {
             return "A song is already being made; wait for it.".to_string();
         }
+        let key = Self::background_key(name, &args);
+        if !self
+            .running_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone())
+        {
+            if std::env::var("CALL_TRACE").is_ok() {
+                eprintln!("Call tool: duplicate {} suppressed", name);
+            }
+            return "That exact job is already running; wait for its result instead of paying for \
+                    it twice."
+                .to_string();
+        }
         if self.jobs.fetch_add(1, Ordering::SeqCst) >= MAX_JOBS {
             self.jobs.fetch_sub(1, Ordering::SeqCst);
+            self.running_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
             if name == "generate_song" {
                 self.song_running.store(false, Ordering::SeqCst);
             }
             return "Too much is running already; wait for the results first.".to_string();
         }
+        if std::env::var("CALL_TRACE").is_ok() {
+            eprintln!("Call tool: {} started", name);
+        }
+        self.note(
+            format!(
+                "[You started {} in the background; its result is pending.]",
+                name
+            ),
+            false,
+        );
         let what = match name {
             "generate_image" => "The image is being made in the background (up to a minute)",
             "generate_song" => "The song is being made in the background (a minute or two)",
@@ -1947,6 +2024,7 @@ impl Call {
         let call = self.clone();
         let (name, raw, context) = (name.to_string(), raw.to_string(), context.to_string());
         thread::spawn(move || {
+            let started = Instant::now();
             let note = args["chat_note"].as_str().unwrap_or("").trim().to_string();
             let input = match name.as_str() {
                 "generate_image" => call.make_image(&args, &note),
@@ -1965,6 +2043,13 @@ impl Call {
                 }
             };
             call.jobs.fetch_sub(1, Ordering::SeqCst);
+            call.running_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            if std::env::var("CALL_TRACE").is_ok() {
+                eprintln!("Call tool: {} finished in {:?}", name, started.elapsed());
+            }
             if !call.stopped() {
                 call.post(input);
             }
@@ -2217,6 +2302,11 @@ impl Vad {
             self.active = false;
             self.loud_run = 0;
             let voiced = self.windows.saturating_sub(self.quiet);
+            // Keep 100 ms after the last voiced window for word endings, but don't send and pay
+            // to transcribe the rest of the 450 ms end-of-speech silence.
+            let trailing = self.quiet.saturating_sub(10);
+            self.speech
+                .truncate(self.speech.len().saturating_sub(trailing * WINDOW));
             let pcm = std::mem::take(&mut self.speech);
             return if voiced >= MIN_SPEECH {
                 Heard::Utterance(pcm)
@@ -2345,6 +2435,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_background_job_identity_ignores_narration_not_the_work() {
+        let a = json!({"prompt": "a cottage", "chat_note": "first narration"});
+        let b = json!({"prompt": "a cottage", "chat_note": "different narration"});
+        let changed = json!({"prompt": "a blue cottage", "chat_note": "first narration"});
+        assert_eq!(
+            Call::background_key("generate_image", &a),
+            Call::background_key("generate_image", &b)
+        );
+        assert_ne!(
+            Call::background_key("generate_image", &a),
+            Call::background_key("generate_image", &changed)
+        );
+    }
+
+    #[test]
     fn test_next_chunk_starts_before_the_first_sentence_ends() {
         let mut buf = "Yes, I can do that, and then I'll explain the rest in a moment.".to_string();
         assert_eq!(
@@ -2403,6 +2508,7 @@ mod tests {
             .collect();
         assert_eq!(utterances.len(), 1);
         assert!(utterances[0] >= 80 * WINDOW);
+        assert!(utterances[0] <= (PRE_ROLL + 80 + 10) * WINDOW);
         assert!(!vad.speaking());
     }
 

@@ -11,7 +11,7 @@ use crate::memory::ChatMessage;
 use crate::{audio, http, signal, webui};
 use serde_json::{json, Value};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -111,6 +111,52 @@ static REFRESHING: AtomicBool = AtomicBool::new(false);
 /// The last image made in each chat, with the request it was made for. Memory only.
 type ImagesByChat = HashMap<String, (Vec<u8>, String)>;
 static LAST_IMAGE: Mutex<Option<ImagesByChat>> = Mutex::new(None);
+
+/// Vision answers for exactly the same model, image bytes and question. Memory only, bounded;
+/// checking a generated image and then viewing it shouldn't buy the same description twice.
+#[derive(Default)]
+struct VisionCache {
+    answers: HashMap<[u8; 32], String>,
+    order: VecDeque<[u8; 32]>,
+}
+static VISION_CACHE: Mutex<Option<VisionCache>> = Mutex::new(None);
+const VISION_CACHE_ENTRIES: usize = 32;
+
+fn vision_key(model: &str, image: &[u8], ask: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::new()
+        .chain_update(model.as_bytes())
+        .chain_update([0])
+        .chain_update(ask.as_bytes())
+        .chain_update([0])
+        .chain_update(image)
+        .finalize()
+        .into()
+}
+
+fn cached_vision(key: &[u8; 32]) -> Option<String> {
+    VISION_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .answers
+        .get(key)
+        .cloned()
+}
+
+fn remember_vision(key: [u8; 32], answer: &str) {
+    let mut guard = VISION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(VisionCache::default);
+    if !cache.answers.contains_key(&key) {
+        cache.order.push_back(key);
+    }
+    cache.answers.insert(key, answer.to_string());
+    while cache.order.len() > VISION_CACHE_ENTRIES {
+        if let Some(old) = cache.order.pop_front() {
+            cache.answers.remove(&old);
+        }
+    }
+}
 
 thread_local! {
     /// Links read_page may open in this answer: those in the conversation and in tool results.
@@ -1123,11 +1169,19 @@ fn ask_vision(s: &Settings, image: &[u8], ask: &str) -> Option<String> {
         return None;
     }
     let (mime, _) = image_kind(image)?;
+    let key = vision_key(&s.vision_model, image, ask);
+    if let Some(answer) = cached_vision(&key) {
+        if std::env::var("CALL_TRACE").is_ok() {
+            eprintln!("Vision cache: hit");
+        }
+        return Some(answer);
+    }
     let message = json!({"role": "user", "content": [
         {"type": "text", "text": ask},
         {"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", mime, BASE64_STANDARD.encode(image))}}
     ]});
-    match webui::complete_message(
+    let started = std::time::Instant::now();
+    let answer = match webui::complete_message(
         &s.webui_host,
         s.webui_port,
         &s.webui_api_key,
@@ -1146,7 +1200,14 @@ fn ask_vision(s: &Settings, image: &[u8], ask: &str) -> Option<String> {
             eprintln!("Vision check failed: {}", e);
             None
         }
+    };
+    if std::env::var("CALL_TRACE").is_ok() {
+        eprintln!("Vision timing: {:?}, hit=false", started.elapsed());
     }
+    if let Some(text) = answer.as_deref() {
+        remember_vision(key, text);
+    }
+    answer
 }
 
 /// An image someone sent: remembered for this chat (for view_image and set_profile_picture)
@@ -2150,6 +2211,25 @@ mod tests {
         );
         assert_eq!(tool_name("my server", "do.it"), "my_server_do_it");
         assert_eq!(tool_name(&"x".repeat(50), &"y".repeat(50)).len(), 64);
+    }
+
+    #[test]
+    fn test_vision_cache_is_exact_and_bounded() {
+        let key = vision_key("vision-test", b"unique image bytes", "what is shown?");
+        assert_ne!(
+            key,
+            vision_key("vision-test", b"unique image bytes", "other question")
+        );
+        assert_ne!(
+            key,
+            vision_key("vision-test", b"other image", "what is shown?")
+        );
+        remember_vision(key, "a cached description");
+        assert_eq!(cached_vision(&key).as_deref(), Some("a cached description"));
+        for i in 0..VISION_CACHE_ENTRIES {
+            remember_vision([i as u8; 32], "eviction test");
+        }
+        assert_eq!(cached_vision(&key), None);
     }
 
     #[test]

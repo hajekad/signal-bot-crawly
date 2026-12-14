@@ -32,6 +32,13 @@ settings keep their old names working.
   on background noise.
 - `CALL_TRACE=1` logs the call pipeline each second, including recognised speech and replies for
   debugging. With it off, message content stays out of logs.
+- Calls keep the text actually spoken across all tool rounds, rather than forgetting everything
+  but the last round. Identical background jobs already running are not paid for twice.
+- Interrupted replies become an append-only correction in the next turn, preserving provider
+  prompt-cache prefixes. Recognition clips omit excess trailing silence and use a proper
+  anti-aliasing resampler.
+- HTTPS agents and their connection pools are reused; identical image+question vision requests
+  use a bounded in-memory cache. Token logs include the model and output count.
 
 ## [0.4.0] 2026-12-13
 

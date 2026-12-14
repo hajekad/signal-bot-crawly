@@ -260,7 +260,7 @@ pub fn complete_message(
         let raw = post_completion(host, port, api_key, &body.to_string())?;
         let value: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|e| format!("Invalid chat response ({}): {}", e, truncate(&raw, 200)))?;
-        log_usage(&value["usage"]);
+        log_usage(m, &value["usage"]);
         let message = value["choices"][0]["message"].clone();
         if message.is_null() {
             return Err(format!(
@@ -272,12 +272,16 @@ pub fn complete_message(
     })
 }
 
-fn log_usage(usage: &serde_json::Value) {
+fn log_usage(model: &str, usage: &serde_json::Value) {
     if let Some(prompt) = usage["prompt_tokens"].as_u64() {
         let cached = usage["prompt_tokens_details"]["cached_tokens"]
             .as_u64()
             .unwrap_or(0);
-        println!("Tokens: {} in ({} cached)", prompt, cached);
+        let output = usage["completion_tokens"].as_u64().unwrap_or(0);
+        println!(
+            "Tokens: {}: {} in ({} cached), {} out",
+            model, prompt, cached, output
+        );
     }
 }
 
@@ -428,7 +432,7 @@ fn stream_once(
             }
         }
     }
-    log_usage(&usage);
+    log_usage(model, &usage);
     let mut message = serde_json::json!({"role": "assistant", "content": content});
     let calls: Vec<serde_json::Value> = calls
         .into_iter()

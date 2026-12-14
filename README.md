@@ -81,8 +81,9 @@ through open standards:
 ### Calls
 
 - **1:1 voice and video calls**: call the bot and talk. It answers in the chat's persona and
-  voice. Answers are spoken sentence by sentence as they're written, and the greeting is ready
-  before you pick up.
+  voice. Answers stream in small spoken chunks as they're written, and the greeting is ready
+  before you pick up. Provider prompt caching and sticky routing are used across turns; repeated
+  HTTPS connections and identical vision lookups are reused in memory.
 - **Group calls**: it joins when a call starts or rings in one of its groups, and starts one on
   request ("call this group"). It hears who's speaking, stays quiet through chatter not meant
   for it, and speaks when addressed. When everyone else leaves, it leaves too.
