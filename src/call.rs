@@ -1336,10 +1336,6 @@ impl Call {
                 // Someone addressed: speak even if more audio arrives. Otherwise an interruption
                 // can keep restarting the answer forever and the call goes quiet.
                 let force = addressed;
-                // After a barge-in, acknowledge immediately while the real answer is made.
-                if force && self.speaker.interrupted.load(Ordering::SeqCst) {
-                    self.say("I'm here.");
-                }
                 let mut result =
                     self.answer(&model, persona.as_ref(), &name, &prior, &turns, force);
                 if force
@@ -1363,7 +1359,7 @@ impl Call {
                     }
                     Ok((mut reply, mut streamed)) => {
                         if force && voice::speakable(&reply, persona.is_some()).0.is_empty() {
-                            reply = "I'm here. I missed that—say it again?".to_string();
+                            reply = "I missed that—say it again?".to_string();
                             streamed = None;
                         }
                         turns.push(ChatMessage::new("assistant", &reply));

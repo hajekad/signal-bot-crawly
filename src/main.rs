@@ -1313,7 +1313,7 @@ fn main() {
                             // Being spoken to always gets an answer, never a silent "thought".
                             let _ = signal::send_message(
                                 send_id_for(&groups, &group_id),
-                                "I'm here. I missed that—say it again?",
+                                "I missed that—say it again?",
                             );
                         }
                         Err(e) => {
@@ -1883,7 +1883,7 @@ fn deliver(
     }
     if answer.text.is_empty() {
         if answer.reactions.is_empty() {
-            let _ = signal::send_message(to, "I'm here. I missed that—say it again?");
+            let _ = signal::send_message(to, "I missed that—say it again?");
         }
         return;
     }
