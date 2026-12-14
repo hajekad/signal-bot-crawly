@@ -1275,6 +1275,12 @@ impl Call {
         if !left.is_empty() {
             self.note(format!("[{} left the call.]", left.join(", ")), false);
         }
+        // Leave as soon as the last other person is gone. An initially empty/unknown list is
+        // not a departure and must not end the call.
+        if self.group && last_person_left(&before, &now) {
+            let _ = signal::hangup_call(self.id);
+            self.stop();
+        }
     }
 
     /// Someone's name, from their UUID or number.
@@ -1614,14 +1620,6 @@ impl Call {
                 continue;
             }
             let Some(input) = self.next_input() else {
-                // Everyone else left the group call
-                if self.group
-                    && self.reached.load(Ordering::SeqCst)
-                    && self.alone_for(Duration::from_secs(20))
-                {
-                    let _ = signal::hangup_call(self.id);
-                    self.stop();
-                }
                 continue;
             };
             self.fold_input(
@@ -1768,22 +1766,6 @@ impl Call {
             self.stop();
         }
         false
-    }
-
-    /// Nobody else has been in the group call for `long`.
-    fn alone_for(&self, long: Duration) -> bool {
-        static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
-        let empty = self
-            .present
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
-        if !empty {
-            *since = None;
-            return false;
-        }
-        since.get_or_insert_with(Instant::now).elapsed() >= long
     }
 
     /// The call's record goes into the chat's conversation.
@@ -2473,6 +2455,10 @@ fn describe_frame(w: u32, h: u32, rgba: &[u8]) -> Option<String> {
     )
 }
 
+fn last_person_left(before: &[String], now: &[String]) -> bool {
+    now.is_empty() && !before.is_empty()
+}
+
 /// The card image wins whenever a persona is configured; a profile picture is only for the
 /// default bot. A JSON-only persona has no picture and deliberately doesn't inherit the bot's.
 fn default_camera_image(
@@ -2603,6 +2589,16 @@ mod tests {
         assert!(feed(&mut vad, &audio)
             .iter()
             .all(|h| !matches!(h, Heard::Utterance(_))));
+    }
+
+    #[test]
+    fn test_only_an_actual_last_departure_ends_a_group_call() {
+        let person = vec!["uuid".to_string()];
+        let nobody = Vec::new();
+        assert!(last_person_left(&person, &nobody));
+        assert!(!last_person_left(&nobody, &nobody));
+        assert!(!last_person_left(&nobody, &person));
+        assert!(!last_person_left(&person, &person));
     }
 
     #[test]

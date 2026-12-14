@@ -37,7 +37,8 @@ settings keep their old names working.
 - The active persona's card image is the call camera's default; the bot profile picture is used
   only with no persona. Explicit camera/image tools override the default.
 - Incoming group calls answer recognised speech immediately instead of waiting for a participant
-  update; speech itself marks the call as reached.
+  update; speech itself marks the call as reached. The last other participant leaving ends the
+  group call immediately, while an initially empty/unknown participant list does not.
 - Interrupted replies become an append-only correction in the next turn, preserving provider
   prompt-cache prefixes. Recognition clips omit excess trailing silence and use a proper
   anti-aliasing resampler.
