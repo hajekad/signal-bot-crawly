@@ -220,6 +220,13 @@ fn main() {
     // When each group last got a message, for the stay-mode debounce
     let mut last_message_at: HashMap<String, Instant> = HashMap::new();
     let mut declined_logged: u32 = 0;
+    // Events drained while an answer was being made. They are handled in the next round, never
+    // dropped; a newer DM from the same sender supersedes the unsent answer instead of joining
+    // a queue of separate replies.
+    let mut deferred_messages: Vec<signal::Message> = Vec::new();
+    let mut deferred_reactions: Vec<signal::Reaction> = Vec::new();
+    let mut deferred_files: Vec<String> = Vec::new();
+    let mut dm_unsent: HashMap<String, bool> = HashMap::new();
 
     // Event loop: one round per batch of pushed messages, or per idle tick
     loop {
@@ -245,10 +252,10 @@ fn main() {
         }
 
         // Every received file is deleted from signal-cli's storage once this round is handled
-        let mut received_files: Vec<String> = Vec::new();
+        let mut received_files: Vec<String> = std::mem::take(&mut deferred_files);
         // Wait up to a tick for a message, then take whatever else is already queued
-        let mut messages: Vec<signal::Message> = Vec::new();
-        let mut reactions: Vec<signal::Reaction> = Vec::new();
+        let mut messages: Vec<signal::Message> = std::mem::take(&mut deferred_messages);
+        let mut reactions: Vec<signal::Reaction> = std::mem::take(&mut deferred_reactions);
         while messages.len() < MAX_BATCH {
             match signal::next_event() {
                 Ok(rpc::Event::Notification(n)) => {
@@ -948,6 +955,7 @@ fn main() {
                 }
                 Command::Reset => {
                     roleplay.remove(target_id);
+                    dm_unsent.remove(target_id);
                     sessions.end_dm(target_id);
                     sessions.reset_stay_history(target_id);
                     if let Some(s) = sessions.stay_sessions.get_mut(target_id) {
@@ -998,6 +1006,7 @@ fn main() {
                             Ok(n) => {
                                 // A new persona starts a fresh conversation
                                 roleplay.remove(target_id);
+                                dm_unsent.remove(target_id);
                                 sessions.reset_stay_history(target_id);
                                 sessions.end_dm(target_id);
                                 println!("Persona switched to {}", n);
@@ -1338,19 +1347,28 @@ fn main() {
             }
         }
 
-        // Handle DM chats: in-memory conversation per sender (or the persona conversation)
-        for (sender, text, msg) in &dm_chats {
+        // Handle DM chats: one latest-context answer per sender, never one answer per message.
+        let mut dm_bursts: Vec<(String, String, Vec<signal::Message>)> = Vec::new();
+        for (sender, text, msg) in dm_chats {
+            push_dm_burst(&mut dm_bursts, sender, text, msg);
+        }
+        for (sender, text, burst) in &dm_bursts {
+            let Some(msg) = burst.last() else {
+                continue;
+            };
             println!("DM received");
             send_typing(&config, sender);
             let model = &webui::chat_models(group_models.get(sender), &config.model);
             let user_name = sender_label(msg);
             agent::set_requester(sender, user_name);
 
+            let revise_unsent = dm_unsent.remove(sender).unwrap_or(false);
+            let prompt = dm_burst_prompt(text, revise_unsent);
             let persona = cards.active(sender);
             let reply = match persona.clone() {
                 Some(card) => {
                     let log = roleplay.entry(sender.clone()).or_default();
-                    push_user_line(log, text);
+                    push_user_line(log, &prompt);
                     persona_reply(
                         &config,
                         &card,
@@ -1364,7 +1382,7 @@ fn main() {
                 }
                 None => memory::chat_in_session(
                     sessions.get_or_create_dm(sender, model),
-                    text,
+                    &prompt,
                     &format!("{}\n\n{}", config.dm_prompt, DM_REACT_HINT),
                     &config.webui_host,
                     config.webui_port,
@@ -1388,11 +1406,26 @@ fn main() {
             }
             match reply {
                 Ok(response) => {
+                    if let Err(e) = drain_deferred_events(
+                        &own_ids,
+                        &mut deferred_messages,
+                        &mut deferred_reactions,
+                        &mut deferred_files,
+                    ) {
+                        eprintln!("{}", e);
+                        std::process::exit(1);
+                    }
+                    if newer_dm_for(&deferred_messages, sender) {
+                        // The completed answer remains in history, but is stale and must not go
+                        // out. The next burst revises it with every newer message.
+                        dm_unsent.insert(sender.clone(), true);
+                        continue;
+                    }
                     deliver(
                         sender,
                         &response,
                         &[],
-                        std::slice::from_ref(msg),
+                        burst,
                         msg,
                         false,
                         &speech_for(&config, &group_models, sender, persona.as_ref()),
@@ -1783,9 +1816,10 @@ const ANSWER_ACTIONS_HINT: &str = "Your message goes out as a swipe-reply to the
      anywhere in your answer and several are fine; an answer can be just a reaction when that \
      says it all. Reactions others gave show as [reactions: ...] after a message.";
 
-const DM_REACT_HINT: &str = "You can react to their message with any emoji, like people do, \
-     when it fits: write [react 😂] anywhere in your answer. An answer can be just a reaction \
-     when that says it all.";
+const DM_REACT_HINT: &str = "New messages are numbered #N. Normally write one plain answer to \
+     the whole current conversation; to quote a specific message instead, start with [reply #N]. \
+     You can react to their message with any emoji, like people do, when it fits: write [react 😂] \
+     anywhere in your answer. An answer can be just a reaction when that says it all.";
 
 /// What the model asked for besides its text: the message to swipe-reply to and emoji
 /// reactions, both picked from the numbered `candidates` (no number: the default target).
@@ -1834,9 +1868,9 @@ fn is_emoji(s: &str) -> bool {
             .all(|c| !c.is_alphanumeric() && !c.is_whitespace() && !c.is_ascii())
 }
 
-/// Sends the model's answer: its reactions, then the text (unless it was only reactions) as a
-/// swipe-reply in groups, or plain in DMs. A voice message is answered with one. `persona`:
-/// the text is roleplay, with *actions* that aren't spoken.
+/// Sends the model's answer: its reactions, then the text (unless it was only reactions). Groups
+/// swipe-reply by default; DMs do so only when the model explicitly selected a quote. A voice
+/// message is answered with one. `persona`: the text is roleplay, with actions that aren't spoken.
 /// How a chat's answers sound when spoken.
 struct Speech<'a> {
     chat: &'a str,
@@ -1893,12 +1927,13 @@ fn deliver(
         return;
     }
     let target = answer.reply_to.unwrap_or(default);
+    let quote = swipe || answer.reply_to.is_some();
     if target.voice_note && voice::enabled() {
         let (spoken, links) = voice::speakable(&answer.text, persona);
         if !spoken.is_empty() {
             let voice = voice::choose(speech.chat, speech.chosen, speech.persona, &speech.model);
             match voice::voice_note(&spoken, voice)
-                .and_then(|aac| signal::send_voice_note(to, &aac, &spoken, swipe.then_some(target)))
+                .and_then(|aac| signal::send_voice_note(to, &aac, &spoken, quote.then_some(target)))
             {
                 Ok(()) => {
                     // Links can't be heard
@@ -1911,7 +1946,7 @@ fn deliver(
             }
         }
     }
-    let _ = if swipe {
+    let _ = if quote {
         signal::send_reply_tagging(to, &answer.text, known, answer.reply_to.unwrap_or(default))
     } else {
         signal::send_message_tagging(to, &answer.text, known)
@@ -2244,6 +2279,66 @@ fn file_slug(name: &str) -> String {
         "character".to_string()
     } else {
         slug.chars().take(40).collect()
+    }
+}
+
+/// One DM burst per sender, in first-sender order. All texts and all reply candidates remain;
+/// only the model invocation and delivery are coalesced.
+fn push_dm_burst(
+    bursts: &mut Vec<(String, String, Vec<signal::Message>)>,
+    sender: String,
+    text: String,
+    msg: signal::Message,
+) {
+    if let Some((_, existing, messages)) = bursts.iter_mut().find(|(who, _, _)| *who == sender) {
+        existing.push_str(&format!("\n#{} {}", messages.len() + 1, text));
+        messages.push(msg);
+    } else {
+        bursts.push((sender, format!("#1 {}", text), vec![msg]));
+    }
+}
+
+/// Whether a newly drained event is a newer DM from the sender whose answer is about to go out.
+fn newer_dm_for(messages: &[signal::Message], sender: &str) -> bool {
+    messages
+        .iter()
+        .any(|m| m.group_id.is_none() && m.sender == sender)
+}
+
+/// The whole new burst joins the existing session. A superseded answer is still in that session
+/// as an unsent draft; revise it rather than sending it and then answering the new messages too.
+fn dm_burst_prompt(text: &str, revise_unsent: bool) -> String {
+    if revise_unsent {
+        format!(
+            "{}\n\n[More messages arrived before your last answer was sent. It remains above as \
+             an unsent draft. Revise it using the whole conversation and every new message; send \
+             only one answer to the latest context, not separate answers to individual messages.]",
+            text
+        )
+    } else {
+        text.to_string()
+    }
+}
+
+/// Drain notifications that arrived while a model answer was being made, without a polling wait.
+/// Nothing is interpreted here: the next round handles messages, reactions and files normally.
+fn drain_deferred_events(
+    own_ids: &[&str],
+    messages: &mut Vec<signal::Message>,
+    reactions: &mut Vec<signal::Reaction>,
+    files: &mut Vec<String>,
+) -> Result<(), String> {
+    loop {
+        match signal::next_event_now()? {
+            rpc::Event::Notification(n) => {
+                if let Some(env) = signal::envelope(&n) {
+                    files.extend(signal::attachment_ids(env));
+                    messages.extend(signal::parse_envelope(env, own_ids));
+                    reactions.extend(signal::parse_reaction(env, own_ids));
+                }
+            }
+            rpc::Event::Idle => return Ok(()),
+        }
     }
 }
 
@@ -3059,6 +3154,57 @@ mod tests {
             extract_command("personality test", &None),
             Command::Unknown
         ));
+    }
+
+    #[test]
+    fn test_dm_bursts_keep_all_context_and_quote_candidates() {
+        let message = |sender: &str, text: &str, timestamp: i64| crate::signal::Message {
+            sender: sender.to_string(),
+            text: text.to_string(),
+            timestamp,
+            ..Default::default()
+        };
+        let mut bursts = Vec::new();
+        super::push_dm_burst(
+            &mut bursts,
+            "a".into(),
+            "one".into(),
+            message("a", "one", 1),
+        );
+        super::push_dm_burst(
+            &mut bursts,
+            "b".into(),
+            "other".into(),
+            message("b", "other", 2),
+        );
+        super::push_dm_burst(
+            &mut bursts,
+            "a".into(),
+            "two".into(),
+            message("a", "two", 3),
+        );
+        super::push_dm_burst(
+            &mut bursts,
+            "a".into(),
+            "three".into(),
+            message("a", "three", 4),
+        );
+        assert_eq!(bursts.len(), 2);
+        assert_eq!(bursts[0].1, "#1 one\n#2 two\n#3 three");
+        assert_eq!(bursts[0].2.len(), 3);
+        assert_eq!(bursts[0].2.last().unwrap().timestamp, 4);
+        assert!(super::newer_dm_for(&bursts[0].2, "a"));
+        assert!(!super::newer_dm_for(&bursts[0].2, "b"));
+    }
+
+    #[test]
+    fn test_unsent_dm_answer_is_revised_with_the_whole_new_burst() {
+        let prompt = super::dm_burst_prompt("first correction\nfinal correction", true);
+        assert!(prompt.starts_with("first correction\nfinal correction"));
+        assert!(prompt.contains("unsent draft"));
+        assert!(prompt.contains("whole conversation"));
+        assert!(prompt.contains("only one answer"));
+        assert_eq!(super::dm_burst_prompt("unchanged", false), "unchanged");
     }
 
     #[test]

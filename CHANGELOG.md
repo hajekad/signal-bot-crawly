@@ -39,6 +39,9 @@ settings keep their old names working.
 - Incoming group calls answer recognised speech immediately instead of waiting for a participant
   update; speech itself marks the call as reached. The last other participant leaving ends the
   group call immediately, while an initially empty/unknown participant list does not.
+- DM bursts produce one answer to the whole current conversation, not one answer per message.
+  New messages before delivery supersede the unsent answer but keep it as a draft to revise with
+  the full history and every newer message. Any burst message can be quoted; the newest is default.
 - Interrupted replies become an append-only correction in the next turn, preserving provider
   prompt-cache prefixes. Recognition clips omit excess trailing silence and use a proper
   anti-aliasing resampler.
