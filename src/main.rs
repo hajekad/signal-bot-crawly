@@ -1194,7 +1194,6 @@ fn main() {
                 if !quiet && !tagged_in.contains(&group_id) {
                     continue;
                 }
-                session.processed = stored.len();
                 let fresh_msgs = fresh.to_vec();
 
                 // Called by name: the persona's first (that's who it is here), or its own
@@ -1218,6 +1217,12 @@ fn main() {
                         let text = m.text.to_lowercase();
                         names.iter().any(|n| text.contains(n))
                     });
+                // Staying means listening, not jumping into other people's exchanges. Leave the
+                // messages unprocessed so they become context when someone does address the bot.
+                if !addressed {
+                    continue;
+                }
+                session.processed = stored.len();
                 let recent = numbered_lines(fresh);
                 let known = people.get(&group_id).map(|p| p.as_slice()).unwrap_or(&[]);
                 if let Some(last) = fresh.last() {
@@ -1304,7 +1309,13 @@ fn main() {
                                 }
                             }
                         }
-                        Ok(None) => {} // Silent — good
+                        Ok(None) => {
+                            // Being spoken to always gets an answer, never a silent "thought".
+                            let _ = signal::send_message(
+                                send_id_for(&groups, &group_id),
+                                "I'm here. I missed that—say it again?",
+                            );
+                        }
                         Err(e) => {
                             eprintln!("Stay mode error: {}", e);
                             if addressed {
@@ -1872,7 +1883,7 @@ fn deliver(
     }
     if answer.text.is_empty() {
         if answer.reactions.is_empty() {
-            let _ = signal::send_message(to, "…");
+            let _ = signal::send_message(to, "I'm here. I missed that—say it again?");
         }
         return;
     }

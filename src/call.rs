@@ -42,6 +42,10 @@ const SPOKEN_CHARS_PER_SEC: f64 = 15.0;
 const SECOND: usize = 96_000;
 /// After answering someone in a group call, their next words are for Crawly this long.
 const FOLLOW_UP: Duration = Duration::from_secs(25);
+/// After an utterance, wait this long for the next one (people clarify mid-thought).
+const ANSWER_SETTLE: Duration = Duration::from_millis(450);
+/// Never hold an answer longer than this while speech recognition catches up.
+const MAX_ANSWER_SETTLE: Duration = Duration::from_secs(3);
 /// A placed call nobody picks up is tried this often, this far apart.
 pub const CALL_TRIES: u32 = 2;
 const RETRY_AFTER: u64 = 120;
@@ -568,7 +572,11 @@ impl Voicer {
             return;
         }
         st.buf.push_str(piece);
-        while let Some(sentence) = next_sentence(&mut st.buf) {
+        loop {
+            let first = st.first;
+            let Some(sentence) = next_chunk(&mut st.buf, first) else {
+                break;
+            };
             if st.tx.is_none() && !self.force && self.call.must_redo() {
                 st.held = true;
                 return;
@@ -660,6 +668,37 @@ fn next_sentence(buf: &mut String) -> Option<String> {
         prev = Some(c);
     }
     None
+}
+
+/// A sentence when one's ready; otherwise a clause once there's enough text. The first chunk is
+/// deliberately small so speech starts while the rest of the answer is still being written.
+fn next_chunk(buf: &mut String, first: bool) -> Option<String> {
+    if let Some(sentence) = next_sentence(buf) {
+        return Some(sentence);
+    }
+    let limit = if first { 48 } else { 120 };
+    if buf.chars().count() < limit {
+        return None;
+    }
+    let prefix: String = buf.chars().take(limit).collect();
+    // Never cut a roleplay action or a bracketed marker in half.
+    if prefix.chars().filter(|c| *c == '*').count() % 2 != 0
+        || prefix.chars().filter(|c| *c == '[' || *c == '(').count()
+            != prefix.chars().filter(|c| *c == ']' || *c == ')').count()
+    {
+        return None;
+    }
+    let at = prefix
+        .match_indices([',', ';', ':', '—', '–'])
+        .next_back()
+        .map(|(i, c)| i + c.len())
+        .or_else(|| prefix.rfind(char::is_whitespace))?;
+    let chunk = prefix[..at].trim().to_string();
+    if chunk.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+        return None;
+    }
+    buf.replace_range(..at, "");
+    Some(chunk)
 }
 
 /// Audio waiting to go into the call.
@@ -781,6 +820,9 @@ struct Call {
     names: HashMap<String, String>,
     /// Utterances waiting for speech recognition, with who and when
     stt: Mutex<Option<mpsc::Sender<Utterance>>>,
+    /// How many are still being recognised, and when the last finished
+    stt_waiting: AtomicUsize,
+    last_heard: Mutex<Option<Instant>>,
     /// When Crawly last answered, and whom
     last_reply: Mutex<Option<(Instant, Option<String>)>>,
     /// The last reply as written, and whether it was all made into speech
@@ -809,6 +851,8 @@ impl Call {
             socket: Mutex::new(None),
             names,
             stt: Mutex::new(None),
+            stt_waiting: AtomicUsize::new(0),
+            last_heard: Mutex::new(None),
             last_reply: Mutex::new(None),
             said: Mutex::new(None),
             settings,
@@ -835,7 +879,9 @@ impl Call {
                 if c.stopped() {
                     break;
                 }
-                match voice::transcribe(&audio::call_pcm_to_wav16k(&pcm)) {
+                let result = voice::transcribe(&audio::call_pcm_to_wav16k(&pcm));
+                c.stt_waiting.fetch_sub(1, Ordering::SeqCst);
+                match result {
                     Ok(text) if text.chars().filter(|c| c.is_alphanumeric()).count() >= 2 => {
                         c.post(Input::Heard { text, who, at });
                     }
@@ -889,6 +935,9 @@ impl Call {
     }
 
     fn post(&self, input: Input) {
+        if matches!(input, Input::Heard { .. }) {
+            *self.last_heard.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
         self.inbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -947,6 +996,7 @@ impl Call {
                         if let Some(stt) =
                             self.stt.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
+                            self.stt_waiting.fetch_add(1, Ordering::SeqCst);
                             let _ = stt.send((pcm, who, at));
                         }
                     }
@@ -1252,14 +1302,30 @@ impl Call {
         // Notes and words not answered yet
         let mut pending: Vec<String> = vec![self.opening()];
         let mut respond = true;
-        // Someone's words (not only notes) are in the turn being answered, and words for
-        // Crawly; how often the answer was overtaken by newer words
+        // Someone's words (not only notes) are in the turn being answered, and words for Crawly
         let mut heard_in_turn = false;
         let mut addressed_in_turn = false;
-        let mut overtaken = 0u32;
         let mut play_after: Vec<Vec<u8>> = Vec::new();
         while !self.stopped() {
             if respond {
+                respond = false;
+                // Let a pause's next utterance arrive: "yes—no, actually…" is one turn, not two.
+                self.settle_for_speech();
+                while let Some(input) = self.pop_input() {
+                    self.fold_input(
+                        input,
+                        persona_name.as_deref(),
+                        &mut pending,
+                        &mut heard_in_turn,
+                        &mut addressed_in_turn,
+                        &mut respond,
+                        &mut play_after,
+                    );
+                }
+                if pending.len() > 80 {
+                    pending.drain(..pending.len() - 80);
+                }
+                // Everything drained above is answered by this turn, not by a second empty one.
                 respond = false;
                 let answering_words = std::mem::take(&mut heard_in_turn);
                 let addressed = std::mem::take(&mut addressed_in_turn);
@@ -1267,21 +1333,39 @@ impl Call {
                 let user_turn = pending.join("\n");
                 pending.clear();
                 turns.push(ChatMessage::new("user", &user_turn));
-                let force = addressed && overtaken >= 2;
-                match self.answer(&model, persona.as_ref(), &name, &prior, &turns, force) {
+                // Someone addressed: speak even if more audio arrives. Otherwise an interruption
+                // can keep restarting the answer forever and the call goes quiet.
+                let force = addressed;
+                // After a barge-in, acknowledge immediately while the real answer is made.
+                if force && self.speaker.interrupted.load(Ordering::SeqCst) {
+                    self.say("I'm here.");
+                }
+                let mut result =
+                    self.answer(&model, persona.as_ref(), &name, &prior, &turns, force);
+                if force
+                    && matches!(&result, Ok((r, _)) if voice::speakable(r, persona.is_some()).0.is_empty())
+                {
+                    turns.push(ChatMessage::new(
+                        "user",
+                        "[They addressed you and are waiting. Answer their whole last message out                          loud now; [silent] is not an answer.]",
+                    ));
+                    result = self.answer(&model, persona.as_ref(), &name, &prior, &turns, true);
+                }
+                match result {
                     // Newer words came in before the answer was out (and before any of it was
                     // spoken): take them in too and answer again (the context up to here is
-                    // cached). Someone who spoke to Crawly gets their answer after at most two
-                    // such catch-ups.
+                    // cached). An addressed answer is never restarted like this.
                     Ok((_, None)) if self.must_redo() && !force => {
                         turns.pop();
                         pending.push(user_turn);
                         heard_in_turn |= answering_words;
                         addressed_in_turn |= addressed;
-                        overtaken += 1;
                     }
-                    Ok((reply, streamed)) => {
-                        overtaken = 0;
+                    Ok((mut reply, mut streamed)) => {
+                        if force && voice::speakable(&reply, persona.is_some()).0.is_empty() {
+                            reply = "I'm here. I missed that—say it again?".to_string();
+                            streamed = None;
+                        }
                         turns.push(ChatMessage::new("assistant", &reply));
                         let (spoken, links) = voice::speakable(&reply, persona.is_some());
                         if !spoken.is_empty() {
@@ -1341,41 +1425,15 @@ impl Call {
                 }
                 continue;
             };
-            match input {
-                Input::Heard { text, who, at } => {
-                    let line = if self.group {
-                        let speaker = who
-                            .as_deref()
-                            .map(|w| self.name_of(w))
-                            .unwrap_or_else(|| "Someone".to_string());
-                        format!("[{}] {}: {}", clock(at), speaker, text)
-                    } else {
-                        text.clone()
-                    };
-                    self.log(if self.group {
-                        line.clone()
-                    } else {
-                        format!("[{}] They: {}", clock(at), text)
-                    });
-                    // Every utterance is processed as it arrives (the model may stay silent),
-                    // so the context is always current when someone turns to Crawly
-                    respond = true;
-                    addressed_in_turn |=
-                        !self.group || self.for_me(&text, who.as_deref(), persona_name.as_deref());
-                    heard_in_turn = true;
-                    pending.push(line);
-                }
-                Input::Note {
-                    text,
-                    respond: r,
-                    then_play,
-                } => {
-                    self.log(text.chars().take(400).collect());
-                    pending.push(text);
-                    respond |= r;
-                    play_after.extend(then_play);
-                }
-            }
+            self.fold_input(
+                input,
+                persona_name.as_deref(),
+                &mut pending,
+                &mut heard_in_turn,
+                &mut addressed_in_turn,
+                &mut respond,
+                &mut play_after,
+            );
             // Group chatter Crawly isn't part of stays as context, within reason
             if pending.len() > 80 {
                 pending.drain(..pending.len() - 80);
@@ -1386,6 +1444,83 @@ impl Call {
             }
         }
         self.wrap_up();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// One heard line or note joins the turn being built. Every heard line is included, not
+    /// just the first impression of what someone said.
+    fn fold_input(
+        &self,
+        input: Input,
+        persona_name: Option<&str>,
+        pending: &mut Vec<String>,
+        heard_in_turn: &mut bool,
+        addressed_in_turn: &mut bool,
+        respond: &mut bool,
+        play_after: &mut Vec<Vec<u8>>,
+    ) {
+        match input {
+            Input::Heard { text, who, at } => {
+                let line = if self.group {
+                    let speaker = who
+                        .as_deref()
+                        .map(|w| self.name_of(w))
+                        .unwrap_or_else(|| "Someone".to_string());
+                    format!("[{}] {}: {}", clock(at), speaker, text)
+                } else {
+                    text.clone()
+                };
+                self.log(if self.group {
+                    line.clone()
+                } else {
+                    format!("[{}] They: {}", clock(at), text)
+                });
+                *addressed_in_turn |=
+                    !self.group || self.for_me(&text, who.as_deref(), persona_name);
+                *heard_in_turn = true;
+                *respond = true;
+                pending.push(line);
+            }
+            Input::Note {
+                text,
+                respond: r,
+                then_play,
+            } => {
+                self.log(text.chars().take(400).collect());
+                *respond |= r;
+                pending.push(text);
+                play_after.extend(then_play);
+            }
+        }
+    }
+
+    /// Wait out a short pause and the recognition queue, so the answer uses the whole thought.
+    fn settle_for_speech(&self) {
+        let deadline = Instant::now() + MAX_ANSWER_SETTLE;
+        loop {
+            if self.stopped() || Instant::now() >= deadline {
+                return;
+            }
+            let recent = self
+                .last_heard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|at| at.elapsed() < ANSWER_SETTLE);
+            if !recent
+                && !self.hearing.load(Ordering::SeqCst)
+                && self.stt_waiting.load(Ordering::SeqCst) == 0
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn pop_input(&self) -> Option<Input> {
+        self.inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
     }
 
     /// The first note: why Crawly called, or a greeting for whoever is there.
@@ -1839,10 +1974,10 @@ fn group_call_rules() -> &'static str {
     "This is the group's call: several people are on it. What they say reaches you as \
      \"[mm:ss] Name: words\" (names can be missing or wrong when two talk at once). Much of it is \
      them talking to each other. You get every line the moment it's said: speak when someone \
-     speaks to you or you can really help, and otherwise answer with exactly [silent] (nothing \
-     is said). People interrupt each other and you; \
-     a reply of yours that was cut off shows where it stopped. Keep it very short, address \
-     people by name when it helps, and if nothing needs saying, answer with exactly [silent]."
+     speaks to you, always answer out loud: [silent] is only for lines clearly between other \
+     people, never for someone addressing you. People interrupt each other and you; a reply of \
+     yours that was cut off shows where it stopped. Keep it very short and take the turn when \
+     they stop talking; address people by name when it helps."
 }
 
 /// How to behave on the phone.
@@ -1857,8 +1992,9 @@ fn call_rules() -> &'static str {
      chat and play in the call. Use send_to_chat for anything better read than heard (links, \
      lists, addresses, recipes). Notes in [brackets] come from the system, not from them; \
      [Their camera now shows: ...] notes describe their camera, so you can see what they show \
-     you. When they say goodbye, say it back naturally and use end_call; don't mention \
-     hanging up."
+     you. Always start with a short spoken clause; never spend a turn only thinking or using \
+     tools without saying anything. When they say goodbye, say it back naturally and use \
+     end_call; don't mention hanging up."
 }
 
 fn call_tools() -> Vec<Value> {
@@ -2115,6 +2251,21 @@ fn camera_picture(image: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_next_chunk_starts_before_the_first_sentence_ends() {
+        let mut buf = "Yes, I can do that, and then I'll explain the rest in a moment.".to_string();
+        assert_eq!(
+            next_chunk(&mut buf, true).as_deref(),
+            Some("Yes, I can do that,")
+        );
+        assert!(!buf.is_empty());
+
+        let mut action =
+            "*looks up and thinks for a while before answering* yes, certainly, I'll do it"
+                .to_string();
+        assert_eq!(next_chunk(&mut action, true), None);
+    }
 
     #[test]
     fn test_next_sentence() {

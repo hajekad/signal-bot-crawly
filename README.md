@@ -33,10 +33,10 @@ through open standards:
 
 - **In a DM** every message gets an answer; the conversation is remembered until it goes idle,
   someone says `reset`, or the bot restarts.
-- **In a group** it answers when tagged. With `stay` it joins the conversation: it reads along
-  and speaks up when it's addressed by name or when it's clearly being talked to, and leaves on
-  `shut` or after six quiet minutes. At most three replies a minute per group, so two bots can't
-  talk each other into a loop.
+- **In a group** it answers when tagged. With `stay` it reads along for context but only speaks
+  when tagged, addressed by name, or answered in a reply to its own message. It leaves on `shut`
+  or after six quiet minutes. At most three replies a minute per group, so two bots can't talk
+  each other into a loop.
 - **Replies have context**: when you reply to a message, Crawly sees the thread it belongs to.
 - **It uses tools on its own.** Ask "what's on at the cinema tonight", "draw us as pirates" or
   "call me at 7", and it searches, draws or plans the call itself. No commands needed.

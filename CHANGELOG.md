@@ -21,6 +21,15 @@ settings keep their old names working.
   minute. A streamed answer only moves on before its first words. `CALL_MODEL` sets the models
   for calls.
 
+### Fixed
+- Stay mode no longer answers bursts that don't address the bot; it keeps them as context for
+  when someone does. Being spoken to always produces an answer, including when the model comes
+  back empty.
+- Calls: an addressed answer is never restarted endlessly after an interruption, a short "I'm
+  here" follows a barge-in, and `[silent]` is only allowed for other people's group chatter. A
+  brief settling window lets a later clarification join the same turn. Speech starts in small
+  clauses instead of waiting for the first whole sentence.
+
 ## [0.4.0] 2026-12-13
 
 ### Added

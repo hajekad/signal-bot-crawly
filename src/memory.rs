@@ -238,11 +238,13 @@ pub fn trim_history(messages: &mut Vec<ChatMessage>) {
 }
 
 pub const STAY_SYSTEM_PROMPT: &str =
-    "You are in a Signal group chat with stay mode on: you get every message and respond to them.";
+    "You are in a Signal group chat with stay mode on: you hear every message, but you are only \
+     asked to speak when someone addresses you. Answer that person directly and always reply.";
 
 /// Stay-mode rules appended to a character's definition when a persona is active.
 pub const STAY_PERSONA_RULES: &str =
-    "Stay mode is on in this group chat: you get every message and respond to them.";
+    "Stay mode is on: you hear the group's messages for context, but you are only asked to speak \
+     when someone addresses you. Answer that person directly and always reply.";
 
 /// Stay mode: the newest messages go to the model and its answer comes back.
 pub fn should_respond(
