@@ -732,7 +732,7 @@ fn main() {
                     let raw = group_models.get(target_id).map(str::to_string);
                     let reply = match arg {
                         None => connections_text(raw.as_deref(), &config.model, prefix),
-                        Some(a) => match pick_connection(a) {
+                        Some(a) => match pick_connection(a, webui::connections().len()) {
                             Ok(n) => {
                                 let choice = webui::Choice {
                                     connection: n,
@@ -2627,11 +2627,9 @@ fn state_line(raw: Option<&str>, default: &str) -> String {
     };
     let models = webui::chat_models(raw, default);
     let first = webui::model_list(&models).first().map(|m| m.to_string());
-    let last = webui::last_answer();
-    let answered = if last.is_empty() {
-        first.map(|m| format!("next: {}", model_label(&m)))
-    } else {
-        Some(format!("last answered by: {}", model_label(&last)))
+    let answered = match webui::last_answer(&models) {
+        Some(last) => Some(format!("last answered by: {}", model_label(&last))),
+        None => first.map(|m| format!("next: {}", model_label(&m))),
     };
     match answered {
         Some(a) => format!("{} · {}", using, a),
@@ -2688,13 +2686,15 @@ fn connections_text(raw: Option<&str>, default: &str, prefix: &str) -> String {
     out
 }
 
-/// "2" or "auto" to a connection number.
-fn pick_connection(arg: &str) -> Result<usize, String> {
+/// "2" or "auto" to a connection number, out of `count` configured.
+fn pick_connection(arg: &str, count: usize) -> Result<usize, String> {
     let a = arg.trim().to_lowercase();
     if a == "auto" || a == "automatic" || a == "0" {
         return Ok(0);
     }
-    let count = webui::connections().len();
+    if count == 0 {
+        return Err("No connections are configured (see CONNECTIONS).".to_string());
+    }
     match a.parse::<usize>() {
         Ok(n) if (1..=count).contains(&n) => Ok(n),
         _ => Err(format!("Pick a number from 1 to {}, or *auto*.", count)),
@@ -3076,6 +3076,20 @@ mod answer_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_pick_connection() {
+        assert_eq!(pick_connection("auto", 2), Ok(0));
+        assert_eq!(pick_connection(" 0 ", 0), Ok(0));
+        assert_eq!(pick_connection("2", 2), Ok(2));
+        assert!(pick_connection("3", 2).unwrap_err().contains("1 to 2"));
+        assert!(pick_connection("x", 2).is_err());
+        assert!(pick_connection("1", 0)
+            .unwrap_err()
+            .contains("No connections"));
+        assert_eq!(model_letter(0), 'a');
+        assert_eq!(model_letter(2), 'c');
+    }
+
     #[test]
     fn test_command_lines() {
         let known = vec![("Helperbot".to_string(), "u1".to_string())];
