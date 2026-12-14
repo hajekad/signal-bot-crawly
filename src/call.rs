@@ -895,14 +895,37 @@ impl Call {
                 if c.stopped() {
                     break;
                 }
+                let pcm_ms = pcm.len() * 1000 / SECOND;
                 let result = voice::transcribe(&audio::call_pcm_to_wav16k(&pcm));
                 c.stt_waiting.fetch_sub(1, Ordering::SeqCst);
                 match result {
                     Ok(text) if text.chars().filter(|c| c.is_alphanumeric()).count() >= 2 => {
                         c.post(Input::Heard { text, who, at });
                     }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("Speech recognition failed: {}", e),
+                    Ok(_) => {
+                        if std::env::var("CALL_TRACE").is_ok() {
+                            eprintln!("Call recognition: empty ({} ms)", pcm_ms);
+                        }
+                        // Real speech still opens a turn. Otherwise an interruption whose words
+                        // recognition missed leaves the call silent until the next utterance.
+                        if pcm_ms >= 500 {
+                            c.post(Input::Heard {
+                                text: "(unclear speech)".to_string(),
+                                who,
+                                at,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Speech recognition failed: {}", e);
+                        if pcm_ms >= 500 {
+                            c.post(Input::Heard {
+                                text: "(unclear speech)".to_string(),
+                                who,
+                                at,
+                            });
+                        }
+                    }
                 }
             }
         });
