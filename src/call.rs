@@ -51,8 +51,6 @@ pub const CALL_TRIES: u32 = 2;
 const RETRY_AFTER: u64 = 120;
 /// Background tasks at once per call.
 const MAX_JOBS: usize = 4;
-/// At most this much spoken text per answer; longer detail belongs in the chat.
-const MAX_SPOKEN_CHARS: usize = 300;
 /// Crawly's camera picture.
 const CAMERA_SIDE: u32 = 960;
 /// Camera frames this different (mean of 0-255 on a small grayscale copy) are a change.
@@ -551,7 +549,6 @@ struct VoicerState {
     /// Newer words overtook the answer before it started: it isn't spoken as it's written
     held: bool,
     first: bool,
-    spoken_chars: usize,
     tx: Option<mpsc::Sender<String>>,
     worker: Option<thread::JoinHandle<bool>>,
 }
@@ -594,10 +591,9 @@ impl Voicer {
             _ => sentence.to_string(),
         };
         let (spoken, _) = voice::speakable(&sentence, self.persona.is_some());
-        if spoken.is_empty() || st.spoken_chars >= MAX_SPOKEN_CHARS {
+        if spoken.is_empty() {
             return;
         }
-        st.spoken_chars += spoken.chars().count();
         st.first = false;
         if st.tx.is_none() {
             let (tx, rx) = mpsc::channel::<String>();
@@ -2082,8 +2078,7 @@ fn call_rules() -> &'static str {
     "You are on a live Signal call with them right now. They hear you through text-to-speech \
      and you hear them through speech recognition, which can mishear, so read their words \
      generously. Talk like on the phone: short, natural spoken sentences, one or two at a \
-     time, in their language, under 25 words unless they ask for detail; no lists, markdown, \
-     emoji, links or stage directions. Slow tools \
+     time, in their language; no lists, markdown, emoji, links or stage directions. Slow tools \
      (searching, reading pages, images, songs) run in the background: start them, say in a few \
      words that you're on it, and keep talking; the result arrives later as a [note], and then \
      you tell them what it says, without announcing it again. Images you make appear on your camera and in their chat; songs go to their \

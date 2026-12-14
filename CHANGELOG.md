@@ -29,7 +29,7 @@ settings keep their old names working.
   `[silent]` is only allowed for other people's group chatter. A
   brief settling window lets a later clarification join the same turn. Speech starts in small
   clauses instead of waiting for the first whole sentence. Silence detection no longer sticks
-  on background noise, and one answer queues at most 300 spoken characters.
+  on background noise.
 - `CALL_TRACE=1` logs the call pipeline each second, including recognised speech and replies for
   debugging. With it off, message content stays out of logs.
 
