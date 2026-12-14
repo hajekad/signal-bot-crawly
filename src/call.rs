@@ -25,13 +25,13 @@ const WINDOW: usize = 960;
 /// Speech starts after this many loud windows in a row...
 const START_WINDOWS: usize = 3;
 /// ...and ends after this much quiet.
-const END_SILENCE: usize = 70;
+const END_SILENCE: usize = 45;
 /// Audio kept from just before speech started.
 const PRE_ROLL: usize = 30;
 /// Shorter bursts are noise, not speech.
 const MIN_SPEECH: usize = 20;
 /// One utterance is cut off here (30 s).
-const MAX_SPEECH: usize = 3000;
+const MAX_SPEECH: usize = 1500;
 /// They talk over Crawly for this long: it stops talking (longer in group calls, where
 /// people also talk among themselves).
 const BARGE_IN: usize = 30;
@@ -51,6 +51,8 @@ pub const CALL_TRIES: u32 = 2;
 const RETRY_AFTER: u64 = 120;
 /// Background tasks at once per call.
 const MAX_JOBS: usize = 4;
+/// At most this much spoken text per answer; longer detail belongs in the chat.
+const MAX_SPOKEN_CHARS: usize = 300;
 /// Crawly's camera picture.
 const CAMERA_SIDE: u32 = 960;
 /// Camera frames this different (mean of 0-255 on a small grayscale copy) are a change.
@@ -549,6 +551,7 @@ struct VoicerState {
     /// Newer words overtook the answer before it started: it isn't spoken as it's written
     held: bool,
     first: bool,
+    spoken_chars: usize,
     tx: Option<mpsc::Sender<String>>,
     worker: Option<thread::JoinHandle<bool>>,
 }
@@ -591,9 +594,10 @@ impl Voicer {
             _ => sentence.to_string(),
         };
         let (spoken, _) = voice::speakable(&sentence, self.persona.is_some());
-        if spoken.is_empty() {
+        if spoken.is_empty() || st.spoken_chars >= MAX_SPOKEN_CHARS {
             return;
         }
+        st.spoken_chars += spoken.chars().count();
         st.first = false;
         if st.tx.is_none() {
             let (tx, rx) = mpsc::channel::<String>();
@@ -974,6 +978,12 @@ impl Call {
     }
 
     fn post(&self, input: Input) {
+        if std::env::var("CALL_TRACE").is_ok() {
+            match &input {
+                Input::Heard { text, .. } => eprintln!("Call heard: {}", text),
+                Input::Note { text, .. } => eprintln!("Call note: {}", text),
+            }
+        }
         if matches!(input, Input::Heard { .. }) {
             *self.last_heard.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
@@ -1006,6 +1016,7 @@ impl Call {
         let mut vad = Vad::default();
         let mut chunk = [0u8; 8192];
         let mut was_speaking = false;
+        let mut trace_at = Instant::now();
         while !self.stopped() {
             loop {
                 match stream.read(&mut chunk) {
@@ -1060,6 +1071,17 @@ impl Call {
                         return;
                     }
                 }
+            }
+            if std::env::var("CALL_TRACE").is_ok() && trace_at.elapsed() >= Duration::from_secs(1) {
+                eprintln!(
+                    "Call audio: level={:.0}, floor={:.0}, threshold={:.0}, active={}, quiet={}",
+                    vad.level,
+                    vad.floor,
+                    (vad.floor * 3.0).max(500.0),
+                    vad.active,
+                    vad.quiet,
+                );
+                trace_at = Instant::now();
             }
             next += tick;
             let now = Instant::now();
@@ -1405,6 +1427,9 @@ impl Call {
                         if force && voice::speakable(&reply, persona.is_some()).0.is_empty() {
                             reply = "I missed that—say it again?".to_string();
                             streamed = None;
+                        }
+                        if std::env::var("CALL_TRACE").is_ok() {
+                            eprintln!("Call reply: {}", reply);
                         }
                         turns.push(ChatMessage::new("assistant", &reply));
                         let (spoken, links) = voice::speakable(&reply, persona.is_some());
@@ -2034,7 +2059,8 @@ fn call_rules() -> &'static str {
     "You are on a live Signal call with them right now. They hear you through text-to-speech \
      and you hear them through speech recognition, which can mishear, so read their words \
      generously. Talk like on the phone: short, natural spoken sentences, one or two at a \
-     time, in their language; no lists, markdown, emoji, links or stage directions. Slow tools \
+     time, in their language, under 25 words unless they ask for detail; no lists, markdown, \
+     emoji, links or stage directions. Slow tools \
      (searching, reading pages, images, songs) run in the background: start them, say in a few \
      words that you're on it, and keep talking; the result arrives later as a [note], and then \
      you tell them what it says, without announcing it again. Images you make appear on your camera and in their chat; songs go to their \
@@ -2116,6 +2142,7 @@ enum Heard {
 /// Cuts call audio into utterances by loudness, against the line's own noise floor.
 struct Vad {
     floor: f32,
+    level: f32,
     loud_run: usize,
     pre: VecDeque<Vec<u8>>,
     speech: Vec<u8>,
@@ -2128,6 +2155,7 @@ impl Default for Vad {
     fn default() -> Self {
         Vad {
             floor: 100.0,
+            level: 0.0,
             loud_run: 0,
             pre: VecDeque::new(),
             speech: Vec::new(),
@@ -2145,6 +2173,7 @@ impl Vad {
 
     fn push(&mut self, window: &[u8]) -> Heard {
         let level = rms(window);
+        self.level = level;
         let threshold = (self.floor * 3.0).max(500.0);
         let loud = level > threshold;
         if !self.active {
@@ -2165,11 +2194,7 @@ impl Vad {
         }
         self.speech.extend_from_slice(window);
         self.windows += 1;
-        self.quiet = if level > threshold * 0.6 {
-            0
-        } else {
-            self.quiet + 1
-        };
+        self.quiet = if level > threshold { 0 } else { self.quiet + 1 };
         if self.quiet >= END_SILENCE || self.windows >= MAX_SPEECH {
             self.active = false;
             self.loud_run = 0;
