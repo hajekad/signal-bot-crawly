@@ -286,6 +286,7 @@ Everything is set through environment variables. Only the first two are required
 | `OPEN_WEBUI_URL` | `http://open-webui:8080` | Open WebUI, on localhost or a private network (plain HTTP) |
 | `OLLAMA_MODEL` | | Chat models in priority order, comma separated (`own-box-model, hosted-model`): the first that answers wins, and when one is offline or fails the next takes over. One that just failed is skipped for a minute. A chat's `use <model>` goes first, the list after it; `use default` resets that |
 | `CONNECTIONS` | | Named hosts with their models, `Home PC=local-model;Cloud=model-a,model-b,model-c`. Chats pick one with `connection <n>` and its models with `use a`, `use b`, ...; a picked connection is the only one used, and it stays picked |
+| `CALL_TRACE` | off | Per-second call diagnostics: who is talking, recognition queue, model generation, speech synthesis and playback queue. Display names, never message content |
 | `CALL_MODEL` | the chat's | Models for calls instead, same format: e.g. without a slow thinking model, since calls need the first words fast |
 | `BOT_STATE_KEY` | the API key | Encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |
 | `BOT_STORE_PATH` | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; cards go in `cards/` next to it |

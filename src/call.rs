@@ -605,9 +605,12 @@ impl Voicer {
                         break;
                     }
                     let voice = *call.voice.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(e) = voice::speak(&sentence, voice, |pcm| {
+                    call.tts.store(true, Ordering::SeqCst);
+                    let result = voice::speak(&sentence, voice, |pcm| {
                         call.speaker.push(pcm) && !call.stopped()
-                    }) {
+                    });
+                    call.tts.store(false, Ordering::SeqCst);
+                    if let Err(e) = result {
                         if !call.speaker.cut.load(Ordering::SeqCst) {
                             eprintln!("Speaking failed: {}", e);
                         }
@@ -755,6 +758,10 @@ impl Speaker {
             .is_empty()
     }
 
+    fn queue_ms(&self) -> usize {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).len() * 1000 / SECOND
+    }
+
     fn interrupt(&self) {
         self.cut.store(true, Ordering::SeqCst);
         self.interrupted.store(true, Ordering::SeqCst);
@@ -796,6 +803,9 @@ struct Call {
     speaker: Speaker,
     /// They are speaking right now
     hearing: AtomicBool,
+    /// A model answer is being generated, or speech is being synthesised
+    answering: AtomicBool,
+    tts: AtomicBool,
     /// Writer for the tunnel's video socket
     video: Mutex<Option<UnixStream>>,
     jobs: AtomicUsize,
@@ -864,6 +874,8 @@ impl Call {
             speaker: Speaker::default(),
             voice: Mutex::new(voice::default_voice()),
             hearing: AtomicBool::new(false),
+            answering: AtomicBool::new(false),
+            tts: AtomicBool::new(false),
             video: Mutex::new(None),
             jobs: AtomicUsize::new(0),
             song_running: AtomicBool::new(false),
@@ -893,6 +905,33 @@ impl Call {
         *call.socket.lock().unwrap_or_else(|e| e.into_inner()) = Some(socket.to_string());
         let c = call.clone();
         thread::spawn(move || c.converse());
+        let c = call.clone();
+        thread::spawn(move || {
+            while !c.stopped() {
+                thread::sleep(Duration::from_secs(1));
+                if std::env::var("CALL_TRACE").is_err() {
+                    continue;
+                }
+                let who = c
+                    .last_speaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                    .map(|w| c.name_of(w))
+                    .unwrap_or_else(|| "unknown".to_string());
+                eprintln!(
+                    "Call trace: hearing={} by={}, stt_queue={}, generating={}, tts={}, playing={}, queue_ms={}, interrupted={}",
+                    c.hearing.load(Ordering::SeqCst),
+                    who,
+                    c.stt_waiting.load(Ordering::SeqCst),
+                    c.answering.load(Ordering::SeqCst),
+                    c.tts.load(Ordering::SeqCst),
+                    c.speaker.busy(),
+                    c.speaker.queue_ms(),
+                    c.speaker.interrupted.load(Ordering::SeqCst),
+                );
+            }
+        });
         call
     }
 
@@ -1336,6 +1375,11 @@ impl Call {
                 // Someone addressed: speak even if more audio arrives. Otherwise an interruption
                 // can keep restarting the answer forever and the call goes quiet.
                 let force = addressed;
+                self.answering.store(true, Ordering::SeqCst);
+                let answer_started = Instant::now();
+                if std::env::var("CALL_TRACE").is_ok() {
+                    eprintln!("Call timing: answer started (addressed={})", force);
+                }
                 let mut result =
                     self.answer(&model, persona.as_ref(), &name, &prior, &turns, force);
                 if force
@@ -1402,6 +1446,13 @@ impl Call {
                         turns.pop();
                         self.say("Sorry, I lost my train of thought. Say that again?");
                     }
+                }
+                self.answering.store(false, Ordering::SeqCst);
+                if std::env::var("CALL_TRACE").is_ok() {
+                    eprintln!(
+                        "Call timing: answer finished in {:?}",
+                        answer_started.elapsed()
+                    );
                 }
                 if self.hang_up.load(Ordering::SeqCst) {
                     self.wait_quiet();
@@ -1715,8 +1766,10 @@ impl Call {
         }
         self.speaker.start();
         let voice = *self.voice.lock().unwrap_or_else(|e| e.into_inner());
-        let made = match voice::speak(text, voice, |pcm| self.speaker.push(pcm) && !self.stopped())
-        {
+        self.tts.store(true, Ordering::SeqCst);
+        let result = voice::speak(text, voice, |pcm| self.speaker.push(pcm) && !self.stopped());
+        self.tts.store(false, Ordering::SeqCst);
+        let made = match result {
             Ok(()) => !self.speaker.interrupted.load(Ordering::SeqCst),
             Err(e) => {
                 eprintln!("Speaking failed: {}", e);
