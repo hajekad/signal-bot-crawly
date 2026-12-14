@@ -1031,6 +1031,11 @@ impl Call {
             }
         }
         if matches!(input, Input::Heard { .. }) {
+            // Audio is presence too. Some group calls speak before (or without) a participant
+            // update; never leave their recognised words queued behind wait_for_people().
+            if self.group {
+                self.reached.store(true, Ordering::SeqCst);
+            }
             *self.last_heard.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
         self.inbox
@@ -1472,8 +1477,9 @@ impl Call {
         } else {
             name
         };
-        // A group call Crawly started: wait for someone to join
-        if self.group && !self.wait_for_people() {
+        // Only a group call Crawly placed may need to wait for someone to join. An incoming or
+        // observed group call already has media; recognised speech also marks it as reached.
+        if self.group && self.planned.is_some() && !self.wait_for_people() {
             return self.wrap_up();
         }
         let mut turns: Vec<ChatMessage> = Vec::new();
