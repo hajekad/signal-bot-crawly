@@ -33,10 +33,10 @@ through open standards:
 
 - **In a DM** every message gets an answer; the conversation is remembered until it goes idle,
   someone says `reset`, or the bot restarts.
-- **In a group** it answers when tagged. With `stay` it joins the conversation: it reads along
-  and speaks up when it's addressed by name or when it's clearly being talked to, and leaves on
-  `shut` or after six quiet minutes. At most three replies a minute per group, so two bots can't
-  talk each other into a loop.
+- **In a group** it answers when tagged. With `stay` it reads along for context but only speaks
+  when tagged, addressed by name, or answered in a reply to its own message. It leaves on `shut`
+  or after six quiet minutes. At most three replies a minute per group, so two bots can't talk
+  each other into a loop.
 - **Replies have context**: when you reply to a message, Crawly sees the thread it belongs to.
 - **It uses tools on its own.** Ask "what's on at the cinema tonight", "draw us as pirates" or
   "call me at 7", and it searches, draws or plans the call itself. No commands needed.
@@ -81,8 +81,9 @@ through open standards:
 ### Calls
 
 - **1:1 voice and video calls**: call the bot and talk. It answers in the chat's persona and
-  voice. Answers are spoken sentence by sentence as they're written, and the greeting is ready
-  before you pick up.
+  voice. Answers stream in small spoken chunks as they're written, and the greeting is ready
+  before you pick up. Provider prompt caching and sticky routing are used across turns; repeated
+  HTTPS connections and identical vision lookups are reused in memory.
 - **Group calls**: it joins when a call starts or rings in one of its groups, and starts one on
   request ("call this group"). It hears who's speaking, stays quiet through chatter not meant
   for it, and speaks when addressed. When everyone else leaves, it leaves too.
@@ -91,6 +92,8 @@ through open standards:
 - **Tools during calls**: searches, pages, pictures and songs run in the background while it
   keeps talking. Pictures appear on its camera and songs play in the call; both are also sent to
   the chat.
+- **Persona on camera**: the active character card's image is the default outgoing picture. With
+  no persona, the default bot's profile picture is used. Camera/image tools can replace either.
 - **Your camera**: with your camera on, it notices when the picture changes and can talk about
   what it sees. In a group call it watches the latest speaker.
 - **Afterwards** the call's transcript joins the chat's conversation, so you can follow up in
@@ -286,6 +289,7 @@ Everything is set through environment variables. Only the first two are required
 | `OPEN_WEBUI_URL` | `http://open-webui:8080` | Open WebUI, on localhost or a private network (plain HTTP) |
 | `OLLAMA_MODEL` | | Chat models in priority order, comma separated (`own-box-model, hosted-model`): the first that answers wins, and when one is offline or fails the next takes over. One that just failed is skipped for a minute. A chat's `use <model>` goes first, the list after it; `use default` resets that |
 | `CONNECTIONS` | | Named hosts with their models, `Home PC=local-model;Cloud=model-a,model-b,model-c`. Chats pick one with `connection <n>` and its models with `use a`, `use b`, ...; a picked connection is the only one used, and it stays picked |
+| `CALL_TRACE` | off | Per-second call diagnostics: who is talking, audio levels, recognition queue, generation and playback. **While on, recognised speech and replies are logged too; use only for debugging** |
 | `CALL_MODEL` | the chat's | Models for calls instead, same format: e.g. without a slow thinking model, since calls need the first words fast |
 | `BOT_STATE_KEY` | the API key | Encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |
 | `BOT_STORE_PATH` | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; cards go in `cards/` next to it |

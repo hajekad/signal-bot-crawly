@@ -199,8 +199,20 @@ pub fn stream_to_call_pcm(
     any
 }
 
-/// Call audio (48 kHz) as a 16 kHz WAV for speech recognition.
+/// Call audio (48 kHz) as a 16 kHz WAV for speech recognition. ffmpeg's resampler filters
+/// before decimation; a plain three-sample average aliases high speech frequencies into words.
 pub fn call_pcm_to_wav16k(pcm: &[u8]) -> Vec<u8> {
+    if has_ffmpeg() {
+        if let Some(samples) = ffmpeg(
+            pcm,
+            &[
+                "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "pipe:0", "-vn", "-ac", "1",
+                "-ar", "16000", "-f", "s16le", "pipe:1",
+            ],
+        ) {
+            return wav_from_pcm16(&samples, 16_000, 1);
+        }
+    }
     let samples: Vec<i16> = pcm
         .as_chunks::<2>()
         .0
@@ -281,7 +293,36 @@ mod tests {
             .collect();
         let wav = call_pcm_to_wav16k(&pcm);
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16000);
-        assert_eq!(&wav[44..], &[200u8, 0, 0xFD, 0xFF]);
+        assert!(wav.len() > 44);
+    }
+
+    #[test]
+    fn test_call_audio_resampling_removes_aliases() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        // 12 kHz is above the output Nyquist frequency. A plain decimator folds it into a loud
+        // 4 kHz tone; a real resampler removes it.
+        let pcm: Vec<u8> = (0..9600)
+            .flat_map(|i| {
+                let sample = ((i as f32 * 0.25 * std::f32::consts::TAU).sin() * 10000.0) as i16;
+                sample.to_le_bytes()
+            })
+            .collect();
+        let wav = call_pcm_to_wav16k(&pcm);
+        let sum: u64 = wav[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| {
+                let v = i16::from_le_bytes(*b) as i64;
+                (v * v) as u64
+            })
+            .sum();
+        let samples = (wav.len() - 44) / 2;
+        assert!(samples > 1000);
+        let rms = (sum as f64 / samples as f64).sqrt();
+        assert!(rms < 100.0, "aliased tone remained at RMS {}", rms);
     }
 
     #[test]

@@ -83,6 +83,7 @@ pub struct Rpc {
     buf: Vec<u8>,
     pending: VecDeque<Value>,
     next_id: u64,
+    tick: Duration,
 }
 
 impl Rpc {
@@ -103,6 +104,7 @@ impl Rpc {
             buf: Vec::new(),
             pending: VecDeque::new(),
             next_id: 1,
+            tick,
         })
     }
 
@@ -156,6 +158,24 @@ impl Rpc {
                 }
                 Some(_) => continue, // stale response
             }
+        }
+    }
+
+    /// Drain an already-arrived event without waiting a full tick. The normal timeout is
+    /// restored even when reading fails, so periodic waits behave exactly as before.
+    pub fn next_event_now(&mut self) -> Result<Event, String> {
+        self.conn
+            .set_read_timeout(Duration::from_millis(1))
+            .map_err(|e| e.to_string())?;
+        let result = self.next_event();
+        let restored = self
+            .conn
+            .set_read_timeout(self.tick)
+            .map_err(|e| e.to_string());
+        match (result, restored) {
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+            (Ok(event), Ok(())) => Ok(event),
         }
     }
 

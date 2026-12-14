@@ -27,6 +27,31 @@ settings keep their old names working.
 - "Last answered by" is per chat's model list and counts streamed answers too; it was shared
   across chats and missed calls.
 - `connection <n>` without `CONNECTIONS` says none are configured.
+- Stay mode no longer answers bursts that don't address the bot; it keeps them as context for
+  when someone does. Being spoken to always produces an answer, including when the model comes
+  back empty.
+- Calls: an addressed answer is never restarted endlessly after an interruption, and
+  `[silent]` is only allowed for other people's group chatter. A
+  brief settling window lets a later clarification join the same turn. Speech starts in small
+  clauses instead of waiting for the first whole sentence. Silence detection no longer sticks
+  on background noise.
+- `CALL_TRACE=1` logs the call pipeline each second, including recognised speech and replies for
+  debugging. With it off, message content stays out of logs.
+- Calls keep the full text and persona actions from all tool rounds, rather than forgetting
+  everything but the last round. Identical background jobs already running are not paid for twice.
+- The active persona's card image is the call camera's default; the bot profile picture is used
+  only with no persona. Explicit camera/image tools override the default.
+- Incoming group calls answer recognised speech immediately instead of waiting for a participant
+  update; speech itself marks the call as reached. The last other participant leaving ends the
+  group call immediately, while an initially empty/unknown participant list does not.
+- DM bursts produce one answer to the whole current conversation, not one answer per message.
+  New messages before delivery supersede the unsent answer but keep it as a draft to revise with
+  the full history and every newer message. Any burst message can be quoted; the newest is default.
+- Interrupted replies become an append-only correction in the next turn, preserving provider
+  prompt-cache prefixes. Recognition clips omit excess trailing silence and use a proper
+  anti-aliasing resampler.
+- HTTPS agents and their connection pools are reused; identical image+question vision requests
+  use a bounded in-memory cache. Token logs include the model and output count.
 
 ## [0.4.0] 2026-12-13
 

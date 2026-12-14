@@ -11,7 +11,7 @@ use crate::memory::ChatMessage;
 use crate::{audio, http, signal, webui};
 use serde_json::{json, Value};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -111,6 +111,52 @@ static REFRESHING: AtomicBool = AtomicBool::new(false);
 /// The last image made in each chat, with the request it was made for. Memory only.
 type ImagesByChat = HashMap<String, (Vec<u8>, String)>;
 static LAST_IMAGE: Mutex<Option<ImagesByChat>> = Mutex::new(None);
+
+/// Vision answers for exactly the same model, image bytes and question. Memory only, bounded;
+/// checking a generated image and then viewing it shouldn't buy the same description twice.
+#[derive(Default)]
+struct VisionCache {
+    answers: HashMap<[u8; 32], String>,
+    order: VecDeque<[u8; 32]>,
+}
+static VISION_CACHE: Mutex<Option<VisionCache>> = Mutex::new(None);
+const VISION_CACHE_ENTRIES: usize = 32;
+
+fn vision_key(model: &str, image: &[u8], ask: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::new()
+        .chain_update(model.as_bytes())
+        .chain_update([0])
+        .chain_update(ask.as_bytes())
+        .chain_update([0])
+        .chain_update(image)
+        .finalize()
+        .into()
+}
+
+fn cached_vision(key: &[u8; 32]) -> Option<String> {
+    VISION_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .answers
+        .get(key)
+        .cloned()
+}
+
+fn remember_vision(key: [u8; 32], answer: &str) {
+    let mut guard = VISION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(VisionCache::default);
+    if !cache.answers.contains_key(&key) {
+        cache.order.push_back(key);
+    }
+    cache.answers.insert(key, answer.to_string());
+    while cache.order.len() > VISION_CACHE_ENTRIES {
+        if let Some(old) = cache.order.pop_front() {
+            cache.answers.remove(&old);
+        }
+    }
+}
 
 thread_local! {
     /// Links read_page may open in this answer: those in the conversation and in tool results.
@@ -1123,11 +1169,19 @@ fn ask_vision(s: &Settings, image: &[u8], ask: &str) -> Option<String> {
         return None;
     }
     let (mime, _) = image_kind(image)?;
+    let key = vision_key(&s.vision_model, image, ask);
+    if let Some(answer) = cached_vision(&key) {
+        if std::env::var("CALL_TRACE").is_ok() {
+            eprintln!("Vision cache: hit");
+        }
+        return Some(answer);
+    }
     let message = json!({"role": "user", "content": [
         {"type": "text", "text": ask},
         {"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", mime, BASE64_STANDARD.encode(image))}}
     ]});
-    match webui::complete_message(
+    let started = std::time::Instant::now();
+    let answer = match webui::complete_message(
         &s.webui_host,
         s.webui_port,
         &s.webui_api_key,
@@ -1146,7 +1200,14 @@ fn ask_vision(s: &Settings, image: &[u8], ask: &str) -> Option<String> {
             eprintln!("Vision check failed: {}", e);
             None
         }
+    };
+    if std::env::var("CALL_TRACE").is_ok() {
+        eprintln!("Vision timing: {:?}, hit=false", started.elapsed());
     }
+    if let Some(text) = answer.as_deref() {
+        remember_vision(key, text);
+    }
+    answer
 }
 
 /// An image someone sent: remembered for this chat (for view_image and set_profile_picture)
@@ -1753,7 +1814,8 @@ pub struct Hooks<'a> {
 }
 
 /// A chat completion where the model may call tools first. `to` is the chat that receives
-/// any images. Only the final text comes back.
+/// any images. Without streaming, only the final text comes back; with streaming, all spoken
+/// rounds are joined so the caller's context includes what it already said.
 pub fn complete(
     model: &str,
     messages: &[ChatMessage],
@@ -1767,6 +1829,13 @@ pub fn complete(
         on_text: None,
     };
     complete_with(model, messages, temperature, to, &hooks)
+}
+
+fn append_streamed_round(reply: &mut String, text: &str) {
+    if !reply.is_empty() {
+        reply.push('\n');
+    }
+    reply.push_str(text);
 }
 
 /// `complete`, with the tool loop changed by `hooks`.
@@ -1834,6 +1903,10 @@ pub fn complete_with(
     // Once the tools are taken away (rounds used up, or an empty answer), the model gets one
     // plain request to answer from what it has
     let mut must_answer = false;
+    // A call speaks every round that contains text. Return all of those rounds, not just the
+    // final post-tool one, so its later context matches what happened (persona actions included).
+    let streaming = hooks.on_text.is_some();
+    let mut streamed_reply = String::new();
     for round in 0..=MAX_ROUNDS {
         let offer = round + 1 < MAX_ROUNDS && !must_answer;
         // The tools stay listed even when calls are off: the prompt prefix stays the same,
@@ -1871,9 +1944,18 @@ pub fn complete_with(
             .as_str()
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        if streaming {
+            if let Some(text) = text.as_deref() {
+                append_streamed_round(&mut streamed_reply, text);
+            }
+        }
         if calls.is_empty() || !offer {
             if let Some(text) = text {
-                return Ok(text);
+                return Ok(if streaming {
+                    std::mem::take(&mut streamed_reply)
+                } else {
+                    text
+                });
             }
             if must_answer {
                 break;
@@ -2096,6 +2178,20 @@ mod tests {
     }
 
     #[test]
+    fn test_streamed_tool_rounds_keep_persona_text() {
+        let mut reply = String::new();
+        append_streamed_round(
+            &mut reply,
+            "Captain Barnacle: *adjusts his hat* Arr, matey.",
+        );
+        append_streamed_round(&mut reply, "The picture is ready, ye landlubber.");
+        assert_eq!(
+            reply,
+            "Captain Barnacle: *adjusts his hat* Arr, matey.\nThe picture is ready, ye landlubber."
+        );
+    }
+
+    #[test]
     fn test_session_ids_are_stable_opaque_and_keyed() {
         let a = session_id("k1", "+15550001111");
         assert_eq!(a, session_id("k1", "+15550001111"));
@@ -2150,6 +2246,25 @@ mod tests {
         );
         assert_eq!(tool_name("my server", "do.it"), "my_server_do_it");
         assert_eq!(tool_name(&"x".repeat(50), &"y".repeat(50)).len(), 64);
+    }
+
+    #[test]
+    fn test_vision_cache_is_exact_and_bounded() {
+        let key = vision_key("vision-test", b"unique image bytes", "what is shown?");
+        assert_ne!(
+            key,
+            vision_key("vision-test", b"unique image bytes", "other question")
+        );
+        assert_ne!(
+            key,
+            vision_key("vision-test", b"other image", "what is shown?")
+        );
+        remember_vision(key, "a cached description");
+        assert_eq!(cached_vision(&key).as_deref(), Some("a cached description"));
+        for i in 0..VISION_CACHE_ENTRIES {
+            remember_vision([i as u8; 32], "eviction test");
+        }
+        assert_eq!(cached_vision(&key), None);
     }
 
     #[test]

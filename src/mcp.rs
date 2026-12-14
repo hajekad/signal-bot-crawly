@@ -79,13 +79,22 @@ impl Drop for Server {
     }
 }
 
-/// An HTTPS-capable agent with sane timeouts.
+/// HTTPS agents by timeout. Clones share pooled connections, so repeated model, recognition
+/// and speech requests don't each pay for another TCP/TLS handshake.
 pub fn http_agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .build()
-        .new_agent()
+    static AGENTS: Mutex<Option<HashMap<Duration, ureq::Agent>>> = Mutex::new(None);
+    let mut guard = AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(HashMap::new)
+        .entry(timeout)
+        .or_insert_with(|| {
+            ureq::Agent::config_builder()
+                .timeout_global(Some(timeout))
+                .http_status_as_error(false)
+                .build()
+                .new_agent()
+        })
+        .clone()
 }
 
 impl Server {

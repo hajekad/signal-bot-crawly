@@ -197,6 +197,13 @@ pub fn next_event() -> Result<Event, String> {
     rpc.next_event()
 }
 
+/// The next already-arrived notification, without waiting a full polling tick.
+pub fn next_event_now() -> Result<Event, String> {
+    let client = CLIENT.get().ok_or("not connected to signal-cli")?;
+    let mut rpc = client.lock().unwrap_or_else(|e| e.into_inner());
+    rpc.next_event_now()
+}
+
 /// The first of `keys` holding a non-empty string.
 fn first_str(v: &Value, keys: &[&str]) -> Option<String> {
     keys.iter()

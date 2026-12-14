@@ -12,7 +12,7 @@
 use crate::memory::ChatMessage;
 use crate::{agent, audio, cards, rpc, signal, store, tavern, voice};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,13 +25,13 @@ const WINDOW: usize = 960;
 /// Speech starts after this many loud windows in a row...
 const START_WINDOWS: usize = 3;
 /// ...and ends after this much quiet.
-const END_SILENCE: usize = 70;
+const END_SILENCE: usize = 45;
 /// Audio kept from just before speech started.
 const PRE_ROLL: usize = 30;
 /// Shorter bursts are noise, not speech.
 const MIN_SPEECH: usize = 20;
 /// One utterance is cut off here (30 s).
-const MAX_SPEECH: usize = 3000;
+const MAX_SPEECH: usize = 1500;
 /// They talk over Crawly for this long: it stops talking (longer in group calls, where
 /// people also talk among themselves).
 const BARGE_IN: usize = 30;
@@ -42,6 +42,10 @@ const SPOKEN_CHARS_PER_SEC: f64 = 15.0;
 const SECOND: usize = 96_000;
 /// After answering someone in a group call, their next words are for Crawly this long.
 const FOLLOW_UP: Duration = Duration::from_secs(25);
+/// After an utterance, wait this long for the next one (people clarify mid-thought).
+const ANSWER_SETTLE: Duration = Duration::from_millis(450);
+/// Never hold an answer longer than this while speech recognition catches up.
+const MAX_ANSWER_SETTLE: Duration = Duration::from_secs(3);
 /// A placed call nobody picks up is tried this often, this far apart.
 pub const CALL_TRIES: u32 = 2;
 const RETRY_AFTER: u64 = 120;
@@ -60,6 +64,8 @@ pub struct Settings {
     /// Models for calls instead of the chat's (CALL_MODEL; empty = the chat's)
     pub call_model: String,
     pub bot_name: String,
+    /// The bot account's UUID or number, for its default profile picture when no persona is on.
+    pub own_id: String,
     pub dm_prompt: String,
     pub store_path: String,
     pub cards_dir: String,
@@ -568,7 +574,11 @@ impl Voicer {
             return;
         }
         st.buf.push_str(piece);
-        while let Some(sentence) = next_sentence(&mut st.buf) {
+        loop {
+            let first = st.first;
+            let Some(sentence) = next_chunk(&mut st.buf, first) else {
+                break;
+            };
             if st.tx.is_none() && !self.force && self.call.must_redo() {
                 st.held = true;
                 return;
@@ -578,9 +588,9 @@ impl Voicer {
     }
 
     fn send(&self, st: &mut VoicerState, sentence: &str) {
-        let sentence = match (&self.persona, st.first) {
-            (Some(card), true) => card.clean_reply(sentence),
-            _ => sentence.to_string(),
+        let sentence = match &self.persona {
+            Some(card) => card.clean_reply(sentence),
+            None => sentence.to_string(),
         };
         let (spoken, _) = voice::speakable(&sentence, self.persona.is_some());
         if spoken.is_empty() {
@@ -597,9 +607,23 @@ impl Voicer {
                         break;
                     }
                     let voice = *call.voice.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(e) = voice::speak(&sentence, voice, |pcm| {
+                    call.tts.store(true, Ordering::SeqCst);
+                    let started = Instant::now();
+                    let mut pcm_bytes = 0;
+                    let result = voice::speak(&sentence, voice, |pcm| {
+                        pcm_bytes += pcm.len();
                         call.speaker.push(pcm) && !call.stopped()
-                    }) {
+                    });
+                    call.tts.store(false, Ordering::SeqCst);
+                    if std::env::var("CALL_TRACE").is_ok() {
+                        eprintln!(
+                            "Call speech: {:?}, pcm_ms={}, text={}",
+                            started.elapsed(),
+                            pcm_bytes * 1000 / SECOND,
+                            sentence
+                        );
+                    }
+                    if let Err(e) = result {
                         if !call.speaker.cut.load(Ordering::SeqCst) {
                             eprintln!("Speaking failed: {}", e);
                         }
@@ -662,6 +686,37 @@ fn next_sentence(buf: &mut String) -> Option<String> {
     None
 }
 
+/// A sentence when one's ready; otherwise a clause once there's enough text. The first chunk is
+/// deliberately small so speech starts while the rest of the answer is still being written.
+fn next_chunk(buf: &mut String, first: bool) -> Option<String> {
+    if let Some(sentence) = next_sentence(buf) {
+        return Some(sentence);
+    }
+    let limit = if first { 48 } else { 120 };
+    if buf.chars().count() < limit {
+        return None;
+    }
+    let prefix: String = buf.chars().take(limit).collect();
+    // Never cut a roleplay action or a bracketed marker in half.
+    if prefix.chars().filter(|c| *c == '*').count() % 2 != 0
+        || prefix.chars().filter(|c| *c == '[' || *c == '(').count()
+            != prefix.chars().filter(|c| *c == ']' || *c == ')').count()
+    {
+        return None;
+    }
+    let at = prefix
+        .match_indices([',', ';', ':', '—', '–'])
+        .next_back()
+        .map(|(i, c)| i + c.len())
+        .or_else(|| prefix.rfind(char::is_whitespace))?;
+    let chunk = prefix[..at].trim().to_string();
+    if chunk.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+        return None;
+    }
+    buf.replace_range(..at, "");
+    Some(chunk)
+}
+
 /// Audio waiting to go into the call.
 #[derive(Default)]
 struct Speaker {
@@ -716,6 +771,10 @@ impl Speaker {
             .is_empty()
     }
 
+    fn queue_ms(&self) -> usize {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).len() * 1000 / SECOND
+    }
+
     fn interrupt(&self) {
         self.cut.store(true, Ordering::SeqCst);
         self.interrupted.store(true, Ordering::SeqCst);
@@ -757,9 +816,16 @@ struct Call {
     speaker: Speaker,
     /// They are speaking right now
     hearing: AtomicBool,
+    /// A model answer is being generated, or speech is being synthesised
+    answering: AtomicBool,
+    tts: AtomicBool,
     /// Writer for the tunnel's video socket
     video: Mutex<Option<UnixStream>>,
+    /// A tool deliberately replaced or switched off the default persona/bot picture.
+    camera_overridden: AtomicBool,
     jobs: AtomicUsize,
+    /// Identical background requests already running; chat_note is narration, not job identity.
+    running_jobs: Mutex<HashSet<String>>,
     /// The voice Crawly speaks in (the chat's, or the persona's)
     voice: Mutex<&'static voice::Voice>,
     group: bool,
@@ -781,6 +847,9 @@ struct Call {
     names: HashMap<String, String>,
     /// Utterances waiting for speech recognition, with who and when
     stt: Mutex<Option<mpsc::Sender<Utterance>>>,
+    /// How many are still being recognised, and when the last finished
+    stt_waiting: AtomicUsize,
+    last_heard: Mutex<Option<Instant>>,
     /// When Crawly last answered, and whom
     last_reply: Mutex<Option<(Instant, Option<String>)>>,
     /// The last reply as written, and whether it was all made into speech
@@ -809,6 +878,8 @@ impl Call {
             socket: Mutex::new(None),
             names,
             stt: Mutex::new(None),
+            stt_waiting: AtomicUsize::new(0),
+            last_heard: Mutex::new(None),
             last_reply: Mutex::new(None),
             said: Mutex::new(None),
             settings,
@@ -820,8 +891,12 @@ impl Call {
             speaker: Speaker::default(),
             voice: Mutex::new(voice::default_voice()),
             hearing: AtomicBool::new(false),
+            answering: AtomicBool::new(false),
+            tts: AtomicBool::new(false),
             video: Mutex::new(None),
+            camera_overridden: AtomicBool::new(false),
             jobs: AtomicUsize::new(0),
+            running_jobs: Mutex::new(HashSet::new()),
             song_running: AtomicBool::new(false),
             hang_up: AtomicBool::new(false),
             transcript: Mutex::new(Vec::new()),
@@ -835,18 +910,78 @@ impl Call {
                 if c.stopped() {
                     break;
                 }
-                match voice::transcribe(&audio::call_pcm_to_wav16k(&pcm)) {
+                let pcm_ms = pcm.len() * 1000 / SECOND;
+                let started = Instant::now();
+                let result = voice::transcribe(&audio::call_pcm_to_wav16k(&pcm));
+                c.stt_waiting.fetch_sub(1, Ordering::SeqCst);
+                if std::env::var("CALL_TRACE").is_ok() {
+                    eprintln!(
+                        "Call recognition timing: {:?}, audio_ms={}",
+                        started.elapsed(),
+                        pcm_ms
+                    );
+                }
+                match result {
                     Ok(text) if text.chars().filter(|c| c.is_alphanumeric()).count() >= 2 => {
                         c.post(Input::Heard { text, who, at });
                     }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("Speech recognition failed: {}", e),
+                    Ok(_) => {
+                        if std::env::var("CALL_TRACE").is_ok() {
+                            eprintln!("Call recognition: empty ({} ms)", pcm_ms);
+                        }
+                        // Real speech still opens a turn. Otherwise an interruption whose words
+                        // recognition missed leaves the call silent until the next utterance.
+                        if pcm_ms >= 500 {
+                            c.post(Input::Heard {
+                                text: "(unclear speech)".to_string(),
+                                who,
+                                at,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Speech recognition failed: {}", e);
+                        if pcm_ms >= 500 {
+                            c.post(Input::Heard {
+                                text: "(unclear speech)".to_string(),
+                                who,
+                                at,
+                            });
+                        }
+                    }
                 }
             }
         });
         *call.socket.lock().unwrap_or_else(|e| e.into_inner()) = Some(socket.to_string());
         let c = call.clone();
         thread::spawn(move || c.converse());
+        let c = call.clone();
+        thread::spawn(move || {
+            while !c.stopped() {
+                thread::sleep(Duration::from_secs(1));
+                if std::env::var("CALL_TRACE").is_err() {
+                    continue;
+                }
+                let who = c
+                    .last_speaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                    .map(|w| c.name_of(w))
+                    .unwrap_or_else(|| "unknown".to_string());
+                eprintln!(
+                    "Call trace: hearing={} by={}, stt_queue={}, generating={}, tts={}, playing={}, queue_ms={}, interrupted={}",
+                    c.hearing.load(Ordering::SeqCst),
+                    who,
+                    c.stt_waiting.load(Ordering::SeqCst),
+                    c.answering.load(Ordering::SeqCst),
+                    c.tts.load(Ordering::SeqCst),
+                    c.speaker.busy(),
+                    c.speaker.queue_ms(),
+                    c.speaker.interrupted.load(Ordering::SeqCst),
+                );
+            }
+        });
         call
     }
 
@@ -889,6 +1024,20 @@ impl Call {
     }
 
     fn post(&self, input: Input) {
+        if std::env::var("CALL_TRACE").is_ok() {
+            match &input {
+                Input::Heard { text, .. } => eprintln!("Call heard: {}", text),
+                Input::Note { text, .. } => eprintln!("Call note: {}", text),
+            }
+        }
+        if matches!(input, Input::Heard { .. }) {
+            // Audio is presence too. Some group calls speak before (or without) a participant
+            // update; never leave their recognised words queued behind wait_for_people().
+            if self.group {
+                self.reached.store(true, Ordering::SeqCst);
+            }
+            *self.last_heard.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
         self.inbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -918,6 +1067,7 @@ impl Call {
         let mut vad = Vad::default();
         let mut chunk = [0u8; 8192];
         let mut was_speaking = false;
+        let mut trace_at = Instant::now();
         while !self.stopped() {
             loop {
                 match stream.read(&mut chunk) {
@@ -947,6 +1097,7 @@ impl Call {
                         if let Some(stt) =
                             self.stt.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
+                            self.stt_waiting.fetch_add(1, Ordering::SeqCst);
                             let _ = stt.send((pcm, who, at));
                         }
                     }
@@ -963,6 +1114,9 @@ impl Call {
             // A few windows of lead when speech starts, so jitter doesn't cause gaps
             let speaking = self.speaker.busy();
             let windows = if speaking && !was_speaking { 3 } else { 1 };
+            if speaking && !was_speaking && std::env::var("CALL_TRACE").is_ok() {
+                eprintln!("Call playback: first window");
+            }
             was_speaking = speaking;
             for _ in 0..windows {
                 if let Some(w) = self.speaker.window() {
@@ -971,6 +1125,17 @@ impl Call {
                         return;
                     }
                 }
+            }
+            if std::env::var("CALL_TRACE").is_ok() && trace_at.elapsed() >= Duration::from_secs(1) {
+                eprintln!(
+                    "Call audio: level={:.0}, floor={:.0}, threshold={:.0}, active={}, quiet={}",
+                    vad.level,
+                    vad.floor,
+                    (vad.floor * 3.0).max(500.0),
+                    vad.active,
+                    vad.quiet,
+                );
+                trace_at = Instant::now();
             }
             next += tick;
             let now = Instant::now();
@@ -1110,6 +1275,12 @@ impl Call {
         if !left.is_empty() {
             self.note(format!("[{} left the call.]", left.join(", ")), false);
         }
+        // Leave as soon as the last other person is gone. An initially empty/unknown list is
+        // not a departure and must not end the call.
+        if self.group && last_person_left(&before, &now) {
+            let _ = signal::hangup_call(self.id);
+            self.stop();
+        }
     }
 
     /// Someone's name, from their UUID or number.
@@ -1163,8 +1334,56 @@ impl Call {
         })
     }
 
-    /// Show `image` on Crawly's camera, or turn the camera off with None.
+    /// The persona's card image is the default outgoing camera picture. With no persona, use
+    /// the bot's own profile picture. A tool can replace either; the default then stays out of
+    /// the way for the rest of the call.
+    fn start_default_camera(self: &Arc<Self>, has_persona: bool, card: Option<Vec<u8>>) {
+        let call = self.clone();
+        thread::spawn(move || {
+            let profile = (!has_persona && !call.settings.own_id.is_empty())
+                .then(|| signal::avatar(Some(&call.settings.own_id), None).ok())
+                .flatten();
+            let image = default_camera_image(has_persona, card, profile);
+            let Some(image) = image else {
+                return;
+            };
+            for _ in 0..100 {
+                if call.stopped() || call.camera_overridden.load(Ordering::SeqCst) {
+                    return;
+                }
+                if call
+                    .video
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+                {
+                    if !call.camera_overridden.load(Ordering::SeqCst) {
+                        if let Err(e) = call.show_frame(Some(&image)) {
+                            if std::env::var("CALL_TRACE").is_ok() {
+                                eprintln!("Call default camera failed: {}", e);
+                            }
+                        } else if std::env::var("CALL_TRACE").is_ok() {
+                            eprintln!(
+                                "Call default camera: {}",
+                                if has_persona { "persona" } else { "profile" }
+                            );
+                        }
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
+
+    /// A deliberate camera/tool change, which supersedes the default picture.
     fn show(&self, image: Option<&[u8]>) -> Result<(), String> {
+        self.camera_overridden.store(true, Ordering::SeqCst);
+        self.show_frame(image)
+    }
+
+    /// Show `image` on Crawly's camera, or turn the camera off with None.
+    fn show_frame(&self, image: Option<&[u8]>) -> Result<(), String> {
         let mut guard = self.video.lock().unwrap_or_else(|e| e.into_inner());
         let stream = guard.as_mut().ok_or("no camera in this call")?;
         match image {
@@ -1207,9 +1426,23 @@ impl Call {
     fn converse(self: Arc<Self>) {
         let s = self.settings.clone();
         let model = self.chat_model();
-        let persona = cards::CardStore::open_migrating(&s.cards_dir, &s.state_key, &s.state_key)
-            .active(&self.chat);
+        let mut card_store =
+            cards::CardStore::open_migrating(&s.cards_dir, &s.state_key, &s.state_key);
+        let persona_number = card_store.persona(&self.chat);
+        let persona = card_store.active(&self.chat);
+        let persona_image = if persona_number == 0 {
+            None
+        } else {
+            card_store.png(&self.chat, persona_number).ok().flatten()
+        };
+        self.start_default_camera(persona_number != 0, persona_image);
         let persona_name = persona.as_ref().map(|c| c.display_name().to_string());
+        if std::env::var("CALL_TRACE").is_ok() {
+            eprintln!(
+                "Call persona: {}",
+                persona_name.as_deref().unwrap_or("none")
+            );
+        }
         let chosen =
             store::EncryptedStore::open_migrating(&s.store_path, &s.state_key, &s.state_key)
                 .get(&voice::key(
@@ -1231,6 +1464,12 @@ impl Call {
         *self.voice.lock().unwrap_or_else(|e| e.into_inner()) = rx
             .recv_timeout(Duration::from_secs(3))
             .unwrap_or_else(|_| voice::default_voice());
+        if std::env::var("CALL_TRACE").is_ok() {
+            eprintln!(
+                "Call voice: {}",
+                self.voice.lock().unwrap_or_else(|e| e.into_inner()).name
+            );
+        }
         let (name, prior) = if self.group {
             ("everyone".to_string(), Vec::new())
         } else {
@@ -1241,44 +1480,87 @@ impl Call {
         } else {
             name
         };
-        // A group call Crawly started: wait for someone to join
-        if self.group && !self.wait_for_people() {
+        // Only a group call Crawly placed may need to wait for someone to join. An incoming or
+        // observed group call already has media; recognised speech also marks it as reached.
+        if self.group && self.planned.is_some() && !self.wait_for_people() {
             return self.wrap_up();
         }
         let mut turns: Vec<ChatMessage> = Vec::new();
         // Notes and words not answered yet
         let mut pending: Vec<String> = vec![self.opening()];
         let mut respond = true;
-        // Someone's words (not only notes) are in the turn being answered, and words for
-        // Crawly; how often the answer was overtaken by newer words
+        // Someone's words (not only notes) are in the turn being answered, and words for Crawly
         let mut heard_in_turn = false;
         let mut addressed_in_turn = false;
-        let mut overtaken = 0u32;
         let mut play_after: Vec<Vec<u8>> = Vec::new();
         while !self.stopped() {
             if respond {
                 respond = false;
+                // Let a pause's next utterance arrive: "yes—no, actually…" is one turn, not two.
+                self.settle_for_speech();
+                while let Some(input) = self.pop_input() {
+                    self.fold_input(
+                        input,
+                        persona_name.as_deref(),
+                        &mut pending,
+                        &mut heard_in_turn,
+                        &mut addressed_in_turn,
+                        &mut respond,
+                        &mut play_after,
+                    );
+                }
+                if pending.len() > 80 {
+                    pending.drain(..pending.len() - 80);
+                }
+                // Everything drained above is answered by this turn, not by a second empty one.
+                respond = false;
                 let answering_words = std::mem::take(&mut heard_in_turn);
                 let addressed = std::mem::take(&mut addressed_in_turn);
-                self.keep_what_was_heard(&mut turns);
+                if let Some(note) = self.keep_what_was_heard() {
+                    // Append the correction instead of rewriting the previous assistant message:
+                    // the provider can reuse the whole cached prefix up to this new turn.
+                    pending.push(note);
+                }
                 let user_turn = pending.join("\n");
                 pending.clear();
                 turns.push(ChatMessage::new("user", &user_turn));
-                let force = addressed && overtaken >= 2;
-                match self.answer(&model, persona.as_ref(), &name, &prior, &turns, force) {
+                // Someone addressed: speak even if more audio arrives. Otherwise an interruption
+                // can keep restarting the answer forever and the call goes quiet.
+                let force = addressed;
+                self.answering.store(true, Ordering::SeqCst);
+                let answer_started = Instant::now();
+                if std::env::var("CALL_TRACE").is_ok() {
+                    eprintln!("Call timing: answer started (addressed={})", force);
+                }
+                let mut result =
+                    self.answer(&model, persona.as_ref(), &name, &prior, &turns, force);
+                if force
+                    && matches!(&result, Ok((r, _)) if voice::speakable(r, persona.is_some()).0.is_empty())
+                {
+                    turns.push(ChatMessage::new(
+                        "user",
+                        "[They addressed you and are waiting. Answer their whole last message out                          loud now; [silent] is not an answer.]",
+                    ));
+                    result = self.answer(&model, persona.as_ref(), &name, &prior, &turns, true);
+                }
+                match result {
                     // Newer words came in before the answer was out (and before any of it was
                     // spoken): take them in too and answer again (the context up to here is
-                    // cached). Someone who spoke to Crawly gets their answer after at most two
-                    // such catch-ups.
+                    // cached). An addressed answer is never restarted like this.
                     Ok((_, None)) if self.must_redo() && !force => {
                         turns.pop();
                         pending.push(user_turn);
                         heard_in_turn |= answering_words;
                         addressed_in_turn |= addressed;
-                        overtaken += 1;
                     }
-                    Ok((reply, streamed)) => {
-                        overtaken = 0;
+                    Ok((mut reply, mut streamed)) => {
+                        if force && voice::speakable(&reply, persona.is_some()).0.is_empty() {
+                            reply = "I missed that—say it again?".to_string();
+                            streamed = None;
+                        }
+                        if std::env::var("CALL_TRACE").is_ok() {
+                            eprintln!("Call reply: {}", reply);
+                        }
                         turns.push(ChatMessage::new("assistant", &reply));
                         let (spoken, links) = voice::speakable(&reply, persona.is_some());
                         if !spoken.is_empty() {
@@ -1320,6 +1602,13 @@ impl Call {
                         self.say("Sorry, I lost my train of thought. Say that again?");
                     }
                 }
+                self.answering.store(false, Ordering::SeqCst);
+                if std::env::var("CALL_TRACE").is_ok() {
+                    eprintln!(
+                        "Call timing: answer finished in {:?}",
+                        answer_started.elapsed()
+                    );
+                }
                 if self.hang_up.load(Ordering::SeqCst) {
                     self.wait_quiet();
                     let _ = signal::hangup_call(self.id);
@@ -1328,51 +1617,17 @@ impl Call {
                 continue;
             }
             let Some(input) = self.next_input() else {
-                // Everyone else left the group call
-                if self.group
-                    && self.reached.load(Ordering::SeqCst)
-                    && self.alone_for(Duration::from_secs(20))
-                {
-                    let _ = signal::hangup_call(self.id);
-                    self.stop();
-                }
                 continue;
             };
-            match input {
-                Input::Heard { text, who, at } => {
-                    let line = if self.group {
-                        let speaker = who
-                            .as_deref()
-                            .map(|w| self.name_of(w))
-                            .unwrap_or_else(|| "Someone".to_string());
-                        format!("[{}] {}: {}", clock(at), speaker, text)
-                    } else {
-                        text.clone()
-                    };
-                    self.log(if self.group {
-                        line.clone()
-                    } else {
-                        format!("[{}] They: {}", clock(at), text)
-                    });
-                    // Every utterance is processed as it arrives (the model may stay silent),
-                    // so the context is always current when someone turns to Crawly
-                    respond = true;
-                    addressed_in_turn |=
-                        !self.group || self.for_me(&text, who.as_deref(), persona_name.as_deref());
-                    heard_in_turn = true;
-                    pending.push(line);
-                }
-                Input::Note {
-                    text,
-                    respond: r,
-                    then_play,
-                } => {
-                    self.log(text.chars().take(400).collect());
-                    pending.push(text);
-                    respond |= r;
-                    play_after.extend(then_play);
-                }
-            }
+            self.fold_input(
+                input,
+                persona_name.as_deref(),
+                &mut pending,
+                &mut heard_in_turn,
+                &mut addressed_in_turn,
+                &mut respond,
+                &mut play_after,
+            );
             // Group chatter Crawly isn't part of stays as context, within reason
             if pending.len() > 80 {
                 pending.drain(..pending.len() - 80);
@@ -1383,6 +1638,83 @@ impl Call {
             }
         }
         self.wrap_up();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// One heard line or note joins the turn being built. Every heard line is included, not
+    /// just the first impression of what someone said.
+    fn fold_input(
+        &self,
+        input: Input,
+        persona_name: Option<&str>,
+        pending: &mut Vec<String>,
+        heard_in_turn: &mut bool,
+        addressed_in_turn: &mut bool,
+        respond: &mut bool,
+        play_after: &mut Vec<Vec<u8>>,
+    ) {
+        match input {
+            Input::Heard { text, who, at } => {
+                let line = if self.group {
+                    let speaker = who
+                        .as_deref()
+                        .map(|w| self.name_of(w))
+                        .unwrap_or_else(|| "Someone".to_string());
+                    format!("[{}] {}: {}", clock(at), speaker, text)
+                } else {
+                    text.clone()
+                };
+                self.log(if self.group {
+                    line.clone()
+                } else {
+                    format!("[{}] They: {}", clock(at), text)
+                });
+                *addressed_in_turn |=
+                    !self.group || self.for_me(&text, who.as_deref(), persona_name);
+                *heard_in_turn = true;
+                *respond = true;
+                pending.push(line);
+            }
+            Input::Note {
+                text,
+                respond: r,
+                then_play,
+            } => {
+                self.log(text.chars().take(400).collect());
+                *respond |= r;
+                pending.push(text);
+                play_after.extend(then_play);
+            }
+        }
+    }
+
+    /// Wait out a short pause and the recognition queue, so the answer uses the whole thought.
+    fn settle_for_speech(&self) {
+        let deadline = Instant::now() + MAX_ANSWER_SETTLE;
+        loop {
+            if self.stopped() || Instant::now() >= deadline {
+                return;
+            }
+            let recent = self
+                .last_heard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|at| at.elapsed() < ANSWER_SETTLE);
+            if !recent
+                && !self.hearing.load(Ordering::SeqCst)
+                && self.stt_waiting.load(Ordering::SeqCst) == 0
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn pop_input(&self) -> Option<Input> {
+        self.inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
     }
 
     /// The first note: why Crawly called, or a greeting for whoever is there.
@@ -1433,22 +1765,6 @@ impl Call {
         false
     }
 
-    /// Nobody else has been in the group call for `long`.
-    fn alone_for(&self, long: Duration) -> bool {
-        static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
-        let empty = self
-            .present
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
-        if !empty {
-            *since = None;
-            return false;
-        }
-        since.get_or_insert_with(Instant::now).elapsed() >= long
-    }
-
     /// The call's record goes into the chat's conversation.
     fn wrap_up(&self) {
         // Notes nobody answered still belong in the record
@@ -1457,7 +1773,7 @@ impl Call {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .join("\n");
-        let _ = self.show(None);
+        let _ = self.show_frame(None);
         // Never picked up: what was made ahead was never heard
         if transcript.is_empty() || !self.is_connected() {
             return;
@@ -1511,26 +1827,24 @@ impl Call {
         }
     }
 
-    /// The last reply, cut down to what was heard of it when someone talked over it.
-    fn keep_what_was_heard(&self, turns: &mut [ChatMessage]) {
-        let Some((text, made)) = self.said.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return;
-        };
-        let Some(heard) = self.speaker.heard_of(&text, made) else {
-            return;
-        };
-        if let Some(last) = turns.iter_mut().rev().find(|m| m.role == "assistant") {
-            last.content = if heard.is_empty() {
-                "[You started to answer but were talked over before saying anything.]".to_string()
-            } else {
-                format!("{}… [you were cut off here]", heard)
-            };
-        }
+    /// What was actually heard of the last reply when someone talked over it. The old assistant
+    /// message stays immutable for prompt-cache reuse; this correction joins the next user turn.
+    fn keep_what_was_heard(&self) -> Option<String> {
+        let (text, made) = self.said.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let heard = self.speaker.heard_of(&text, made)?;
         self.log(format!(
             "[{}] (You were cut off after: {}…)",
             clock(self.started.elapsed()),
             heard
         ));
+        Some(if heard.is_empty() {
+            "[You started to answer, but were talked over before anything was heard.]".to_string()
+        } else {
+            format!(
+                "[Your previous answer was cut off; only this much was heard: {}…]",
+                heard
+            )
+        })
     }
 
     /// Whether what came in while Crawly was thinking overtakes its answer. One-on-one:
@@ -1581,8 +1895,10 @@ impl Call {
         }
         self.speaker.start();
         let voice = *self.voice.lock().unwrap_or_else(|e| e.into_inner());
-        let made = match voice::speak(text, voice, |pcm| self.speaker.push(pcm) && !self.stopped())
-        {
+        self.tts.store(true, Ordering::SeqCst);
+        let result = voice::speak(text, voice, |pcm| self.speaker.push(pcm) && !self.stopped());
+        self.tts.store(false, Ordering::SeqCst);
+        let made = match result {
             Ok(()) => !self.speaker.interrupted.load(Ordering::SeqCst),
             Err(e) => {
                 eprintln!("Speaking failed: {}", e);
@@ -1666,6 +1982,9 @@ impl Call {
 
     /// Call-only tools, and the slow ones moved to the background. None: run it normally.
     fn tool(self: &Arc<Self>, name: &str, arguments: &str, context: &str) -> Option<String> {
+        if std::env::var("CALL_TRACE").is_ok() {
+            eprintln!("Call tool: {} requested", name);
+        }
         let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
         let text = |k: &str| args[k].as_str().unwrap_or("").trim().to_string();
         match name {
@@ -1691,23 +2010,60 @@ impl Call {
                 self.hang_up.store(true, Ordering::SeqCst);
                 Some("The call ends after you say goodbye.".to_string())
             }
-            // Quick ones, or ones that only make sense right away
-            "view_image" | "load_skill" | "read_skill_file" | "set_profile_picture" => None,
+            // Local files are quick. Vision and profile changes are network work too: like the
+            // other slow tools, they must not leave the call silent inside the model loop.
+            "load_skill" | "read_skill_file" => None,
             _ => Some(self.background(name, args, arguments, context)),
         }
+    }
+
+    fn background_key(name: &str, args: &Value) -> String {
+        let mut args = args.clone();
+        if let Some(object) = args.as_object_mut() {
+            object.remove("chat_note");
+        }
+        format!("{}:{}", name, args)
     }
 
     fn background(self: &Arc<Self>, name: &str, args: Value, raw: &str, context: &str) -> String {
         if name == "generate_song" && self.song_running.swap(true, Ordering::SeqCst) {
             return "A song is already being made; wait for it.".to_string();
         }
+        let key = Self::background_key(name, &args);
+        if !self
+            .running_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone())
+        {
+            if std::env::var("CALL_TRACE").is_ok() {
+                eprintln!("Call tool: duplicate {} suppressed", name);
+            }
+            return "That exact job is already running; wait for its result instead of paying for \
+                    it twice."
+                .to_string();
+        }
         if self.jobs.fetch_add(1, Ordering::SeqCst) >= MAX_JOBS {
             self.jobs.fetch_sub(1, Ordering::SeqCst);
+            self.running_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
             if name == "generate_song" {
                 self.song_running.store(false, Ordering::SeqCst);
             }
             return "Too much is running already; wait for the results first.".to_string();
         }
+        if std::env::var("CALL_TRACE").is_ok() {
+            eprintln!("Call tool: {} started", name);
+        }
+        self.note(
+            format!(
+                "[You started {} in the background; its result is pending.]",
+                name
+            ),
+            false,
+        );
         let what = match name {
             "generate_image" => "The image is being made in the background (up to a minute)",
             "generate_song" => "The song is being made in the background (a minute or two)",
@@ -1716,6 +2072,7 @@ impl Call {
         let call = self.clone();
         let (name, raw, context) = (name.to_string(), raw.to_string(), context.to_string());
         thread::spawn(move || {
+            let started = Instant::now();
             let note = args["chat_note"].as_str().unwrap_or("").trim().to_string();
             let input = match name.as_str() {
                 "generate_image" => call.make_image(&args, &note),
@@ -1734,6 +2091,13 @@ impl Call {
                 }
             };
             call.jobs.fetch_sub(1, Ordering::SeqCst);
+            call.running_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            if std::env::var("CALL_TRACE").is_ok() {
+                eprintln!("Call tool: {} finished in {:?}", name, started.elapsed());
+            }
             if !call.stopped() {
                 call.post(input);
             }
@@ -1836,10 +2200,10 @@ fn group_call_rules() -> &'static str {
     "This is the group's call: several people are on it. What they say reaches you as \
      \"[mm:ss] Name: words\" (names can be missing or wrong when two talk at once). Much of it is \
      them talking to each other. You get every line the moment it's said: speak when someone \
-     speaks to you or you can really help, and otherwise answer with exactly [silent] (nothing \
-     is said). People interrupt each other and you; \
-     a reply of yours that was cut off shows where it stopped. Keep it very short, address \
-     people by name when it helps, and if nothing needs saying, answer with exactly [silent]."
+     speaks to you, always answer out loud: [silent] is only for lines clearly between other \
+     people, never for someone addressing you. People interrupt each other and you; a reply of \
+     yours that was cut off shows where it stopped. Keep it very short and take the turn when \
+     they stop talking; address people by name when it helps."
 }
 
 /// How to behave on the phone.
@@ -1854,8 +2218,9 @@ fn call_rules() -> &'static str {
      chat and play in the call. Use send_to_chat for anything better read than heard (links, \
      lists, addresses, recipes). Notes in [brackets] come from the system, not from them; \
      [Their camera now shows: ...] notes describe their camera, so you can see what they show \
-     you. When they say goodbye, say it back naturally and use end_call; don't mention \
-     hanging up."
+     you. Always start with a short spoken clause; never spend a turn only thinking or using \
+     tools without saying anything. When they say goodbye, say it back naturally and use \
+     end_call; don't mention hanging up."
 }
 
 fn call_tools() -> Vec<Value> {
@@ -1928,6 +2293,7 @@ enum Heard {
 /// Cuts call audio into utterances by loudness, against the line's own noise floor.
 struct Vad {
     floor: f32,
+    level: f32,
     loud_run: usize,
     pre: VecDeque<Vec<u8>>,
     speech: Vec<u8>,
@@ -1940,6 +2306,7 @@ impl Default for Vad {
     fn default() -> Self {
         Vad {
             floor: 100.0,
+            level: 0.0,
             loud_run: 0,
             pre: VecDeque::new(),
             speech: Vec::new(),
@@ -1957,6 +2324,7 @@ impl Vad {
 
     fn push(&mut self, window: &[u8]) -> Heard {
         let level = rms(window);
+        self.level = level;
         let threshold = (self.floor * 3.0).max(500.0);
         let loud = level > threshold;
         if !self.active {
@@ -1977,15 +2345,16 @@ impl Vad {
         }
         self.speech.extend_from_slice(window);
         self.windows += 1;
-        self.quiet = if level > threshold * 0.6 {
-            0
-        } else {
-            self.quiet + 1
-        };
+        self.quiet = if level > threshold { 0 } else { self.quiet + 1 };
         if self.quiet >= END_SILENCE || self.windows >= MAX_SPEECH {
             self.active = false;
             self.loud_run = 0;
             let voiced = self.windows.saturating_sub(self.quiet);
+            // Keep 100 ms after the last voiced window for word endings, but don't send and pay
+            // to transcribe the rest of the 450 ms end-of-speech silence.
+            let trailing = self.quiet.saturating_sub(10);
+            self.speech
+                .truncate(self.speech.len().saturating_sub(trailing * WINDOW));
             let pcm = std::mem::take(&mut self.speech);
             return if voiced >= MIN_SPEECH {
                 Heard::Utterance(pcm)
@@ -2083,6 +2452,24 @@ fn describe_frame(w: u32, h: u32, rgba: &[u8]) -> Option<String> {
     )
 }
 
+fn last_person_left(before: &[String], now: &[String]) -> bool {
+    now.is_empty() && !before.is_empty()
+}
+
+/// The card image wins whenever a persona is configured; a profile picture is only for the
+/// default bot. A JSON-only persona has no picture and deliberately doesn't inherit the bot's.
+fn default_camera_image(
+    has_persona: bool,
+    card: Option<Vec<u8>>,
+    profile: Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if has_persona {
+        card
+    } else {
+        profile
+    }
+}
+
 /// `image` letterboxed into Crawly's square camera picture, as RGBA.
 fn camera_picture(image: &[u8]) -> Option<Vec<u8>> {
     let side = CAMERA_SIDE.to_string();
@@ -2112,6 +2499,36 @@ fn camera_picture(image: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_background_job_identity_ignores_narration_not_the_work() {
+        let a = json!({"prompt": "a cottage", "chat_note": "first narration"});
+        let b = json!({"prompt": "a cottage", "chat_note": "different narration"});
+        let changed = json!({"prompt": "a blue cottage", "chat_note": "first narration"});
+        assert_eq!(
+            Call::background_key("generate_image", &a),
+            Call::background_key("generate_image", &b)
+        );
+        assert_ne!(
+            Call::background_key("generate_image", &a),
+            Call::background_key("generate_image", &changed)
+        );
+    }
+
+    #[test]
+    fn test_next_chunk_starts_before_the_first_sentence_ends() {
+        let mut buf = "Yes, I can do that, and then I'll explain the rest in a moment.".to_string();
+        assert_eq!(
+            next_chunk(&mut buf, true).as_deref(),
+            Some("Yes, I can do that,")
+        );
+        assert!(!buf.is_empty());
+
+        let mut action =
+            "*looks up and thinks for a while before answering* yes, certainly, I'll do it"
+                .to_string();
+        assert_eq!(next_chunk(&mut action, true), None);
+    }
 
     #[test]
     fn test_next_sentence() {
@@ -2157,6 +2574,7 @@ mod tests {
             .collect();
         assert_eq!(utterances.len(), 1);
         assert!(utterances[0] >= 80 * WINDOW);
+        assert!(utterances[0] <= (PRE_ROLL + 80 + 10) * WINDOW);
         assert!(!vad.speaking());
     }
 
@@ -2168,6 +2586,31 @@ mod tests {
         assert!(feed(&mut vad, &audio)
             .iter()
             .all(|h| !matches!(h, Heard::Utterance(_))));
+    }
+
+    #[test]
+    fn test_only_an_actual_last_departure_ends_a_group_call() {
+        let person = vec!["uuid".to_string()];
+        let nobody = Vec::new();
+        assert!(last_person_left(&person, &nobody));
+        assert!(!last_person_left(&nobody, &nobody));
+        assert!(!last_person_left(&nobody, &person));
+        assert!(!last_person_left(&person, &person));
+    }
+
+    #[test]
+    fn test_persona_image_is_the_call_camera_default() {
+        let card = vec![1, 2, 3];
+        let profile = vec![9, 9, 9];
+        assert_eq!(
+            default_camera_image(true, Some(card.clone()), Some(profile.clone())),
+            Some(card)
+        );
+        assert_eq!(
+            default_camera_image(false, None, Some(profile.clone())),
+            Some(profile.clone())
+        );
+        assert_eq!(default_camera_image(true, None, Some(profile)), None);
     }
 
     #[test]
@@ -2373,6 +2816,7 @@ mod end_to_end {
                 .unwrap_or_else(|_| "deepseek/deepseek-v4.1-flash-abliterated:floor".to_string()),
             call_model: String::new(),
             bot_name: "Crawly".to_string(),
+            own_id: "+15550000000".to_string(),
             dm_prompt: "You are Crawly, a helpful assistant.".to_string(),
             store_path: dir.join("state.enc").to_string_lossy().into_owned(),
             cards_dir: dir.join("cards").to_string_lossy().into_owned(),
@@ -2684,6 +3128,7 @@ mod end_to_end {
                 .unwrap_or_else(|_| "deepseek/deepseek-v4.1-flash-abliterated:floor".to_string()),
             call_model: String::new(),
             bot_name: "Crawly".to_string(),
+            own_id: "+15550000000".to_string(),
             dm_prompt: "You are Crawly, a helpful assistant.".to_string(),
             store_path: dir.join("state.enc").to_string_lossy().into_owned(),
             cards_dir,
