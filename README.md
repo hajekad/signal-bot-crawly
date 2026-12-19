@@ -89,11 +89,13 @@ through open standards:
   - Copy `memory.html` from that directory and open it offline. Pause or drag to rotate, scroll to
     zoom, select a colour to isolate its cloud, hover a node to highlight neighbours, and
     double-click to reset. No remote scripts, message bodies, names, chat IDs or timestamps.
-  - Before semantic pull, X is message order within the active chat, Y rises with the
+  - Before semantic pull, X is the fraction of connection strength from semantic links
+    (zero for isolated nodes), Y rises with the
     log of one plus summed connection strength, and Z is proximity to the latest active
     message (`1/(1+distance)`, zero if unreachable). Distance uses the same weighted
     shortest paths as retrieval. Yellow marks that seed and its first 12 reachable neighbours
-    in the starting palette. This is a single-seed view, not a record of what a model saw.
+    in the starting palette. Contours follow the geometry of the X/Y plane, not message
+    order. This is a single-seed view, not a record of what a model saw.
   - The inward arrows toggle semantic pull. Each node is anchored to its measurements
     with unit weight and pulled toward neighbours in proportion to actual topic and typed
     link weights. Quotes and mentions contribute to retrieval but get no extra semantic

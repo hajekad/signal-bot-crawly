@@ -257,7 +257,13 @@ fn project_mesh(mesh: Mesh, total: usize) -> Cloud {
         .enumerate()
         .map(|(i, links)| {
             let strength = links.iter().map(|e| e.1).sum::<f64>();
-            [i as f32, -strength.ln_1p() as f32, proximity[i]]
+            let semantic = links.iter().map(|e| e.2).sum::<f64>();
+            let share = if strength > 0. {
+                semantic / strength
+            } else {
+                0.
+            };
+            [share as f32, -strength.ln_1p() as f32, proximity[i]]
         })
         .collect();
     // Scale each real measurement to the same range; constant axes stay flat.
@@ -342,17 +348,31 @@ fn layers(meshes: Vec<Mesh>) -> Vec<Cloud> {
         };
         offset += c.total;
         if stride > 1 {
+            // Sample across the measured geometry, not the arrival sequence.
+            let mut order: Vec<_> = (0..c.total).collect();
+            order.sort_by(|&a, &b| {
+                c.nodes[a]
+                    .partial_cmp(&c.nodes[b])
+                    .unwrap()
+                    .then_with(|| c.anchors[a].partial_cmp(&c.anchors[b]).unwrap())
+            });
+            let mut indices = vec![None; c.total];
+            let mut sampled = Vec::new();
+            for i in order.into_iter().skip(first).step_by(stride) {
+                indices[i] = Some(sampled.len());
+                sampled.push(i);
+            }
             c.edges.retain_mut(|(i, j, _)| {
-                if *i % stride != first || *j % stride != first {
+                let (Some(a), Some(b)) = (indices[*i], indices[*j]) else {
                     return false;
-                }
-                *i /= stride;
-                *j /= stride;
+                };
+                *i = a;
+                *j = b;
                 true
             });
-            c.nodes = c.nodes.into_iter().skip(first).step_by(stride).collect();
-            c.anchors = c.anchors.into_iter().skip(first).step_by(stride).collect();
-            c.paint = c.paint.into_iter().skip(first).step_by(stride).collect();
+            c.nodes = sampled.iter().map(|&i| c.nodes[i]).collect();
+            c.anchors = sampled.iter().map(|&i| c.anchors[i]).collect();
+            c.paint = sampled.iter().map(|&i| c.paint[i]).collect();
         }
         if density {
             c.edges.clear();
@@ -488,21 +508,23 @@ fn contours(clouds: &[Cloud]) -> Vec<Ribbon> {
         let share = (cloud.total as f32).sqrt() / mass;
         let lines = (46. * share).round().max(1.) as usize;
         let mut profile = [[0f32; 6]; SAMPLES];
-        // Wrap retained order around the profile. A circular smoothing kernel
-        // preserves local changes without a join at the newest/oldest boundary.
+        // Sweep across the semantic-share / strength plane. A point at the
+        // centre has no preferred direction and contributes equally all around.
         for (k, sample) in profile.iter_mut().enumerate() {
-            let mut norm = 0.;
-            for (i, (node, anchor)) in cloud.nodes.iter().zip(&cloud.anchors).enumerate() {
-                let phase = TAU * (k as f32 / SAMPLES as f32 - i as f32 / cloud.nodes.len() as f32);
-                let weight = (7. * phase.cos()).exp() * node[3].abs();
-                norm += weight;
-                for axis in 0..3 {
-                    sample[axis] += weight * node[axis];
-                    sample[axis + 3] += weight * anchor[axis];
+            let (sin, cos) = (std::f64::consts::TAU * k as f64 / SAMPLES as f64).sin_cos();
+            for (side, xyz) in sample.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let mut sum = [0f64; 3];
+                let mut norm = 0.;
+                for (node, anchor) in cloud.nodes.iter().zip(&cloud.anchors) {
+                    let p = if side == 0 { &node[..3] } else { &anchor[..] };
+                    let alignment = cos * p[0] as f64 + sin * p[1] as f64;
+                    let weight = (7. * alignment).exp() * node[3].abs() as f64;
+                    norm += weight;
+                    for axis in 0..3 {
+                        sum[axis] += weight * p[axis] as f64;
+                    }
                 }
-            }
-            for v in sample {
-                *v /= norm;
+                xyz.copy_from_slice(&sum.map(|v| (v / norm) as f32));
             }
         }
         let dormant =
@@ -649,13 +671,44 @@ mod tests {
         };
         let quote = plot(0.);
         let topic = plot(1.);
-        let span = |c: &Cloud| c.nodes[2][0] - c.nodes[0][0];
-        assert_eq!(quote.nodes[0][0], quote.anchors[0][0]);
-        assert!(span(&topic) < topic.anchors[2][0] - topic.anchors[0][0]);
+        assert_eq!(quote.anchors[0][0], quote.anchors[1][0]);
+        assert!(topic.anchors[0][0] > topic.anchors[1][0]);
+        assert_eq!(quote.nodes[0][2], quote.anchors[0][2]);
+        assert!(topic.nodes[2][2] - topic.nodes[0][2] < topic.anchors[2][2] - topic.anchors[0][2]);
         assert_eq!(topic.nodes[1][0], topic.anchors[1][0]);
         assert_eq!(topic.paint, quote.paint);
         assert_eq!(topic.paint[0], topic.accent);
         assert_ne!(topic.paint[1], topic.accent);
+    }
+
+    #[test]
+    fn contour_is_independent_of_storage_order_for_the_same_retrieval_seed() {
+        let render = |a, b| {
+            let cloud = project_mesh(
+                Mesh {
+                    active: 3,
+                    faded: 0,
+                    hue: 0.2,
+                    edges: vec![
+                        PortraitEdge {
+                            a,
+                            b: 2,
+                            weight: 3.,
+                            semantic: 0.,
+                        },
+                        PortraitEdge {
+                            a: b,
+                            b: 2,
+                            weight: 1.,
+                            semantic: 1.,
+                        },
+                    ],
+                },
+                3,
+            );
+            serde_json::to_string(&contours(&[cloud])).unwrap()
+        };
+        assert_eq!(render(0, 1), render(1, 0));
     }
 
     #[test]
