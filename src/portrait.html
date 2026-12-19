@@ -6,26 +6,23 @@
 <style>
 *{box-sizing:border-box}body{margin:0;overflow:hidden;background:#0b0a11;color:#faf6ef;font:13px system-ui,sans-serif}
 canvas{display:block;width:100vw;height:100dvh;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
-nav,#modes{position:fixed;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:3px;max-width:94vw;padding:5px;background:#191720f5;border:1px solid #e4d7ff21;border-radius:32px}
-nav{bottom:max(3%,env(safe-area-inset-bottom))}#modes{top:max(3%,env(safe-area-inset-top))}
+nav{position:fixed;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:3px;max-width:94vw;padding:5px;background:#191720f5;border:1px solid #e4d7ff21;border-radius:32px}
+nav{bottom:max(3%,env(safe-area-inset-bottom))}
 button{border:none;background:none;cursor:pointer;flex:none;color:#c6bfd7;width:36px;height:36px;border-radius:24px;display:grid;place-items:center;font:inherit}
 button:hover{background:#ffffff12;color:white}button[aria-pressed=true]{background:#373044;color:#eee6ff}
-#modes button{width:auto;padding:0 17px;font-weight:500;height:32px}#modes button[aria-pressed=true]{background:#e5dcfa;color:#211b30}
 #layers{display:flex;overflow:auto;scrollbar-width:thin;scrollbar-color:#625972 transparent;border-left:1px solid #ffffff21;padding-left:4px;margin-left:4px}#layers:empty{display:none}
 i{width:12px;height:12px;border-radius:50%;background:var(--c)}[aria-pressed=true] i{outline:1px solid #fff4dc;outline-offset:4px}
 button:focus-visible,canvas:focus-visible{outline:2px solid #fff4dc;outline-offset:-3px}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 </style>
 <canvas tabindex="0" aria-label="Anonymous memory portrait" aria-describedby="keys"></canvas>
-<span class="sr" id="keys">Drag or use arrows to rotate. Use plus and minus to zoom. In graph mode, use brackets to inspect nodes. Escape resets the view.</span>
+<span class="sr" id="keys">Drag or use arrows to rotate. Use plus and minus to zoom. Use brackets to inspect nodes. Escape resets the view.</span>
 <output class="sr"></output>
-<div id="modes" role="group" aria-label="View"><button aria-pressed="true">Graph</button><button aria-pressed="false">Contours</button></div>
 <nav aria-label="Portrait controls"><button title="Reset view" aria-label="Reset view"><svg width="19" height="19" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.7"><path d="M4 10a8 8 0 1 1 1 7M4 3v7h7"/></svg></button><button id="motion" aria-label="Pause rotation"></button></nav>
 <script>
 'use strict';
 const clouds=__CLOUDS__, canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d'), nav=document.querySelector('nav');
-const ribbons=__RIBBONS__;
-let selected=-1, yaw=0, pitch=0, zoom=1, drag, hover, frame, last=0, graph=true, phase=0;
+let selected=-1, yaw=0, pitch=0, zoom=1, drag, hover, frame, last=0;
 let inspect=-1, emphasis=0, previous;
 const statusText=document.querySelector('output'), reduced=matchMedia('(prefers-reduced-motion: reduce)');
 const motion=document.querySelector('#motion');
@@ -38,90 +35,53 @@ gravity.title='Semantic pull';gravity.setAttribute('aria-label',gravity.title);
 gravity.setAttribute('aria-pressed','true');
 gravity.innerHTML='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3" fill="currentColor"/><path d="M2 12h5m-3-3 3 3-3 3m18-3h-5m3-3-3 3 3 3"/></svg>';
 nav.append(gravity);
-const modes=document.querySelectorAll('#modes button'),layers=document.createElement('div');
+const layers=document.createElement('div');
 layers.id='layers';nav.append(layers);
-modes.forEach((button,i)=>button.onclick=()=>{
-  graph=i===0;modes.forEach(b=>b.setAttribute('aria-pressed',b===button));view(selected)
-});
 let pull=1,target=1;
 gravity.onclick=()=>{spin(false);target=1-target;gravity.setAttribute('aria-pressed',String(!!target));schedule()};
-function view(i){selected=i;zoom=1;yaw=graph?.38:0;pitch=graph?.54:0;phase=0;hover=null;
+function view(i){selected=i;zoom=1;yaw=.38;pitch=.54;hover=null;
   inspect=-1;previous=null;emphasis=0;statusText.value='';canvas.style.cursor='';
   [...layers.children].forEach((el,k)=>el.setAttribute('aria-pressed',k===i));schedule()}
 nav.firstChild.onclick=()=>view(-1);
-const rgb=(color,shade=1)=>`rgb(${color.map(v=>Math.round(v*shade)).join(',')})`;
-clouds.forEach(({accent,total},i)=>{const b=document.createElement('button');b.title=`Layer ${i+1} · ${total.toLocaleString()} nodes`;b.setAttribute('aria-label',b.title);
-  b.innerHTML='<i></i>';b.style.setProperty('--c',rgb(accent));b.onclick=()=>view(selected===i?-1:i);layers.append(b)});
+clouds.forEach(({hue,total},i)=>{const b=document.createElement('button');b.title=`Layer ${i+1} · ${total.toLocaleString()} nodes`;b.setAttribute('aria-label',b.title);
+  b.innerHTML='<i></i>';b.style.setProperty('--c',`hsl(${hue*360} 90% 60%)`);b.onclick=()=>view(selected===i?-1:i);layers.append(b)});
 function resize(){const d=Math.min(devicePixelRatio,2);canvas.width=canvas.clientWidth*d;canvas.height=canvas.clientHeight*d;ctx.setTransform(d,0,0,d,0,0);schedule()}
 function schedule(){if(!frame)frame=requestAnimationFrame(draw)}
-function contours(w,h,scale){
-  const c=Math.cos(yaw+.24*Math.sin(phase)),s=Math.sin(yaw+.24*Math.sin(phase));
-  const u=Math.cos(pitch+.13*Math.sin(2*phase)),v=Math.sin(pitch+.13*Math.sin(2*phase));
-  let l=0,r=0,t=0,b=0;
-  const lines=ribbons.filter(o=>selected<0||o.layer===selected).map(({ink,path})=>{
-    const points=path.map(([x,y,z,a,d,e])=>{
-      x=a+(x-a)*pull;y=d+(y-d)*pull;z=e+(z-e)*pull;
-      const px=c*x+s*z,py=u*y-v*(c*z-s*x);
-      l=Math.min(l,px);r=Math.max(r,px);t=Math.min(t,py);b=Math.max(b,py);
-      return [px,py]});
-    return {points,ink}
-  });
-  const cx=(l+r)/2,cy=(t+b)/2;let radius=1;
-  for(const line of lines)for(const [x,y] of line.points)radius=Math.max(radius,Math.hypot(x-cx,y-cy));
-  ctx.globalAlpha=1;ctx.lineWidth=Math.max(1,scale/170);ctx.lineJoin='round';
-  for(const {points,ink} of lines){
-    ctx.beginPath();ctx.strokeStyle=rgb(ink);
-    for(const [x,y] of points)ctx.lineTo(w/2+(x-cx)*scale/radius,h/2+(y-cy)*scale/radius);
-    ctx.closePath();ctx.stroke()
-  }
-}
 // Keep projected points stable across frames, including during the layout morph.
-const scenes=clouds.map(({nodes,paint,edges,structural,center})=>{
+const scenes=clouds.map(({nodes,hue,edges,structural,center})=>{
   const points=nodes.map(([x,y,z,m],i)=>{
     const [a,b,c]=structural[i];
-    const tint=m<0?0:.12;
-    const color=paint[i].map((v,k)=>v*(1-tint)+[212,192,255][k]*tint);
-    return {a,b,c,dx:x-a,dy:y-b,dz:z-c,size:Math.abs(m)**.65,ink:rgb(color),
-      x:0,y:0,z:0,q:1,r:0,lit:false,degree:0,axis:null}
+    return {a,b,c,dx:x-a,dy:y-b,dz:z-c,size:Math.abs(m),dim:m<0,h:(hue+.105*z+.052*x)*360,
+      x:0,y:0,z:0,q:1,r:0,lit:false,degree:0}
   });
   const links=edges.map(([i,j,weight])=>{
     const a=points[i],b=points[j];a.degree++;b.degree++;
     const strength=weight/(weight+2),link={a,b,strength,bend:.065-.03*strength,style:null,on:false};
-    for(const p of [a,b])if(!p.axis||strength>p.axis.strength)p.axis=link;
     return link
   });
-  return {center,points,links}
+  return {center,points,links,hue}
 });
 const fullFit=1/scenes.reduce((extent,{center:[x,y,r]})=>Math.max(extent,Math.max(Math.abs(x),Math.abs(y))+r),.7);
-function thread(x,y,u,v){
+function thread(x,y,u,v,a,b){
   const g=ctx.createLinearGradient(x,y,u,v);
-  g.addColorStop(0,'#9366ff');g.addColorStop(.52,'#cebaff');g.addColorStop(1,'#ffefd2');
+  g.addColorStop(0,`hsl(${a} 82% 55%)`);g.addColorStop(1,`hsl(${b} 82% 55%)`);
   return g
 }
-// Reuse curve pieces and sort them together with the junctions, back to front.
 const pieces=[],queue=[];
 function junction(p,highlight){
-  const {x,y,r,ink,z,lit,axis}=p;
-  // Follow the projected tangent of the strongest strand. Isolates follow the orbit.
-  let dx=p.tangentX,dy=p.tangentY;
-  if(axis){
-    const {a,b,bend}=axis,k=(p===a?2:-2)*bend;
-    const ex=b.x-a.x-(b.y-a.y)*k,ey=b.y-a.y+(b.x-a.x)*k;
-    const mix=(ex*dx+ey*dy<0?-.52:.52)*Math.hypot(dx,dy)/(Math.hypot(ex,ey)||1);
-    dx+=mix*ex;dy+=mix*ey
+  const {x,y,r,dim,h,z,lit}=p;
+  const radius=r*(dim?1.6:3.8)*(1+.25*highlight),g=ctx.createRadialGradient(x,y,0,x,y,radius);
+  if(dim){g.addColorStop(0,'#72788b');g.addColorStop(1,'#45506400')}
+  else{
+    g.addColorStop(0,`hsl(${h} 96% 78%)`);
+    g.addColorStop(.085,`hsl(${h} 95% 63% / .91)`);
+    g.addColorStop(.17,`hsl(${h} 96% 53% / .74)`);
+    g.addColorStop(.31,`hsl(${h} 94% 46% / .12)`);
+    g.addColorStop(1,`hsl(${h} 95% 45% / 0)`)
   }
-  const len=Math.sqrt(dx*dx+dy*dy);
-  const u=len?dx/len:1,v=len?dy/len:0;
-  const reach=Math.min(35,3.8+r*2.35)*(1+.3*highlight),width=.7+reach*.28;
-  const l=x-u*reach,t=y-v*reach,right=x+u*reach,bottom=y+v*reach;
-  ctx.beginPath();ctx.moveTo(l,t);
-  ctx.quadraticCurveTo(x-v*width*1.65,y+u*width*1.65,right,bottom);
-  ctx.quadraticCurveTo(x-v*width*.09,y+u*width*.09,l,t);
-  const opacity=.72+.2*z;
-  ctx.globalAlpha=opacity+(lit?.96-opacity:-.78*opacity)*emphasis;
-  const sheen=ctx.createLinearGradient(l,t,right,bottom);
-  sheen.addColorStop(0,'#8054e235');sheen.addColorStop(.42,ink);sheen.addColorStop(.57,ink);sheen.addColorStop(1,'#c9bbff40');
-  ctx.fillStyle=sheen;ctx.fill()
+  const opacity=.73+.21*z;
+  ctx.globalAlpha=opacity+(lit?.97-opacity:-.8*opacity)*emphasis;
+  ctx.fillStyle=g;ctx.fillRect(x-radius,y-radius,radius*2,radius*2)
 }
 function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,scale=Math.max(1,Math.min(w*.44,h*.4,h/2-68))*zoom;
   if(pull!==target){
@@ -129,11 +89,6 @@ function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,sca
     schedule()
   }
   ctx.clearRect(0,0,w,h);ctx.lineCap='round';
-  if(!graph){
-    contours(w,h,scale);
-    if(rotating&&!drag){if(last)phase+=Math.min(time-last,100)*.0004;schedule()}
-    last=time;return
-  }
   const c=Math.cos(yaw),s=Math.sin(yaw),u=Math.cos(pitch),v=Math.sin(pitch);
   const visible=selected<0?scenes:[scenes[selected]];
   let focus=null,best=Infinity,index=0;
@@ -148,7 +103,7 @@ function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,sca
       p.z=b*u+y*v;
       const q=p.q=1/(1-.28*p.z);
       p.x=cx+span*(c*x+s*z)*q;p.y=cy+span*(y*u-b*v)*q;
-      p.tangentX=cy-p.y+.38*(p.x-cx);p.tangentY=p.x-cx+.38*(p.y-cy);
+
       p.r=Math.max(.75,Math.min(16,k*p.size)*q*(1+.14*p.z));
       if(index++===inspect)focus=p;
       if(hover){
@@ -157,7 +112,7 @@ function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,sca
       }
     }
     // On large meshes share one continuous colour field across the layer.
-    scene.field=scene.links.length>1200?thread(cx-span,cy+span*.4,cx+span,cy-span*.4):null;
+    scene.field=scene.links.length>1200?thread(cx-span,cy+span*.4,cx+span,cy-span*.4,scene.hue*360-18,scene.hue*360+18):null;
   }
   if(focus&&focus!==previous){previous=focus;emphasis=0}
   const step=reduced.matches?1:Math.min(48,time-last)/150;
@@ -184,7 +139,7 @@ function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,sca
       for(let i=1;i<=n;i++){
         const t=i/n,f=t*(1-t),u=a.x+t*dx+f*bx,v=a.y+t*dy+f*by;
         if(Math.max(x,u)>=-2&&Math.min(x,u)<=w+2&&Math.max(y,v)>=-2&&Math.min(y,v)<=h+2){
-          if(!started){link.style=field&&!on?field:thread(a.x,a.y,b.x,b.y);started=true}
+          if(!started){link.style=field&&!on?field:thread(a.x,a.y,b.x,b.y,a.h,b.h);started=true}
           const part=pieces[count]??={};
           count++;
           // Screen-space midpoint needs perspective-correct depth.
@@ -233,7 +188,7 @@ canvas.onkeydown=e=>{
     case '-':zoom=Math.max(.2,zoom/1.15);break;
     case '[':case ']':{
       const n=selected<0?scenes.reduce((sum,s)=>sum+s.points.length,0):scenes[selected].points.length;
-      if(!graph||!n)return;
+      if(!n)return;
       inspect=(e.key===']'?inspect+1:Math.max(0,inspect)+n-1)%n;break
     }
     default:return

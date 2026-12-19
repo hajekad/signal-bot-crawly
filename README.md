@@ -78,15 +78,13 @@ through open standards:
   an owner (`BOT_ADMINS`) in a DM.
 - **Memory portrait**: set `MEMORY_MAP_DIR` to an existing private runtime directory to
   have the live graph own the avatar instead. Each chat has a keyed colour.
-  The black, grey, white, yellow and purple palette
-  widens from 1,000 to 10 million messages. Forgotten messages dim to grey until recalled; deleted and
+  Forgotten messages dim to grey until recalled; deleted and
   expired messages disappear. Only the rendered JPEG goes to Signal. Even without labels,
   changing colours, shapes and update times can reveal activity. Old pictures and exported
   snapshots cannot be recalled.
-  - The avatar projects each message as a curved, translucent sheet. Its orientation
-    follows the local tangent and the directions of its weighted links. Sheets and links blend
-    back to front at each pixel. The viewer shows the underlying node positions with
-    depth-sorted links and offers a separate contour view.
+  - Each message has one softly lit node sized by total connection strength.
+    Nodes and translucent link segments are drawn back to front. The viewer
+    and avatar use the same starting camera angle.
   - Copy `memory.html` from that directory and open it offline. Pause or drag to rotate, scroll to
     zoom, select a colour to isolate its cloud, hover a node to highlight neighbours, and
     double-click to reset. No remote scripts, message bodies, names, chat IDs or timestamps.
@@ -100,8 +98,6 @@ through open standards:
     not add retrieval edges. Dormant records exert no force.
   - The inward arrows compare two simulations from identical starting positions, with
     and without `related_to` pull. Typed links and participant forces remain in both.
-    In the inspector yellow marks the latest active message and up to 12 neighbours
-    from the retrieval walk. This highlight does not move nodes.
   - Every chat keeps a separate cloud. At high densities marks can overlap at icon
     resolution; isolate a chat and zoom in the viewer for detail.
 
