@@ -81,6 +81,20 @@ impl Archive {
             revision: 0,
         }
     }
+    /// The ids one person shows up under: their UUID, and any number Signal gave with it.
+    pub fn aliases(&self, who: &str) -> Vec<String> {
+        let mut ids = vec![who.to_string()];
+        for g in self.chats.values() {
+            for m in g.nodes.values() {
+                if m.sender_uuid.as_deref() == Some(who) && !ids.contains(&m.sender) {
+                    ids.push(m.sender.clone());
+                }
+            }
+        }
+        ids.retain(|i| !i.is_empty());
+        ids
+    }
+
     pub fn graph(&mut self, chat: &str) -> &mut Graph {
         self.chats.entry(chat.into()).or_insert_with(|| {
             let mut g = Graph::default();
@@ -616,7 +630,12 @@ impl Graph {
     /// What `who` said in this chat that is still visible and unexpired, oldest first, each
     /// with what it answered: the quoted message, else the latest earlier one by someone else.
     /// At most `limit`, the most recent.
-    pub fn spoken_by(&self, who: &str, now: i64, limit: usize) -> Vec<(Option<Message>, Message)> {
+    pub fn spoken_by(
+        &self,
+        who: &[&str],
+        now: i64,
+        limit: usize,
+    ) -> Vec<(Option<Message>, Message)> {
         let live = |id: &usize, m: &Message| self.visible(*id) && retention::deadline(m) > now;
         let mut said = Vec::new();
         let mut before: Option<usize> = None;
@@ -624,7 +643,7 @@ impl Graph {
             if !live(&id, m) {
                 continue;
             }
-            if identity(m) == who {
+            if who.contains(&identity(m)) {
                 let answered = self
                     .parent(id)
                     .filter(|p| *p != id && self.nodes.get(p).is_some_and(|pm| live(p, pm)))
@@ -638,6 +657,25 @@ impl Graph {
         said.into_iter()
             .skip(skip)
             .map(|(answered, id)| (answered.map(|a| self.message(a)), self.message(id)))
+            .collect()
+    }
+
+    /// Only their own messages, newest last, that are visible, unexpired and pass `keep`.
+    pub fn lines_by(
+        &self,
+        who: &[&str],
+        now: i64,
+        keep: impl Fn(&Message) -> bool,
+    ) -> Vec<Message> {
+        self.nodes
+            .iter()
+            .filter(|(id, m)| {
+                who.contains(&identity(m))
+                    && self.visible(**id)
+                    && retention::deadline(m) > now
+                    && keep(m)
+            })
+            .map(|(&id, _)| self.message(id))
             .collect()
     }
 
@@ -863,7 +901,7 @@ mod tests {
         archive.insert("g", say(4, "eva", "sure", None));
         archive.insert("g", say(5, "petr", "yes to dinner", Some(1)));
         archive.insert("g", say(6, "petr", "and the movie", None));
-        let said = archive.graph("g").spoken_by("petr", 10, 10);
+        let said = archive.graph("g").spoken_by(&["petr"], 10, 10);
         let pairs: Vec<(Option<&str>, &str)> = said
             .iter()
             .map(|(a, m)| (a.as_ref().map(|a| a.text.as_str()), m.text.as_str()))
@@ -877,12 +915,12 @@ mod tests {
             ]
         );
         // The limit keeps the most recent; other people's messages are never subjects
-        assert_eq!(archive.graph("g").spoken_by("petr", 10, 1).len(), 1);
+        assert_eq!(archive.graph("g").spoken_by(&["petr"], 10, 1).len(), 1);
         assert_eq!(
-            archive.graph("g").spoken_by("petr", 10, 1)[0].1.text,
+            archive.graph("g").spoken_by(&["petr"], 10, 1)[0].1.text,
             "and the movie"
         );
-        assert!(archive.graph("g").spoken_by("nobody", 10, 10).is_empty());
+        assert!(archive.graph("g").spoken_by(&["nobody"], 10, 10).is_empty());
     }
 
     #[test]

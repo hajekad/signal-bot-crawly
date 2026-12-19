@@ -245,9 +245,14 @@ Built for small groups of friends who don't want their chats anywhere they didn'
     with file names that reveal nothing.
 - **Personas from chat are off unless you turn them on** (`MIMIC`). With `self`, people can
   only make a persona of themselves; with `admins`, `BOT_ADMINS` can also make one of anyone
-  in the chat. The model reads only that chat's messages from that person (with what each
-  one answered), up to the last 300 still visible, so it covers more with `SIGNAL_HISTORY` on.
-  It writes new example lines in their style instead of copying messages. The card is stored
+  in the chat. The model reads that chat's messages from that person, each with what it
+  answered, up to the last 300 still visible. For precision it also reads their own lines
+  (up to 300, no one else's words) from other chats, matched by their Signal UUID and any
+  number seen with it: groups the asker is in now, only from while the asker has been a
+  member, and their DM with the bot only when they ask for themselves. Those lines shape
+  how the persona writes; facts and lore come only from the chat it's made in.
+  `SIGNAL_HISTORY` makes all of this reach further back. The model writes new example lines
+  in their style instead of copying messages. The card is stored
   like any character card, encrypted, and an export leaves the bot, so it goes wherever the
   file goes.
 - **No identifiers to models.** Phone numbers and UUIDs are replaced by display names, and any
