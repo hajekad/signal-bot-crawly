@@ -48,6 +48,10 @@ fn identity(m: &Message) -> &str {
     m.sender_uuid.as_deref().unwrap_or(&m.sender)
 }
 
+const SAME_AUTHOR: f64 = 1.6;
+const SHARED_TARGET: f64 = 1.3;
+const MENTION: f64 = 0.5;
+
 impl Archive {
     pub fn open(vault: Vault) -> Self {
         let mut chats = HashMap::new();
@@ -518,12 +522,12 @@ impl Graph {
             for (&id, weight) in &mut rank {
                 let old = &self.nodes[&id];
                 if identity(old) == identity(query) {
-                    *weight *= 1.6;
+                    *weight *= SAME_AUTHOR;
                 }
                 if query.mentions.iter().any(|t| {
                     t.uuid == identity(old) || old.mentions.iter().any(|x| x.uuid == t.uuid)
                 }) {
-                    *weight *= 1.3;
+                    *weight *= SHARED_TARGET;
                 }
             }
             let mut order: Vec<_> = rank.into_iter().collect();
@@ -626,7 +630,7 @@ impl Graph {
         }
         (active, dormant)
     }
-    pub fn topology(&self, now: i64) -> Vec<PortraitEdge> {
+    pub fn topology(&self, now: i64) -> Topology {
         let ids: BTreeMap<_, _> = self
             .nodes
             .iter()
@@ -635,7 +639,38 @@ impl Graph {
             .map(|(i, (&id, _))| (id, i))
             .collect();
         let mut pairs = BTreeSet::new();
+        let mut authors = BTreeMap::<&str, Vec<usize>>::new();
+        let mut recipients = BTreeMap::<&str, Vec<usize>>::new();
+        let mut exchanges = BTreeMap::<(&str, &str), Vec<usize>>::new();
         for &a in ids.keys() {
+            let m = &self.nodes[&a];
+            let author = identity(m);
+            let i = ids[&a];
+            if !author.is_empty() {
+                authors.entry(author).or_default().push(i);
+            }
+            // A group broadcast has no inferred addressee. A resolved quote and
+            // an explicit mention of the same person describe one recipient.
+            let targets: BTreeSet<_> = m
+                .mentions
+                .iter()
+                .map(|t| t.uuid.as_str())
+                .chain(
+                    self.parent(a)
+                        .filter(|b| ids.contains_key(b))
+                        .map(|b| identity(&self.nodes[&b])),
+                )
+                .filter(|&t| !t.is_empty() && t != author)
+                .collect();
+            for target in targets {
+                recipients.entry(target).or_default().push(i);
+                if !author.is_empty() {
+                    exchanges
+                        .entry((author.min(target), author.max(target)))
+                        .or_default()
+                        .push(i);
+                }
+            }
             let links = self
                 .links
                 .range((a, 0)..=(a, usize::MAX))
@@ -646,15 +681,61 @@ impl Graph {
                 }
             }
         }
-        pairs
+        let edges = pairs
             .into_iter()
             .map(|(a, b)| PortraitEdge {
                 a: ids[&a],
                 b: ids[&b],
                 weight: self.connection(a, b).1,
-                semantic: self.links.get(&(a, b)).map_or(0., |edge| edge.1),
+                semantic: match self.links.get(&(a, b)) {
+                    Some(("related_to", weight)) => *weight,
+                    _ => 0.,
+                },
             })
-            .collect()
+            .collect();
+        // Participant forces are anonymous sets of message indices. They never
+        // create quote edges or add candidates to the retrieval walk.
+        let mut affinities = Vec::new();
+        // A DM has one known counterpart even without a tag or quote.
+        if ids.len() > 1 && ids.keys().all(|id| self.nodes[id].group_id.is_none()) {
+            affinities.push(((0..ids.len()).collect(), MENTION as f32));
+        }
+        // A mention can address someone who hasn't explicitly replied. Join
+        // their posts and the messages to them through one participant centre.
+        for (target, incoming) in &recipients {
+            if let Some(posts) = authors.get(target) {
+                let mut members = posts.clone();
+                members.extend(incoming);
+                members.sort_unstable();
+                affinities.push((members, MENTION as f32));
+            }
+        }
+        for (members, pull) in authors
+            .into_values()
+            .map(|v| (v, SAME_AUTHOR - 1.))
+            .chain(recipients.into_values().map(|v| (v, SHARED_TARGET - 1.)))
+            .chain(exchanges.into_values().map(|v| (v, MENTION)))
+        {
+            if members.len() > 1 {
+                affinities.push((members, pull as f32));
+            }
+        }
+        affinities.sort_by(|a, b| a.0.cmp(&b.0));
+        // Symmetry breaking only. Never map a record number to a coordinate.
+        let seeds = ids
+            .keys()
+            .map(|id| {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::hash::DefaultHasher::new();
+                id.hash(&mut h);
+                h.finish()
+            })
+            .collect();
+        Topology {
+            edges,
+            affinities,
+            seeds,
+        }
     }
 
     fn connection(&self, a: usize, b: usize) -> (String, f64) {
@@ -679,17 +760,23 @@ impl Graph {
                 .iter()
                 .any(|m| m.uuid == identity(&self.nodes[&to]))
         }) {
-            w += 0.5;
+            w += MENTION;
         }
         (label, w)
     }
+}
+
+pub struct Topology {
+    pub edges: Vec<PortraitEdge>,
+    pub affinities: Vec<(Vec<usize>, f32)>,
+    pub seeds: Vec<u64>,
 }
 
 pub struct PortraitEdge {
     pub a: usize,
     pub b: usize,
     pub weight: f64,
-    /// Topic or typed inference only; no quote or mention bonus.
+    /// Only topic affinity toggles off. Explicit and typed relations stay.
     pub semantic: f64,
 }
 pub const NEIGHBORS: usize = 12;

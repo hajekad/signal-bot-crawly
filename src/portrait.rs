@@ -2,7 +2,7 @@
 //! renumbered meshes, never a Graph, a message, the state key or a chat ID.
 use crate::{
     audio, crypto,
-    graph::{self, Archive, PortraitEdge},
+    graph::{self, Archive, PortraitEdge, Topology},
     retention, rpc,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -33,7 +33,7 @@ struct Mesh {
     hue: f32,
     active: usize,
     faded: usize,
-    edges: Vec<PortraitEdge>,
+    topology: Topology,
 }
 #[derive(Serialize)]
 struct Cloud {
@@ -42,7 +42,7 @@ struct Cloud {
     hue: f32,
     total: usize,
     center: Point,
-    anchors: Vec<Point>,
+    structural: Vec<Point>,
     nodes: Vec<[f32; 4]>,
     edges: Vec<Edge>,
 }
@@ -161,142 +161,178 @@ fn snapshot(archive: &Archive, key: &str) -> Vec<Mesh> {
             hue: hue as f32,
             active,
             faded: dormant,
-            edges: g.topology(now),
+            topology: g.topology(now),
         });
     }
     meshes.sort_by(|a, b| a.hue.total_cmp(&b.hue));
     meshes
 }
 
-// Equilibrium of semantic springs. One unit of evidence (a full related_to
-// link) balances the anchor. Quotes/mentions enter the retrieval coordinates,
-// never this force. Solve simultaneously so node order cannot bias the result.
-fn attract(anchors: &[Point], adj: &[Vec<(usize, f64, f64)>]) -> Vec<Point> {
-    let mut p = anchors.to_vec();
-    let mut next = p.clone();
-    for _ in 0..128 {
-        let mut change = 0f32;
-        for (i, links) in adj.iter().enumerate() {
-            let mut sum = anchors[i];
-            let mut mass = 1.;
-            for &(j, _, semantic) in links {
-                let w = semantic as f32;
-                mass += w;
-                for (v, x) in sum.iter_mut().zip(p[j]) {
-                    *v += w * x;
+// These are free particles, not independent measurements on three axes.
+// Both solves start from the same deterministic, isotropic scatter. All forces
+// use differences between positions, never the seed as a target or a tether.
+fn settle(topology: &Topology, topics: bool) -> Vec<Point> {
+    let mut p: Vec<Point> = topology
+        .seeds
+        .iter()
+        .map(|seed| {
+            let z = (*seed as u32 as f32 / u32::MAX as f32) * 2. - 1.;
+            let (s, c) = ((*seed >> 32) as f32 / u32::MAX as f32 * TAU).sin_cos();
+            let r = (1. - z * z).max(0.).sqrt();
+            [r * c, r * s, z]
+        })
+        .collect();
+    let n = p.len();
+    if n < 2 {
+        return vec![[0.; 3]; n];
+    }
+    let mut load = vec![0f32; n];
+    let springs: Vec<_> = topology
+        .edges
+        .iter()
+        .filter_map(|e| {
+            let w = if topics {
+                e.weight
+            } else {
+                e.weight - e.semantic
+            } as f32;
+            if w <= 0. {
+                return None;
+            }
+            load[e.a] += w;
+            load[e.b] += w;
+            Some((e.a, e.b, w))
+        })
+        .collect();
+    for (members, w) in &topology.affinities {
+        for &i in members {
+            load[i] += w;
+        }
+    }
+    let mut force = vec![[0.; 3]; n];
+    // Sample in seed order so storage neighbours have no special relationship.
+    let mut order: Vec<_> = (0..n).collect();
+    order.sort_unstable_by_key(|&i| topology.seeds[i]);
+    let samples = (n - 1).min(128);
+    // Repulsion keeps unrelated points apart. Weak common confinement bounds
+    // disconnected components; neither force is a memory or a retrieved link.
+    let confinement = 1. / (n as f32).sqrt();
+    for pass in 0..120 {
+        force.fill([0.; 3]);
+        // Momentum-balanced link forces. Replies remain directed in Signal,
+        // but the quoted parent and its child attract each other equally.
+        for &(i, j, w) in &springs {
+            for k in 0..3 {
+                let f = w * (p[j][k] - p[i][k]);
+                force[i][k] += f;
+                force[j][k] -= f;
+            }
+        }
+        // One centroid per participant or exchange gives each member the
+        // average attraction to the others without a quadratic participant clique.
+        for (members, w) in &topology.affinities {
+            let mut center = [0.; 3];
+            for &i in members {
+                for (v, x) in center.iter_mut().zip(p[i]) {
+                    *v += x;
                 }
             }
-            next[i] = sum.map(|x| x / mass);
-            change = change.max(distance(p[i], next[i]));
+            let count = members.len() as f32;
+            for &i in members {
+                for (k, sum) in center.iter().enumerate() {
+                    force[i][k] += w * (sum - count * p[i][k]) / (count - 1.);
+                }
+            }
         }
-        std::mem::swap(&mut p, &mut next);
-        if change < 0.0001 {
+        // Exact for small chats. For larger clouds rotate through a bounded
+        // sample; update both ends even for sampled interactions.
+        for (index, &i) in order.iter().enumerate() {
+            for k in 0..samples {
+                let offset = 1 + (k * (n - 1) / samples + pass * 17) % (n - 1);
+                let j = order[(index + offset) % n];
+                let d = distance(p[i], p[j]).max(0.001);
+                let gain = 0.5 / (samples as f32 * d * d * d);
+                for axis in 0..3 {
+                    let f = (p[i][axis] - p[j][axis]) * gain;
+                    force[i][axis] += f;
+                    force[j][axis] -= f;
+                }
+            }
+        }
+        let mut center = [0.; 3];
+        let mut movement = 0f32;
+        for &i in &order {
+            let f: Point = std::array::from_fn(|k| force[i][k] - confinement * p[i][k]);
+            // High weighted degree increases inertia. Cap the *vector* step,
+            // not individual coordinates, so the solver has no preferred axis.
+            let length = distance(f, [0.; 3]);
+            let step =
+                (0.45 / (1. + load[i])).min((1. - pass as f32 / 120.) * 0.16 / length.max(1e-8));
+            movement = movement.max(step * length);
+            for k in 0..3 {
+                p[i][k] += step * f[k];
+                center[k] += p[i][k];
+            }
+        }
+        for v in &mut p {
+            for k in 0..3 {
+                v[k] -= center[k] / n as f32;
+            }
+        }
+        if movement < 0.0001 {
             break;
         }
     }
     p
 }
 
-// Frame around the median. A robust scale keeps one unusually distant
-// branch from compressing all the others into a single pixel.
-fn frame(points: &mut [Point]) {
-    for axis in 0..3 {
-        let mut values: Vec<_> = points.iter().map(|p| p[axis]).collect();
-        values.sort_by(f32::total_cmp);
-        let mid = values[values.len() / 2];
-        let spread = values[values.len() * 3 / 4] - values[values.len() / 4];
-        let scale = if spread > 0. { spread * 0.25 } else { 1. };
-        let mut peak = 0f32;
-        for p in points.iter_mut() {
-            p[axis] = ((p[axis] - mid) / scale).asinh();
-            peak = peak.max(p[axis].abs());
-        }
-        if peak > 0. {
-            for p in points.iter_mut() {
-                p[axis] /= peak;
-            }
-        }
-    }
-    let extent = points
-        .iter()
-        .map(|&p| distance(p, [0.; 3]))
-        .fold(0.01f32, f32::max);
-    for p in points {
-        *p = p.map(|x| x / extent);
-    }
-}
-
 fn project_mesh(mesh: Mesh, total: usize) -> Cloud {
     let n = mesh.active;
     let mut adj = vec![vec![]; n];
-    for &PortraitEdge {
-        a,
-        b,
-        weight,
-        semantic,
-    } in &mesh.edges
-    {
-        adj[a].push((b, weight, semantic));
-        adj[b].push((a, weight, semantic));
+    for &PortraitEdge { a, b, weight, .. } in &mesh.topology.edges {
+        adj[a].push((b, weight));
+        adj[b].push((a, weight));
     }
     let mut focus = vec![false; n];
-    let mut proximity = vec![0.; n];
     let mut rank = 0;
     graph::walk(
         n.checked_sub(1).into_iter(),
-        |i| adj[i].iter().map(|&(j, w, _)| (j, w)),
-        |cost, i, _| {
-            proximity[i] = 1. / (1. + cost as f32 / 1e6);
+        |i| adj[i].iter().copied(),
+        |_, i, _| {
             focus[i] = rank <= graph::NEIGHBORS;
             rank += 1;
             true
         },
     );
-    let mut anchors: Vec<Point> = adj
+    // Retrieval focus colours the inspector; no privileged seed pulls the
+    // layout toward a fixed location. Only forces determine relative positions.
+    let strengths: Vec<f32> = adj
         .iter()
-        .enumerate()
-        .map(|(i, links)| {
-            let strength = links.iter().map(|e| e.1).sum::<f64>();
-            let semantic = links.iter().map(|e| e.2).sum::<f64>();
-            let share = if strength > 0. {
-                semantic / strength
-            } else {
-                0.
-            };
-            [share as f32, -strength.ln_1p() as f32, proximity[i]]
-        })
+        .map(|links| links.iter().map(|e| e.1 as f32).sum())
         .collect();
-    // Scale each real measurement to the same range; constant axes stay flat.
-    for k in 0..3 {
-        let lo = anchors.iter().map(|p| p[k]).fold(f32::INFINITY, f32::min);
-        let hi = anchors
-            .iter()
-            .map(|p| p[k])
-            .fold(f32::NEG_INFINITY, f32::max);
-        for a in &mut anchors {
-            a[k] = if hi > lo {
-                2. * (a[k] - lo) / (hi - lo) - 1.
-            } else {
-                0.
-            };
-        }
+    let mut structural = settle(&mesh.topology, false);
+    let mut positions = if mesh.topology.edges.iter().any(|e| e.semantic > 0.) {
+        settle(&mesh.topology, true)
+    } else {
+        structural.clone()
+    };
+    let extent = positions
+        .iter()
+        .chain(&structural)
+        .map(|p| distance(*p, [0.; 3]))
+        .fold(0.01f32, f32::max);
+    for p in positions.iter_mut().chain(&mut structural) {
+        *p = p.map(|x| x / extent);
     }
-    let mut positions = attract(&anchors, &adj);
-    // Forgotten nodes have no live retrieval coordinates. Draw only their count
-    // on a separate grey baseline, never as inferred participants in the graph.
+    // Dormant counts sit outside the simulation. No hidden node can influence
+    // either solve, or disclose its old links through its position.
     for i in 0..mesh.faded {
-        let p = [
-            (2 * i + 1) as f32 / mesh.faded as f32 - 1.,
-            if n > 0 { 1.15 } else { 0. },
-            0.,
-        ];
+        let a = TAU * i as f32 / mesh.faded as f32;
+        let p = [a.cos(), a.sin(), 0.];
         positions.push(p);
-        anchors.push(p);
+        structural.push(p);
     }
-    let (accent, paint) = palette(mesh.hue, total, &anchors, &focus);
-    positions.append(&mut anchors);
-    frame(&mut positions);
-    let anchors = positions.split_off(positions.len() / 2);
+    let (accent, paint) = palette(mesh.hue, total, &positions, &focus, &strengths);
     let nodes = positions
         .into_iter()
         .enumerate()
@@ -316,9 +352,10 @@ fn project_mesh(mesh: Mesh, total: usize) -> Cloud {
         total: n + mesh.faded,
         paint,
         center: [0.; 3],
-        anchors,
+        structural,
         nodes,
         edges: mesh
+            .topology
             .edges
             .into_iter()
             .map(|e| (e.a, e.b, e.weight as f32))
@@ -354,7 +391,7 @@ fn layers(meshes: Vec<Mesh>) -> Vec<Cloud> {
                 c.nodes[a]
                     .partial_cmp(&c.nodes[b])
                     .unwrap()
-                    .then_with(|| c.anchors[a].partial_cmp(&c.anchors[b]).unwrap())
+                    .then_with(|| c.structural[a].partial_cmp(&c.structural[b]).unwrap())
             });
             let mut indices = vec![None; c.total];
             let mut sampled = Vec::new();
@@ -371,7 +408,7 @@ fn layers(meshes: Vec<Mesh>) -> Vec<Cloud> {
                 true
             });
             c.nodes = sampled.iter().map(|&i| c.nodes[i]).collect();
-            c.anchors = sampled.iter().map(|&i| c.anchors[i]).collect();
+            c.structural = sampled.iter().map(|&i| c.structural[i]).collect();
             c.paint = sampled.iter().map(|&i| c.paint[i]).collect();
         }
         if density {
@@ -385,7 +422,7 @@ fn layers(meshes: Vec<Mesh>) -> Vec<Cloud> {
                 let layer: &mut Cloud = e.get_mut();
                 layer.total += c.total;
                 layer.nodes.extend(c.nodes);
-                layer.anchors.extend(c.anchors);
+                layer.structural.extend(c.structural);
                 layer.paint.extend(c.paint);
             }
         }
@@ -454,7 +491,13 @@ fn mix(a: Point, b: Point, t: f32) -> Point {
 
 // Expand two narrow hue bands into the full wheel over four orders of
 // magnitude. Count actual messages rather than the sampled display points.
-fn palette(key: f32, total: usize, nodes: &[Point], focus: &[bool]) -> (Point, Vec<Point>) {
+fn palette(
+    key: f32,
+    total: usize,
+    nodes: &[Point],
+    focus: &[bool],
+    strength: &[f32],
+) -> (Point, Vec<Point>) {
     let spread = ((total as f32).log10() - 3.).clamp(0., 4.) / 4.;
     let pigment = |base: f32, offset: f32, low: f32, high: f32| {
         let h = base + (key - 0.5) * (0.035 + 0.965 * spread) + offset * spread;
@@ -464,7 +507,7 @@ fn palette(key: f32, total: usize, nodes: &[Point], focus: &[bool]) -> (Point, V
         })
     };
     let accent = pigment(0.135, 0., 39., 246.);
-    let mut strengths: Vec<_> = nodes[..focus.len()].iter().map(|p| -p[1]).collect();
+    let mut strengths = strength.to_vec();
     strengths.sort_by(f32::total_cmp);
     let paint = nodes
         .iter()
@@ -478,7 +521,7 @@ fn palette(key: f32, total: usize, nodes: &[Point], focus: &[bool]) -> (Point, V
                 pigment(0.135, offset, 39., 246.)
             } else {
                 let percentile =
-                    strengths.partition_point(|&s| s < -y) as f32 / strengths.len() as f32;
+                    strengths.partition_point(|&s| s < strength[i]) as f32 / strengths.len() as f32;
                 mix(
                     pigment(0.744, offset, 50., 125.),
                     [248., 248., 245.],
@@ -508,15 +551,15 @@ fn contours(clouds: &[Cloud]) -> Vec<Ribbon> {
         let share = (cloud.total as f32).sqrt() / mass;
         let lines = (46. * share).round().max(1.) as usize;
         let mut profile = [[0f32; 6]; SAMPLES];
-        // Sweep across the semantic-share / strength plane. A point at the
+        // Sweep across the camera projection of the settled cloud. A point at the
         // centre has no preferred direction and contributes equally all around.
         for (k, sample) in profile.iter_mut().enumerate() {
             let (sin, cos) = (std::f64::consts::TAU * k as f64 / SAMPLES as f64).sin_cos();
             for (side, xyz) in sample.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let mut sum = [0f64; 3];
                 let mut norm = 0.;
-                for (node, anchor) in cloud.nodes.iter().zip(&cloud.anchors) {
-                    let p = if side == 0 { &node[..3] } else { &anchor[..] };
+                for (node, base) in cloud.nodes.iter().zip(&cloud.structural) {
+                    let p = if side == 0 { &node[..3] } else { &base[..] };
                     let alignment = cos * p[0] as f64 + sin * p[1] as f64;
                     let weight = (7. * alignment).exp() * node[3].abs() as f64;
                     norm += weight;
@@ -651,64 +694,105 @@ mod tests {
         signal::{Message, Quote},
     };
 
+    fn sample_topology(weight: f64, semantic: f64) -> Topology {
+        Topology {
+            seeds: vec![0x1de5353433421, 0x923145679afc0dd1, 0x4987612401234567],
+            affinities: vec![],
+            edges: vec![PortraitEdge {
+                a: 0,
+                b: 2,
+                weight,
+                semantic,
+            }],
+        }
+    }
+
     #[test]
-    fn semantic_pull_changes_geometry_independently_of_retrieval_weight() {
-        let plot = |semantic| {
-            project_mesh(
-                Mesh {
-                    active: 3,
-                    faded: 0,
-                    hue: 0.5,
-                    edges: vec![PortraitEdge {
-                        a: 0,
-                        b: 2,
-                        weight: 3.,
-                        semantic,
-                    }],
-                },
-                3,
-            )
+    fn independent_forces_and_stronger_links_reduce_separation() {
+        let gap = |t: &Topology, topics| {
+            let p = settle(t, topics);
+            distance(p[0], p[2])
         };
-        let quote = plot(0.);
-        let topic = plot(1.);
-        assert_eq!(quote.anchors[0][0], quote.anchors[1][0]);
-        assert!(topic.anchors[0][0] > topic.anchors[1][0]);
-        assert_eq!(quote.nodes[0][2], quote.anchors[0][2]);
-        assert!(topic.nodes[2][2] - topic.nodes[0][2] < topic.anchors[2][2] - topic.anchors[0][2]);
-        assert_eq!(topic.nodes[1][0], topic.anchors[1][0]);
-        assert_eq!(topic.paint, quote.paint);
-        assert_eq!(topic.paint[0], topic.accent);
-        assert_ne!(topic.paint[1], topic.accent);
+        let topic = sample_topology(1., 1.);
+        let quote = sample_topology(3., 0.);
+        let unrelated = gap(&topic, false);
+        assert!(gap(&topic, true) < unrelated);
+        assert!(gap(&quote, true) < gap(&topic, true));
+        assert_eq!(settle(&quote, true), settle(&quote, false));
+        let mut participant = sample_topology(0., 0.);
+        participant.affinities.push((vec![0, 2], 0.5));
+        assert!(gap(&participant, false) < unrelated);
+        let mut reversed = sample_topology(3., 0.);
+        reversed.edges[0].a = 2;
+        reversed.edges[0].b = 0;
+        assert_eq!(settle(&quote, false), settle(&reversed, false));
     }
 
     #[test]
     fn contour_is_independent_of_storage_order_for_the_same_retrieval_seed() {
-        let render = |a, b| {
-            let cloud = project_mesh(
+        let render = |swap| {
+            let mut topology = sample_topology(3., 0.);
+            topology.edges.push(PortraitEdge {
+                a: 1,
+                b: 2,
+                weight: 1.,
+                semantic: 1.,
+            });
+            if swap {
+                topology.seeds.swap(0, 1);
+                topology.edges[0].a = 1;
+                topology.edges[1].a = 0;
+            }
+            let c = project_mesh(
                 Mesh {
                     active: 3,
                     faded: 0,
                     hue: 0.2,
-                    edges: vec![
-                        PortraitEdge {
-                            a,
-                            b: 2,
-                            weight: 3.,
-                            semantic: 0.,
-                        },
-                        PortraitEdge {
-                            a: b,
-                            b: 2,
-                            weight: 1.,
-                            semantic: 1.,
-                        },
-                    ],
+                    topology,
                 },
                 3,
             );
-            serde_json::to_string(&contours(&[cloud])).unwrap()
+            serde_json::to_string(&contours(&[c])).unwrap()
         };
-        assert_eq!(render(0, 1), render(1, 0));
+        assert_eq!(render(false), render(true));
+    }
+
+    #[test]
+    fn reciprocal_mentions_attract_without_creating_reply_edges() {
+        let mut archive = Archive::default();
+        for (i, (sender, recipient)) in [
+            ("alice", "bob"),
+            ("bob", "alice"),
+            ("carol", ""),
+            ("alice", ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            archive.insert(
+                "g",
+                Message {
+                    timestamp: i as i64 + 1,
+                    group_id: Some("g".into()),
+                    sender: sender.into(),
+                    mentions: if recipient.is_empty() {
+                        vec![]
+                    } else {
+                        vec![crate::signal::Mention {
+                            name: recipient.into(),
+                            uuid: recipient.into(),
+                        }]
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        let t = archive.graph("g").topology(retention::now());
+        assert!(t.edges.is_empty());
+        assert!(t.affinities.iter().any(|(ids, _)| ids == &[0, 1]));
+        assert!(t.affinities.iter().any(|(ids, _)| ids == &[0, 3]));
+        assert!(t.affinities.iter().any(|(ids, _)| ids == &[0, 1, 3]));
+        assert!(!t.affinities.iter().any(|(ids, _)| ids.contains(&2)));
     }
 
     #[test]

@@ -83,7 +83,7 @@ function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,sca
       const a=c*x+s*z,b=c*z-s*x,t=b*u+y*v,q=1/(1-.38*t);
       return {x:w/2+scale*(ox+r*a*q),y:h*.47+scale*(oy+r*(y*u-b*v)*q),z:t,q}}
     const positions=pull===1?cloud.nodes:cloud.nodes.map(([x,y,z,m],i)=>{
-      const [a,b,c]=cloud.anchors[i];return [a+(x-a)*pull,b+(y-b)*pull,c+(z-c)*pull,m]});
+      const [a,b,c]=cloud.structural[i];return [a+(x-a)*pull,b+(y-b)*pull,c+(z-c)*pull,m]});
     const points=positions.map((node,i)=>{const p=project(node);
       return {...p,r:k*Math.abs(node[3])*p.q*(1+.26*p.z),color:cloud.paint[i]}});
     const items=points.slice().sort((a,b)=>a.z-b.z);

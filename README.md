@@ -83,23 +83,24 @@ through open standards:
   expired messages disappear. Only the rendered JPEG goes to Signal. Even without labels,
   changing colours, shapes and update times can reveal activity. Old pictures and exported
   snapshots cannot be recalled.
-  - The portrait wraps each chat's semantically displaced coordinates into its own band
+  - The portrait wraps each chat's force-directed cloud into its own band
     of smooth contours, weighted by node size. The folds are a visual projection, not
     additional links. Use **Inspect graph** in the HTML viewer to see individual nodes.
   - Copy `memory.html` from that directory and open it offline. Pause or drag to rotate, scroll to
     zoom, select a colour to isolate its cloud, hover a node to highlight neighbours, and
     double-click to reset. No remote scripts, message bodies, names, chat IDs or timestamps.
-  - Before semantic pull, X is the fraction of connection strength from semantic links
-    (zero for isolated nodes), Y rises with the
-    log of one plus summed connection strength, and Z is proximity to the latest active
-    message (`1/(1+distance)`, zero if unreachable). Distance uses the same weighted
-    shortest paths as retrieval. Yellow marks that seed and its first 12 reachable neighbours
-    in the starting palette. Contours follow the geometry of the X/Y plane, not message
-    order. This is a single-seed view, not a record of what a model saw.
-  - The inward arrows toggle semantic pull. Each node is anchored to its measurements
-    with unit weight and pulled toward neighbours in proportion to actual topic and typed
-    link weights. Quotes and mentions contribute to retrieval but get no extra semantic
-    force. Both views share a nonlinear display scale. Spacing between chats is only layout.
+  - Each chat settles independently in free space. No axis represents a metric or time.
+    Retrieval links pull both ways with their actual weights, including quote and mention
+    bonuses. Branches pull through their shared parents. Summed pull and weighted degree
+    govern motion. Repulsion keeps nodes apart; weak confinement bounds disconnected pieces.
+  - Additional visual forces group posts by author, common recipient, messages to and from
+    a participant, and exchanges in either direction. DMs have an implicit counterpart;
+    groups use explicit mentions and resolved quotes, never adjacency. These forces do
+    not add retrieval edges. Dormant records exert no force.
+  - The inward arrows compare two simulations from identical starting positions, with
+    and without `related_to` pull. Typed links and participant forces remain in both.
+    In the inspector yellow marks the latest active message and up to 12 neighbours
+    from the retrieval walk. This highlight does not move nodes.
   - The renderer samples above 8,192 messages and groups colours into 96 density bins
     above 96 active or dormant chats. These are display limits, not retention limits.
 
