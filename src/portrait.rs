@@ -73,10 +73,12 @@ impl Publisher {
                             continue;
                         };
                         let clouds = layout(meshes);
+                        let ribbons = contours(&clouds);
                         let html = include_str!("portrait.html")
+                            .replace("__RIBBONS__", &serde_json::to_string(&ribbons).unwrap())
                             .replace("__CLOUDS__", &serde_json::to_string(&clouds).unwrap());
                         save(&dir, "memory.html", html.as_bytes());
-                        retry = jpeg(&clouds);
+                        retry = jpeg(&ribbons);
                         if let Some(image) = &retry {
                             save(&dir, "avatar.jpg", image);
                         } else {
@@ -467,120 +469,132 @@ fn palette(key: f32, total: usize, nodes: &[Point], focus: &[bool]) -> (Point, V
         .collect();
     (accent, paint)
 }
-const SIZE: usize = 768;
-struct Canvas {
-    pixels: Vec<Point>,
-    depth: Vec<f32>,
+// A ribbon is a polar rendering of one chat, not another set of graph edges.
+// Each sample holds the same contour with and without semantic attraction.
+#[derive(Serialize)]
+struct Ribbon {
+    layer: usize,
+    ink: Point,
+    path: Vec<[i16; 6]>,
 }
-impl Canvas {
-    // Opaque matte spheres and thin tubes. Depth testing keeps the front
-    // surface visible at crossings instead of adding light at every overlap.
-    fn dot(&mut self, [x, y, z]: Point, r: f32, c: Point, sphere: bool) {
-        let area =
-            |v: f32| ((v - r - 0.5).max(0.) as usize)..(((v + r + 0.5) as usize + 1).min(SIZE));
-        for j in area(y) {
-            for i in area(x) {
-                let dx = i as f32 - x;
-                let dy = j as f32 - y;
-                let d = (dx * dx + dy * dy).sqrt();
-                let coverage = (r + 0.5 - d).clamp(0., 1.);
-                let idx = j * SIZE + i;
-                if coverage <= 0. || z < self.depth[idx] {
-                    continue;
-                }
-                let mut shade = 0.78 + 0.30 * z;
-                if sphere {
-                    let normal = (1. - (d / r).powi(2)).max(0.).sqrt();
-                    shade *= 0.42 + 0.68 * (0.78 * normal - (0.38 * dx + 0.49 * dy) / r).max(0.);
-                }
-                self.pixels[idx] = mix(self.pixels[idx], c.map(|v| v * shade), coverage);
-                if coverage >= 0.5 {
-                    self.depth[idx] = z;
+const SAMPLES: usize = 192;
+fn contours(clouds: &[Cloud]) -> Vec<Ribbon> {
+    let mut result = Vec::new();
+    let mass = clouds.iter().map(|c| (c.total as f32).sqrt()).sum::<f32>();
+    let total = clouds.iter().map(|c| c.total).sum::<usize>();
+    let spread = ((total as f32).log10() - 3.).clamp(0., 4.) / 4.;
+    let mut start = 0.;
+    for (layer, cloud) in clouds.iter().enumerate() {
+        let share = (cloud.total as f32).sqrt() / mass;
+        let lines = (46. * share).round().max(1.) as usize;
+        let mut profile = [[0f32; 6]; SAMPLES];
+        // Wrap retained order around the profile. A circular smoothing kernel
+        // preserves local changes without a join at the newest/oldest boundary.
+        for (k, sample) in profile.iter_mut().enumerate() {
+            let mut norm = 0.;
+            for (i, (node, anchor)) in cloud.nodes.iter().zip(&cloud.anchors).enumerate() {
+                let phase = TAU * (k as f32 / SAMPLES as f32 - i as f32 / cloud.nodes.len() as f32);
+                let weight = (7. * phase.cos()).exp() * node[3].abs();
+                norm += weight;
+                for axis in 0..3 {
+                    sample[axis] += weight * node[axis];
+                    sample[axis + 3] += weight * anchor[axis];
                 }
             }
+            for v in sample {
+                *v /= norm;
+            }
         }
+        let dormant =
+            cloud.nodes.iter().filter(|n| n[3] < 0.).count() as f32 / cloud.nodes.len() as f32;
+        let tint = mix(
+            [62. + cloud.hue * 22., 40., 110. + cloud.hue * 20.],
+            cloud.accent,
+            spread,
+        );
+        let dim = (dormant * lines as f32).ceil() as usize;
+        for line in 0..lines {
+            let fraction = start + share * (line as f32 + 0.5) / lines as f32;
+            let v = 2. * fraction - 1.;
+            let ink = if line + dim >= lines {
+                [66., 65., 71.]
+            } else if result.is_empty() {
+                cloud.accent
+            } else {
+                mix([237., 236., 232.], tint, fraction)
+            };
+            let path = profile
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let a = TAU * i as f32 / SAMPLES as f32 + v * 0.85;
+                    let (sin, cos) = a.sin_cos();
+                    let fold = |x: f32, y: f32, z: f32| {
+                        let radius = 1. + 0.22 * v + 0.16 * y + 0.13 * z;
+                        let height =
+                            0.33 * (2. * a + 0.8 * v).sin() + 0.25 * v + 0.52 * y - 0.26 * x;
+                        let u = radius * cos + 0.14 * v + 0.13 * x;
+                        let w = 0.69 * radius * sin + 0.67 * height;
+                        [
+                            0.94 * u + 0.34 * w,
+                            0.94 * w - 0.34 * u,
+                            0.69 * height - 0.67 * radius * sin,
+                        ]
+                    };
+                    let [x, y, z] = fold(p[0], p[1], p[2]);
+                    let [a, b, c] = fold(p[3], p[4], p[5]);
+                    [x, y, z, a, b, c].map(|n| (n * 10000.).round() as i16)
+                })
+                .collect();
+            result.push(Ribbon { layer, ink, path });
+        }
+        start += share;
     }
+    result
 }
-fn jpeg(clouds: &[Cloud]) -> Option<Vec<u8>> {
-    let mut canvas = Canvas {
-        pixels: vec![[7., 7., 9.]; SIZE * SIZE],
-        depth: vec![f32::NEG_INFINITY; SIZE * SIZE],
-    };
+
+// Supersample the linework before encoding to keep folds clean at icon size.
+fn jpeg(ribbons: &[Ribbon]) -> Option<Vec<u8>> {
+    const SIZE: usize = 1536;
     let mid = SIZE as f32 / 2.;
-    for cloud in clouds {
-        let [cx, cy, r] = cloud.center.map(|v| v * mid * 0.85);
-        let scale = (r / (cloud.nodes.len() as f32).sqrt() * 0.095).clamp(0.75, 19.);
-        let camera = |[x, y, z]: Point| {
-            let (s, c) = (0.38f32).sin_cos();
-            let (x, z) = (c * x + s * z, c * z - s * x);
-            let (s, c) = (0.54f32).sin_cos();
-            let (y, z) = (c * y - s * z, c * z + s * y);
-            let k = 1. / (1. - 0.38 * z);
-            [k * x, k * y, z]
-        };
-        // Fit the projected silhouette inside Signal's circular crop.
-        let projected: Vec<_> = cloud
-            .nodes
-            .iter()
-            .map(|&[x, y, z, _]| camera([x, y, z]))
-            .collect();
-        let center = |axis: usize| {
-            let values = projected.iter().map(|p| p[axis]);
-            (values.clone().fold(f32::INFINITY, f32::min)
-                + values.fold(f32::NEG_INFINITY, f32::max))
-                * 0.5
-        };
-        let (ox, oy) = (center(0), center(1));
-        let radius = projected
-            .iter()
-            .map(|p| (p[0] - ox).hypot(p[1] - oy))
-            .fold(0.01f32, f32::max);
-        let project = |p| {
-            let [x, y, z] = camera(p);
-            [
-                mid + cx + r * (x - ox) / radius,
-                mid + cy + r * (y - oy) / radius,
-                z,
-            ]
-        };
-        for &(a, b, w) in &cloud.edges {
-            let [x, y, z, _] = cloud.nodes[a];
-            let [u, v, h, _] = cloud.nodes[b];
-            let start = [x, y, z];
-            let end = [u, v, h];
-            let delta = [y - v + h - z, u - x + z - h, v - y + x - u];
-            let bend = 0.34 / (1. + w);
-            let steps = (distance(start, end) * r * 2.2 / radius).ceil().max(1.) as usize;
-            let tint = mix([69., 58., 91.], [149., 146., 158.], (w / 3.).min(1.));
-            for i in 0..=steps {
-                // Trace from far to near so the fringe of a stroke cannot
-                // occlude its centre as it crosses the pixel grid.
-                let t = if z < h { i } else { steps - i } as f32 / steps as f32;
-                let base = mix(start, end, t);
-                let p = project(std::array::from_fn(|k| {
-                    base[k] + delta[k] * bend * t * (1. - t)
-                }));
-                canvas.dot(
-                    p,
-                    (0.36 + 0.48 * w.sqrt()) / (1. - 0.38 * p[2]),
-                    tint,
-                    false,
-                );
+    let mut pixels = vec![[7u8, 7, 10]; SIZE * SIZE];
+    let points = ribbons.iter().flat_map(|r| &r.path);
+    let center = |axis: usize| {
+        let values = points.clone().map(|p| p[axis] as f32);
+        (values.clone().fold(0., f32::min) + values.fold(0., f32::max)) * 0.5
+    };
+    let (cx, cy) = (center(0), center(1));
+    let radius = points
+        .map(|p| (p[0] as f32 - cx).hypot(p[1] as f32 - cy))
+        .fold(1., f32::max);
+    let scale = 0.86 * mid / radius;
+    let project = |p: &[i16; 6]| {
+        [
+            mid + (p[0] as f32 - cx) * scale,
+            mid + (p[1] as f32 - cy) * scale,
+        ]
+    };
+    for ribbon in ribbons {
+        let ink = ribbon.ink.map(|c| c as u8);
+        let mut a = project(&ribbon.path[SAMPLES - 1]);
+        for p in &ribbon.path {
+            let b = project(p);
+            let steps = ((a[0] - b[0]).hypot(a[1] - b[1]) * 1.5).ceil().max(1.) as usize;
+            for k in 0..steps {
+                let t = k as f32 / steps as f32;
+                let [x, y] = std::array::from_fn(|i| a[i] + t * (b[i] - a[i]));
+                for j in y as usize - 2..=y as usize + 2 {
+                    for i in x as usize - 2..=x as usize + 2 {
+                        if (i as f32 - x).powi(2) + (j as f32 - y).powi(2) <= 3.6 {
+                            pixels[j * SIZE + i] = ink;
+                        }
+                    }
+                }
             }
-        }
-        for (&[x, y, z, m], &c) in cloud.nodes.iter().zip(&cloud.paint) {
-            let mut p = project([x, y, z]);
-            let radius = scale * m.abs() * (1. + 0.26 * p[2]) / (1. - 0.38 * p[2]);
-            p[2] += radius / r;
-            canvas.dot(p, radius, c, true);
+            a = b;
         }
     }
-    let rgb: Vec<_> = canvas
-        .pixels
-        .into_iter()
-        .flatten()
-        .map(|v| v as u8)
-        .collect();
+    let rgb = pixels.into_flattened();
     audio::ffmpeg(
         &rgb,
         &[
@@ -589,9 +603,11 @@ fn jpeg(clouds: &[Cloud]) -> Option<Vec<u8>> {
             "-pix_fmt",
             "rgb24",
             "-s",
-            "768x768",
+            "1536x1536",
             "-i",
             "pipe:0",
+            "-vf",
+            "scale=768:768:flags=lanczos",
             "-frames:v",
             "1",
             "-map_metadata",

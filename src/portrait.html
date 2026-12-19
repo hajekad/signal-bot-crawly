@@ -14,7 +14,8 @@ button{border:none;background:none;cursor:pointer;flex:none;color:#d6d3db;width:
 <script>
 'use strict';
 const clouds=__CLOUDS__, canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d'), nav=document.querySelector('nav');
-let selected=-1, yaw=.38, pitch=.54, zoom=1, drag, hover, frame, last=0;
+const ribbons=__RIBBONS__;
+let selected=-1, yaw=0, pitch=0, zoom=1, drag, hover, frame, last=0, graph=false, phase=0;
 const motion=document.querySelector('#motion');
 let rotating=!matchMedia('(prefers-reduced-motion: reduce)').matches;
 function spin(on){rotating=on;last=0;motion.title=on?'Pause rotation':'Rotate';motion.setAttribute('aria-label',motion.title);
@@ -25,16 +26,42 @@ gravity.title='Semantic pull';gravity.setAttribute('aria-label',gravity.title);
 gravity.setAttribute('aria-pressed','true');
 gravity.innerHTML='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3" fill="currentColor"/><path d="M2 12h5m-3-3 3 3-3 3m18-3h-5m3-3-3 3 3 3"/></svg>';
 nav.append(gravity);
+const mode=document.createElement('button');
+mode.title='Inspect graph';mode.setAttribute('aria-label',mode.title);
+mode.innerHTML='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="6" cy="8" r="3"/><circle cx="18" cy="5" r="3"/><circle cx="15" cy="18" r="3"/><path d="M9 7l6-1m2 2-2 7M8 10l5 6"/></svg>';
+mode.onclick=()=>{graph=!graph;mode.setAttribute('aria-pressed',String(graph));mode.title=graph?'Show contours':'Inspect graph';mode.setAttribute('aria-label',mode.title);view(selected)};
+nav.append(mode);
 let pull=1,target=1;
 gravity.onclick=()=>{spin(false);target=1-target;gravity.setAttribute('aria-pressed',String(!!target));schedule()};
-function view(i){selected=i;zoom=1;yaw=.38;pitch=.54;hover=null;
-  [...nav.children].slice(3).forEach((el,k)=>el.setAttribute('aria-pressed',k===i));schedule()}
+function view(i){selected=i;zoom=1;yaw=graph?.38:0;pitch=graph?.54:0;phase=0;hover=null;
+  [...nav.children].slice(4).forEach((el,k)=>el.setAttribute('aria-pressed',k===i));schedule()}
 nav.firstChild.onclick=()=>view(-1);
 const rgb=(color,shade=1)=>`rgb(${color.map(v=>Math.round(v*shade)).join(',')})`;
 clouds.forEach(({accent,total},i)=>{const b=document.createElement('button');b.title=total.toLocaleString()+' nodes';b.setAttribute('aria-label',b.title);
   b.innerHTML='<i></i>';b.style.setProperty('--c',rgb(accent));b.onclick=()=>view(selected===i?-1:i);nav.append(b)});
 function resize(){const d=Math.min(devicePixelRatio,2);canvas.width=canvas.clientWidth*d;canvas.height=canvas.clientHeight*d;ctx.setTransform(d,0,0,d,0,0);schedule()}
 function schedule(){if(!frame)frame=requestAnimationFrame(draw)}
+function contours(w,h,scale){
+  const c=Math.cos(yaw+.24*Math.sin(phase)),s=Math.sin(yaw+.24*Math.sin(phase));
+  const u=Math.cos(pitch+.13*Math.sin(2*phase)),v=Math.sin(pitch+.13*Math.sin(2*phase));
+  let l=0,r=0,t=0,b=0;
+  const lines=ribbons.filter(o=>selected<0||o.layer===selected).map(({ink,path})=>{
+    const points=path.map(([x,y,z,a,d,e])=>{
+      x=a+(x-a)*pull;y=d+(y-d)*pull;z=e+(z-e)*pull;
+      const px=c*x+s*z,py=u*y-v*(c*z-s*x);
+      l=Math.min(l,px);r=Math.max(r,px);t=Math.min(t,py);b=Math.max(b,py);
+      return [px,py]});
+    return {points,ink}
+  });
+  const cx=(l+r)/2,cy=(t+b)/2;let radius=1;
+  for(const line of lines)for(const [x,y] of line.points)radius=Math.max(radius,Math.hypot(x-cx,y-cy));
+  ctx.globalAlpha=1;ctx.lineWidth=Math.max(1,scale/170);ctx.lineJoin='round';
+  for(const {points,ink} of lines){
+    ctx.beginPath();ctx.strokeStyle=rgb(ink);
+    for(const [x,y] of points)ctx.lineTo(w/2+(x-cx)*scale/radius,h*.47+(y-cy)*scale/radius);
+    ctx.closePath();ctx.stroke()
+  }
+}
 function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,scale=Math.min(w,h)*.42*zoom;
   let focused=false;
   if(pull!==target){
@@ -42,6 +69,11 @@ function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,sca
     schedule()
   }
   ctx.clearRect(0,0,w,h);ctx.lineCap='round';
+  if(!graph){
+    contours(w,h,scale);
+    if(rotating&&!drag){if(last)phase+=Math.min(time-last,100)*.0004;schedule()}
+    last=time;return
+  }
   const c=Math.cos(yaw),s=Math.sin(yaw),u=Math.cos(pitch),v=Math.sin(pitch);
   for(const [index,cloud] of clouds.entries()){
     if(selected>=0 && selected!==index)continue;
