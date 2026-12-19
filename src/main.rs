@@ -5,6 +5,7 @@ mod cards;
 mod config;
 mod conversation;
 mod crypto;
+mod graph;
 mod http;
 mod json;
 mod mcp;
@@ -18,7 +19,8 @@ mod voice;
 mod web;
 mod webui;
 
-use conversation::{Archive, Pending, Typing};
+use conversation::{ChainPages, Pending, Typing};
+use graph::Archive;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -193,21 +195,15 @@ fn main() {
         );
     }
     // Stay mode survives restarts (only the flag; the conversation itself is in memory only)
-    let mut sessions = memory::SessionManager::new();
+    let mut sessions = memory::SessionManager::default();
     for g in &groups {
         if group_models.get(&stay_key(&g.id)).is_some() {
-            let model = &webui::chat_models(group_models.get(&g.id), &config.model);
-            sessions.start_stay(&g.id, model);
+            sessions.start_stay(&g.id);
             println!("Stay mode restored");
         }
     }
-    // Persona conversations per chat (in memory only)
-    let mut roleplay: HashMap<String, Vec<memory::ChatMessage>> = HashMap::new();
-    // Chats reset with `reset`: messages before this timestamp no longer count as context
-    let mut reset_at: HashMap<String, i64> = HashMap::new();
     // Message archive for following reply chains, per chat
     let mut archive = Archive::default();
-    // Ephemeral conversation sessions — backed by Open WebUI chats, wiped on restart
     let mut next_scheduled = scheduler::next_run_timestamp(config.schedule);
     let mut groups = groups;
     let mut last_group_refresh: u64 = 0;
@@ -285,57 +281,14 @@ fn main() {
                 "[Transcript of the voice call you just had with them]\n{}",
                 transcript
             );
-            let is_group = groups.iter().any(|g| g.id == chat);
-            if is_group {
-                if cards.persona(&chat) != 0 {
-                    if let Some(log) = roleplay.get_mut(&chat) {
-                        push_user_line(log, &record);
-                        log.push(memory::ChatMessage::new("assistant", "(The call ended.)"));
-                    }
-                } else if let Some(session) = sessions.stay_sessions.get_mut(&chat) {
-                    session
-                        .messages
-                        .push(memory::ChatMessage::new("user", &record));
-                    session
-                        .messages
-                        .push(memory::ChatMessage::new("assistant", "(The call ended.)"));
-                    memory::trim_history(&mut session.messages);
-                }
-                continue;
-            }
-            if cards.persona(&chat) != 0 {
-                let log = roleplay.entry(chat.clone()).or_default();
-                push_user_line(log, &record);
-                log.push(memory::ChatMessage::new("assistant", "(The call ended.)"));
-                call::note_history(&chat, "", log);
-            } else {
-                let model = &webui::chat_models(group_models.get(&chat), &config.model);
-                let session = sessions.get_or_create_dm(&chat, model);
-                session
-                    .messages
-                    .push(memory::ChatMessage::new("user", &record));
-                session
-                    .messages
-                    .push(memory::ChatMessage::new("assistant", "(The call ended.)"));
-                memory::trim_history(&mut session.messages);
-                call::note_history(&chat, "", &session.messages);
-            }
+            let log = sessions.log(&chat);
+            push_user_line(log, &record);
+            call::note_history(&chat, "", log);
         }
-
-        // What was sent after the answer that promised it (songs), so the chat knows
         for (chat, note) in agent::take_delivered() {
-            let note = memory::ChatMessage::new("assistant", &note);
-            if cards.persona(&chat) != 0 {
-                if let Some(log) = roleplay.get_mut(&chat) {
-                    log.push(note);
-                    call::note_history(&chat, "", log);
-                }
-            } else if let Some(session) = sessions.dm_sessions.get_mut(&chat) {
-                session.messages.push(note);
-                call::note_history(&chat, "", &session.messages);
-            } else if let Some(session) = sessions.stay_sessions.get_mut(&chat) {
-                session.messages.push(note);
-            }
+            let log = sessions.log(&chat);
+            log.push(memory::ChatMessage::new("assistant", &note));
+            call::note_history(&chat, "", log);
         }
 
         // The bot's own messages, so reply chains through its answers can be followed
@@ -865,7 +818,7 @@ fn main() {
                 Command::FactCheck { claim, ref quote } => {
                     let model = &webui::chat_models(group_models.get(target_id), &config.model);
                     send_typing(&config, send_id);
-                    let chain = build_reply_chain(target_id, quote, &archive, 50);
+                    let chain = build_reply_chain(target_id, quote, &archive);
                     let _ = claim;
                     println!(
                         "Fact-check requested ({} messages in the thread)",
@@ -891,8 +844,7 @@ fn main() {
                             "I'm already here. Use *@bot shut* to make me leave.",
                         );
                     } else {
-                        let model = &webui::chat_models(group_models.get(target_id), &config.model);
-                        sessions.start_stay(target_id, model);
+                        sessions.start_stay(target_id);
                         group_models.set(&stay_key(target_id), "1");
                         println!("Stay mode activated");
                         let _ = signal::send_message(send_id,
@@ -901,11 +853,9 @@ fn main() {
                     }
                 }
                 Command::Reset => {
-                    roleplay.remove(target_id);
                     pending.remove(target_id);
-                    sessions.end_dm(target_id);
-                    sessions.reset_stay_history(target_id);
-                    reset_at.insert(target_id.clone(), scheduler::now_timestamp() as i64 * 1000);
+                    sessions.reset(target_id);
+                    archive.forget(target_id);
                     println!("Conversation reset");
                     let _ = signal::send_message(
                         send_id,
@@ -916,6 +866,7 @@ fn main() {
                     if sessions.is_stay_active(target_id) {
                         pending.remove(target_id);
                         sessions.end_stay(target_id);
+                        archive.forget(target_id);
                         group_models.remove(&stay_key(target_id));
                         println!("Stay mode deactivated");
                         let _ = signal::send_message(
@@ -950,10 +901,9 @@ fn main() {
                         {
                             Ok(n) => {
                                 // A new persona starts a fresh conversation
-                                roleplay.remove(target_id);
                                 pending.remove(target_id);
-                                sessions.reset_stay_history(target_id);
-                                sessions.end_dm(target_id);
+                                sessions.reset(target_id);
+                                archive.forget(target_id);
                                 println!("Persona switched to {}", n);
                                 match n {
                                     0 => format!("Persona off. I'm plain {} again.", config.bot_name),
@@ -1003,9 +953,8 @@ fn main() {
                                     );
                                     if before == n {
                                         pending.remove(target_id);
-                                        roleplay.remove(target_id);
-                                        sessions.reset_stay_history(target_id);
-                                        sessions.end_dm(target_id);
+                                        sessions.reset(target_id);
+                                        archive.forget(target_id);
                                         reply.push_str(&format!(
                                             " It was the active persona, so I'm plain {} again.",
                                             config.bot_name
@@ -1048,15 +997,13 @@ fn main() {
             if addressed || pending.contains_key(&chat) {
                 pending.entry(chat).or_default().push(msg, addressed);
             } else if persona || stay {
-                let log = if persona {
-                    roleplay.entry(chat.clone()).or_default()
-                } else {
-                    &mut sessions.stay_sessions.get_mut(&chat).unwrap().messages
-                };
-                push_user_line(log, &archive.line(&chat, &msg));
+                let log = sessions.log(&chat);
+                let graph = archive.graph(&chat);
+                graph.append(log, &msg, false);
                 memory::compact(
                     log,
                     &webui::chat_models(group_models.get(&chat), &config.model),
+                    graph,
                 );
             }
         }
@@ -1064,6 +1011,7 @@ fn main() {
             sessions.touch_stay(chat);
         }
         for id in sessions.expire_idle_stays() {
+            archive.forget(&id);
             group_models.remove(&stay_key(&id));
             let _ = signal::send_message(
                 &id,
@@ -1074,7 +1022,7 @@ fn main() {
         // A held draft never occupies the event loop or enters delivered history.
         pending.retain(|chat, turn| {
             if turn.target().group_id.is_some() && turn.draft.is_none() {
-                turn.include_recent(chat, reset_at.get(chat).copied().unwrap_or(0), &archive);
+                turn.include_recent(chat, &archive);
             }
             let msg = turn.target();
             let group = msg.group_id.is_some();
@@ -1104,24 +1052,27 @@ fn main() {
             let known = people.get(chat).map(Vec::as_slice).unwrap_or_default();
             let persona = cards.active(chat);
             let model = webui::chat_models(group_models.get(chat), &config.model);
-            let mut one_off = Vec::new();
-            let log = if persona.is_some() {
-                roleplay.entry(chat.clone()).or_default()
-            } else if !group {
-                &mut sessions.get_or_create_dm(chat, &model).messages
-            } else if let Some(session) = sessions.stay_sessions.get_mut(chat) {
-                &mut session.messages
-            } else {
-                &mut one_off
-            };
+            let log = sessions.log(chat);
             if turn.dirty {
                 send_typing(&config, chat);
                 agent::set_requester(msg.sender_uuid.as_deref().unwrap_or(&msg.sender), user);
-                memory::compact(log, &model);
+                let graph = archive.graph(chat);
+                memory::compact(log, &model, graph);
                 let mut history = log.clone();
-                push_user_line(&mut history, &turn.prompt(chat, &archive));
-                let messages = if let Some(card) = &persona {
-                    let notes = persona_notes(card, group, known);
+                // The exact same immutable turns are committed after sending. Only
+                // the trailing focus, draft and relevant graph slice are transient.
+                for m in &turn.messages {
+                    graph.append(&mut history, m, false);
+                }
+                let mut pages = ChainPages::new(&history);
+                let mut prompt = turn.prompt(chat, &archive, &mut pages);
+                if group {
+                    prompt.push('\n');
+                    prompt.push_str(&tagging_hint(known));
+                }
+                history.push(memory::ChatMessage::new("user", &prompt));
+                let mut messages = if let Some(card) = &persona {
+                    let notes = persona_notes(card, group);
                     card.build_messages(
                         &tavern::Setting {
                             user,
@@ -1134,7 +1085,7 @@ fn main() {
                     let system = if group {
                         format!(
                             "{}\n{}",
-                            group_reply_prompt(&config.bot_name, known),
+                            group_reply_prompt(&config.bot_name),
                             ANSWER_ACTIONS_HINT
                         )
                     } else {
@@ -1143,10 +1094,26 @@ fn main() {
                     history.insert(0, memory::ChatMessage::new("system", &system));
                     history
                 };
-                let answer = match agent::complete(&model, &messages, None, chat) {
-                    Ok(text) => persona
-                        .as_ref()
-                        .map_or_else(|| text.clone(), |card| card.clean_reply(&text)),
+                messages[0].content.push_str(conversation::GRAPH_RULES);
+                let clean = |text: &str| {
+                    let reply = persona.as_ref().map(|card| card.clean_reply(text));
+                    conversation::outgoing(reply.as_deref().unwrap_or(text))
+                };
+                let answer = pages.complete(&model, &messages, chat).and_then(|text| {
+                    if let Some(reply) = clean(&text) {
+                        return Ok(reply);
+                    }
+                    // Retry without tools so completed actions cannot repeat.
+                    let mut retry = messages;
+                    retry.push(memory::ChatMessage::new(
+                        "user",
+                        "Give only your plain chat reply, without transcript formatting or metadata.",
+                    ));
+                    let text = agent::complete_plain(&model, &retry, None)?;
+                    clean(&text).ok_or_else(|| "Invalid chat reply format".to_owned())
+                });
+                turn.draft = Some(match answer {
+                    Ok(text) => text,
                     Err(e) => {
                         eprintln!("Chat reply failed: {}", e);
                         format!(
@@ -1154,8 +1121,7 @@ fn main() {
                             failure_hint(group_models.get(chat))
                         )
                     }
-                };
-                turn.draft = Some(answer);
+                });
                 turn.dirty = false;
             }
             if !ready() {
@@ -1169,15 +1135,12 @@ fn main() {
                 reply_budget.record(chat, scheduler::now_timestamp());
             }
             for m in &turn.messages {
-                push_user_line(log, &archive.line(chat, m));
+                archive.graph(chat).append(log, m, false);
             }
             for (dest, sent) in signal::take_sent() {
                 archive.insert(&dest, sent.clone());
                 if dest == *chat {
-                    log.push(memory::ChatMessage::new(
-                        "assistant",
-                        &archive.line(chat, &sent),
-                    ));
+                    archive.graph(chat).append(log, &sent, true);
                 }
             }
             call::note_history(chat, sender_label(turn.target()), log);
@@ -1403,19 +1366,15 @@ fn learn_people(known: &mut Vec<(String, String)>, msg: &signal::Message, bot_uu
 /// Tells the model how to tag people and who can be tagged.
 fn tagging_hint(known: &[(String, String)]) -> String {
     if known.is_empty() {
-        return format!(
-            "You can't tag anyone in this group yet. {}",
-            SHORT_AND_COMMANDS
-        );
+        return "No taggable members yet.".into();
     }
     let names: Vec<&str> = known.iter().map(|(n, _)| n.as_str()).collect();
     format!(
         "To tag (ping) someone, write @ followed by their name, e.g. @{}. \
          People you can tag: {}. Only those names work: @everyone and @someone don't exist, \
-         so if the person isn't listed, use their name without the @. {}",
+         so if the person isn't listed, use their name without the @.",
         names[0],
-        names.join(", "),
-        SHORT_AND_COMMANDS
+        names.join(", ")
     )
 }
 
@@ -1596,7 +1555,7 @@ fn deliver(
     true
 }
 
-fn group_reply_prompt(bot_name: &str, known: &[(String, String)]) -> String {
+fn group_reply_prompt(bot_name: &str) -> String {
     let name = if bot_name.is_empty() {
         "the bot"
     } else {
@@ -1608,8 +1567,7 @@ fn group_reply_prompt(bot_name: &str, known: &[(String, String)]) -> String {
          Reply in the language they wrote in. Use markdown sparingly. \
          Use your tools when they help: search the web for anything current, make an image when \
          someone wants a picture. {}",
-        name,
-        tagging_hint(known)
+        name, SHORT_AND_COMMANDS
     )
 }
 
@@ -1953,7 +1911,7 @@ fn drain_deferred_events(
 /// into one user turn, so turns keep alternating as chat models expect.
 fn push_user_line(log: &mut Vec<memory::ChatMessage>, line: &str) {
     match log.last_mut() {
-        Some(last) if last.role == "user" && last.content.len() < 4096 => {
+        Some(last) if last.role == "user" && last.node.is_none() && last.content.len() < 4096 => {
             last.content.push('\n');
             last.content.push_str(line);
         }
@@ -1963,14 +1921,14 @@ fn push_user_line(log: &mut Vec<memory::ChatMessage>, line: &str) {
 }
 
 /// How the chat platform works, for the character's definition.
-fn persona_notes(card: &tavern::Card, group: bool, known: &[(String, String)]) -> String {
+fn persona_notes(card: &tavern::Card, group: bool) -> String {
     let me = card.display_name();
     let place = if group {
         format!(
             "This roleplay happens in a Signal group chat with several real people; their messages \
              are prefixed with their names. Write only {}'s next message, with no name prefix. {}",
             me,
-            tagging_hint(known)
+            SHORT_AND_COMMANDS
         )
     } else {
         format!(
@@ -2142,31 +2100,17 @@ fn extract_command(text: &str, quote: &Option<signal::Quote>) -> Command {
     }
 }
 
-/// Build a reply chain by following quote.id backwards through the archive.
-/// Returns messages in chronological order (oldest first), up to max_depth.
-fn build_reply_chain(
-    chat: &str,
-    start_quote: &signal::Quote,
-    archive: &Archive,
-    max_depth: usize,
-) -> Vec<String> {
+/// Fact checks use the same unbounded, cycle-safe walk as chat.
+fn build_reply_chain(chat: &str, start_quote: &signal::Quote, archive: &Archive) -> Vec<String> {
+    let (path, missing) = archive.chain(chat, start_quote);
     let mut chain = Vec::new();
-
-    let mut next = Some(start_quote);
-    let mut seen = std::collections::HashSet::new();
-    while let Some(q) = next {
-        if chain.len() > max_depth || !seen.insert((q.id, &q.author)) {
-            break;
-        }
-        let Some(m) = archive.resolve(chat, q) else {
-            chain.push(format!("{}: {}", person_name(Some(&q.author)), q.text));
-            break;
-        };
-        chain.push(format!("{}: {}", sender_label(m), display_text(m)));
-        next = m.quote.as_ref();
+    if let Some(q) = missing {
+        chain.push(format!("{}: {}", person_name(Some(&q.author)), q.text));
     }
-    // Reverse so oldest message is first
-    chain.reverse();
+    chain.extend(
+        path.into_iter()
+            .map(|m| format!("{}: {}", sender_label(m), display_text(m))),
+    );
     chain
 }
 
@@ -3067,7 +3011,7 @@ mod tests {
             author: "Alice".to_string(),
         };
 
-        let chain = build_reply_chain("group.test", &quote, &archive, 50);
+        let chain = build_reply_chain("group.test", &quote, &archive);
         assert_eq!(chain.len(), 1);
         assert_eq!(chain[0], "Alice: Original claim");
     }
@@ -3086,7 +3030,7 @@ mod tests {
             author: "Alice".to_string(),
         };
 
-        let chain = build_reply_chain("group.test", &quote, &archive, 50);
+        let chain = build_reply_chain("group.test", &quote, &archive);
         // Only 1 entry — the quoted message from archive (no parent beyond it)
         assert_eq!(chain.len(), 1);
         assert_eq!(chain[0], "Alice: First message");
@@ -3116,19 +3060,19 @@ mod tests {
             author: "Bob".to_string(),
         };
 
-        let chain = build_reply_chain("group.test", &quote, &archive, 50);
+        let chain = build_reply_chain("group.test", &quote, &archive);
         assert_eq!(chain.len(), 2);
         assert_eq!(chain[0], "Alice: Root message"); // followed from Bob's quote
         assert_eq!(chain[1], "Bob: Reply to Alice"); // the quoted message itself
     }
 
     #[test]
-    fn test_reply_chain_respects_max_depth() {
+    fn test_reply_chain_crosses_old_depth_limit() {
         let mut archive = Archive::default();
 
-        // Build a chain of 10 messages
+        // Build a chain of 100 messages
         archive.add(make_msg("User", "Msg 1", 1000));
-        for i in 1..10 {
+        for i in 1..100 {
             let ts = 1000 + i * 1000;
             let prev_ts = ts - 1000;
             archive.add(make_reply(
@@ -3142,14 +3086,14 @@ mod tests {
         }
 
         let quote = signal::Quote {
-            id: 10000,
-            text: "Msg 11".to_string(),
+            id: 100000,
+            text: "Msg 100".to_string(),
             author: "User".to_string(),
         };
 
-        // Limit to 3
-        let chain = build_reply_chain("group.test", &quote, &archive, 3);
-        assert!(chain.len() <= 4); // quote itself + max 3 parents
+        let chain = build_reply_chain("group.test", &quote, &archive);
+        assert_eq!(chain.len(), 100);
+        assert_eq!(chain[0], "User: Msg 1");
     }
 
     #[test]
@@ -3163,7 +3107,7 @@ mod tests {
             author: "Bob".to_string(),
         };
 
-        let chain = build_reply_chain("group.test", &quote, &archive, 50);
+        let chain = build_reply_chain("group.test", &quote, &archive);
         // Should still have the quote itself
         assert_eq!(chain.len(), 1);
         assert_eq!(chain[0], "Bob: Reply to unknown");
@@ -3400,7 +3344,7 @@ mod tests {
             text: "\u{FFFC} porovnej https://auto.bazos.cz/x".into(),
             author: "+15550001111".into(),
         });
-        let t = Archive::default().line("group.test", &msg);
+        let t = graph::Graph::default().line(&msg);
         assert!(t.contains("Someone") && t.contains("@someone porovnej https://auto.bazos.cz/x"));
         assert!(!t.contains("1555"));
     }
@@ -3429,12 +3373,12 @@ mod tests {
             });
             let mut turn = Pending::default();
             turn.push(msg.clone(), true);
-            let t = turn.prompt("group.test", &archive);
+            let t = turn.prompt("group.test", &archive, &mut ChainPages::default());
             assert!(!t.contains("secret") && !t.contains("other group"), "{}", t);
             assert!(t.contains("forged"));
             let q = msg.quote.clone().unwrap();
             assert_eq!(
-                build_reply_chain("group.test", &q, &archive, 50),
+                build_reply_chain("group.test", &q, &archive),
                 vec!["x: forged"]
             );
         }
@@ -3459,7 +3403,7 @@ mod tests {
         });
         let mut turn = Pending::default();
         turn.push(msg.clone(), true);
-        let t = turn.prompt("group.test", &archive);
+        let t = turn.prompt("group.test", &archive, &mut ChainPages::default());
         assert!(t.contains("links: https://a.cz") && t.contains("The Saab is the better buy."));
     }
 

@@ -584,6 +584,9 @@ impl Voicer {
                 return;
             }
             self.send(&mut st, &sentence);
+            if st.held {
+                return;
+            }
         }
     }
 
@@ -591,6 +594,13 @@ impl Voicer {
         let sentence = match &self.persona {
             Some(card) => card.clean_reply(sentence),
             None => sentence.to_string(),
+        };
+        if sentence.trim().is_empty() {
+            return;
+        }
+        let Some(sentence) = crate::conversation::outgoing(&sentence) else {
+            st.held = true;
+            return;
         };
         let (spoken, _) = voice::speakable(&sentence, self.persona.is_some());
         if spoken.is_empty() {
@@ -1971,11 +1981,12 @@ impl Call {
         let reply = agent::complete_with(model, &messages, None, &self.chat, &hooks);
         let spoken = voicer.finish();
         let reply = reply?;
+        let reply = match persona {
+            Some(card) => card.clean_reply(&reply),
+            None => reply,
+        };
         Ok((
-            match persona {
-                Some(card) => card.clean_reply(&reply),
-                None => reply,
-            },
+            crate::conversation::outgoing(&reply).unwrap_or_default(),
             spoken,
         ))
     }

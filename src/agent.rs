@@ -1813,24 +1813,7 @@ pub struct Hooks<'a> {
     pub on_text: Option<&'a dyn Fn(&str)>,
 }
 
-/// A chat completion where the model may call tools first. `to` is the chat that receives
-/// any images. Without streaming, only the final text comes back; with streaming, all spoken
-/// rounds are joined so the caller's context includes what it already said.
-pub fn complete(
-    model: &str,
-    messages: &[ChatMessage],
-    temperature: Option<f64>,
-    to: &str,
-) -> Result<String, String> {
-    let hooks = Hooks {
-        extra_tools: Vec::new(),
-        tweak: &|_| {},
-        run: &|_, _| None,
-        on_text: None,
-    };
-    complete_with(model, messages, temperature, to, &hooks)
-}
-
+/// Keep every spoken round so call history matches what the caller heard.
 fn append_streamed_round(reply: &mut String, text: &str) {
     if !reply.is_empty() {
         reply.push('\n');
@@ -1838,7 +1821,7 @@ fn append_streamed_round(reply: &mut String, text: &str) {
     reply.push_str(text);
 }
 
-/// `complete`, with the tool loop changed by `hooks`.
+/// A chat completion with tools, extended by the channel’s `hooks`.
 pub fn complete_with(
     model: &str,
     messages: &[ChatMessage],
@@ -1861,6 +1844,12 @@ pub fn complete_with(
     };
     tools.iter_mut().for_each(|t| (hooks.tweak)(t));
     tools.extend(hooks.extra_tools.iter().cloned());
+    // Registry refresh order must not invalidate an otherwise identical prefix.
+    tools.sort_by(|a, b| {
+        a["function"]["name"]
+            .as_str()
+            .cmp(&b["function"]["name"].as_str())
+    });
     let mut convo: Vec<Value> = messages
         .iter()
         .map(|m| json!({"role": m.role, "content": m.content}))

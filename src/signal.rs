@@ -14,7 +14,7 @@ pub struct Group {
 }
 
 /// A quoted/replied-to message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Quote {
     /// Timestamp of the quoted message, which is how Signal identifies it.
     pub id: i64,
@@ -579,7 +579,7 @@ pub fn send_message_tagging(
     markdown: &str,
     people: &[(String, String)],
 ) -> Result<(), String> {
-    send_and_record(to, send_params(to, markdown, people), None)
+    send_and_record(to, send_params(to, markdown, people), None, people)
 }
 
 /// Like `send_message_tagging`, as a swipe-reply to `reply_to`, so the chain shows in Signal
@@ -604,16 +604,34 @@ pub fn send_reply_tagging(
         text: reply_to.text.clone(),
         author,
     };
-    send_and_record(to, params, Some(quote))
+    send_and_record(to, params, Some(quote), people)
 }
 
 /// Messages the bot sent since the last `take_sent`, with their chat, for the reply-chain
 /// archive (memory only).
 static SENT: Mutex<Vec<(String, Message)>> = Mutex::new(Vec::new());
 
-fn send_and_record(to: &str, params: Value, quote: Option<Quote>) -> Result<(), String> {
+fn send_and_record(
+    to: &str,
+    params: Value,
+    quote: Option<Quote>,
+    people: &[(String, String)],
+) -> Result<(), String> {
     let text = params["message"].as_str().unwrap_or("").to_string();
-    send_and_record_as(to, params, quote, text)
+    let mentions = params["mention"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let uuid = v.as_str()?.rsplit(':').next()?;
+            let (name, uuid) = people.iter().find(|(_, id)| id == uuid)?;
+            Some(Mention {
+                name: name.clone(),
+                uuid: uuid.clone(),
+            })
+        })
+        .collect();
+    send_and_record_as(to, params, quote, text, mentions)
 }
 
 /// Like `send_and_record`, archiving `text` as what the message says.
@@ -622,6 +640,7 @@ fn send_and_record_as(
     params: Value,
     quote: Option<Quote>,
     text: String,
+    mentions: Vec<Mention>,
 ) -> Result<(), String> {
     let res = call("send", params)?;
     if let Some(timestamp) = res["timestamp"].as_i64().filter(|_| !text.is_empty()) {
@@ -640,7 +659,7 @@ fn send_and_record_as(
                 mentions_bot: false,
                 quote,
                 sender_uuid: Some(uuid.clone()),
-                mentions: Vec::new(),
+                mentions,
                 attachments: Vec::new(),
                 reactions: Vec::new(),
                 voice_note: false,
@@ -701,7 +720,12 @@ pub fn send_files(
         .collect();
     let mut params = send_params(to, caption, &[]);
     params["attachments"] = json!(attachments);
-    call("send", params).map(|_| ())
+    let text = if caption.is_empty() {
+        "[attachment]"
+    } else {
+        caption
+    };
+    send_and_record_as(to, params, None, text.to_owned(), Vec::new())
 }
 
 /// A voice message (AAC), as a swipe-reply to `reply_to` when given. `spoken` is what it
@@ -730,7 +754,13 @@ pub fn send_voice_note(
             author,
         }
     });
-    send_and_record_as(to, params, quote, format!("[voice message] {}", spoken))
+    send_and_record_as(
+        to,
+        params,
+        quote,
+        format!("[voice message] {}", spoken),
+        Vec::new(),
+    )
 }
 
 /// End a Signal call.

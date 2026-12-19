@@ -33,6 +33,7 @@ pub fn completion_body(model: &str, messages: &[ChatMessage], temperature: Optio
         .map(|m| ChatMessage {
             role: m.role.clone(),
             content: redact_phone_numbers(&m.content).into_owned(),
+            node: None,
         })
         .collect();
     let mut body = serde_json::json!({

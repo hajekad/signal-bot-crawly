@@ -37,9 +37,14 @@ through open standards:
   when tagged, addressed by name, or answered in a reply to its own message. It leaves on `shut`
   or after six quiet minutes. After three replies in a minute it holds the next group answer
   and incorporates new messages while waiting.
-- **Replies follow Signal quotes** by chat, author and timestamp. Crawly looks up the original
-  branch in memory even after summarizing a long chat. If an original is unavailable (for
-  example after a restart), it uses the text Signal included in the quote.
+- **Replies follow a message graph** keyed by chat, author and timestamp. Crawly follows each
+  quote back to its oldest known ancestor and distinguishes sibling branches from mentions.
+  Nearest context uses shortest paths with cost `1 / strength` per hop. A quote contributes
+  3, a correction or contradiction 2, continuation 1.5, topic overlap up to 1, and a matching
+  mention adds 0.5. Inferred links never set reply targets. Compaction also extracts topic
+  aliases and typed links; the model can page through the exact branch records in memory.
+  Stable tools and transcript precede the changing graph and draft for prompt-cache reuse. If an
+  original is unavailable (for example after a restart), only Signal's embedded quote remains.
 - **Chat replies wait for typing indicators** from everyone in the chat to clear, plus ten
   seconds. Messages arriving before delivery update one private draft.
 - **It uses tools on its own.** Ask "what's on at the cinema tonight", "draw us as pirates" or

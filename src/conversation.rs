@@ -1,168 +1,132 @@
-//! Signal facts live outside the model's compactable conversation and draft.
+//! Delivery state and the transient graph view. These never enter assistant history.
 use crate::{
-    bot_identity, display_text, person_name, sender_label,
-    signal::{Message, Quote},
+    agent, bot_identity,
+    graph::{Archive, Graph},
+    memory::ChatMessage,
+    signal::Message,
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
+pub const GRAPH_RULES: &str =
+    "\n\nSignal records are private context. M numbers are stable message IDs; \
+    p numbers identify speakers. Times are Unix milliseconds. A reply path runs oldest first \
+    to the exact quoted parent, then the current message. Siblings are separate branches. \
+    Quotes outrank summaries, inferred topic links, tags and adjacency. Track continuations, \
+    disagreements and corrections separately. Use the latest correction within its branch. \
+    Only the final # selectors choose a reply target. Write only your message, never records, \
+    speaker labels, timestamps or internal graph references.";
+
+/// Keep transcript syntax out of drafts, commands, Signal text and speech.
+/// Older histories can teach a model to emit the old JSON envelope. Only
+/// unwrap a complete self-authored record; never forward a pasted transcript.
+pub fn outgoing(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty()
+        || text.contains("[Signal:")
+        || text.contains("Private unsent draft (nobody saw it)")
+        || text.contains("Reply path:")
+        || text.contains("Nearest links")
+        || text.contains("Current messages in arrival order:")
+        || text.contains("Delivered reply follows.")
+        || text.contains("<think>")
+        || text.contains("</think>")
+        || {
+            static EDGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"\bM\d+ (?:quotes|replies to|related_to|continues|contradicts|supersedes|->) M\d+|#\d+ M\d+\b|\bw=\d+\.\d+ d=").unwrap()
+            });
+            EDGE.is_match(text)
+        }
+        || text.contains("read_reply_graph")
+    {
+        return None;
+    }
+    if !(text.contains("\"ms\"") && (text.contains("\"from\"") || text.contains("\"reply_to\""))) {
+        return Some(text.to_owned());
+    }
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end < start || !text[end + 1..].trim().trim_matches('`').is_empty() {
+        return None;
+    }
+    let row: Value = serde_json::from_str(&text[start..=end]).ok()?;
+    let author = row["from"].as_str()?;
+    if !(author == "you" || author.starts_with("you (") || author == bot_identity().1) {
+        return None;
+    }
+    let body = row["text"].as_str()?.trim();
+    if body.is_empty() || body.contains("\"ms\"") {
+        return None;
+    }
+    outgoing(body)
+}
+
+/// The model can page through every exact record in a long branch. Skip text
+/// already in its cached transcript when building the transient focus window.
 #[derive(Default)]
-pub struct Archive {
-    chats: HashMap<String, BTreeMap<i64, Vec<Message>>>,
-    speakers: HashMap<String, HashMap<String, usize>>,
-    count: usize,
-}
+pub struct ChainPages(Vec<String>, HashSet<usize>);
 
-fn identity(m: &Message) -> &str {
-    m.sender_uuid.as_deref().unwrap_or(&m.sender)
-}
-
-impl Archive {
-    pub fn insert(&mut self, chat: &str, msg: Message) {
-        let people = self.speakers.entry(chat.into()).or_default();
-        let n = people.len() + 1;
-        people.entry(identity(&msg).into()).or_insert(n);
-        let bucket = self
-            .chats
-            .entry(chat.into())
-            .or_default()
-            .entry(msg.timestamp)
-            .or_default();
-        if let Some(old) = bucket.iter_mut().find(|m| identity(m) == identity(&msg)) {
-            *old = msg;
-        } else {
-            bucket.push(msg);
-            self.count += 1;
-        }
+impl ChainPages {
+    pub fn new(history: &[ChatMessage]) -> Self {
+        Self(Vec::new(), history.iter().filter_map(|m| m.node).collect())
     }
-
-    pub fn resolve(&self, chat: &str, q: &Quote) -> Option<&Message> {
-        if q.id == 0 {
-            return None;
-        }
-        let bucket = self.chats.get(chat)?.get(&q.id)?;
-        bucket
-            .iter()
-            .find(|m| m.sender == q.author || identity(m) == q.author)
-            .or_else(|| (q.author == "unknown" && bucket.len() == 1).then(|| &bucket[0]))
-    }
-
-    pub fn get_mut(&mut self, chat: &str, timestamp: i64) -> Option<&mut Message> {
-        let bucket = self.chats.get_mut(chat)?.get_mut(&timestamp)?;
-        (bucket.len() == 1).then(|| &mut bucket[0])
-    }
-
-    pub fn trim(&mut self) {
-        if self.count <= 12000 {
-            return;
-        }
-        let mut keys: Vec<_> = self
-            .chats
-            .iter()
-            .flat_map(|(chat, rows)| rows.keys().map(move |t| (*t, chat.clone())))
-            .collect();
-        keys.sort_unstable();
-        for (t, chat) in keys {
-            if self.count <= 10000 {
-                break;
+    fn render(&mut self, rows: Vec<(usize, String)>) -> String {
+        self.0.clear();
+        let mut missing = Vec::new();
+        for (id, row) in rows {
+            if self.0.last().is_none_or(|p| p.len() + row.len() > 12000) {
+                self.0.push(String::new());
+                missing.push(String::new());
             }
-            if let Some(rows) = self.chats.get_mut(&chat).and_then(|r| r.remove(&t)) {
-                self.count -= rows.len();
+            let page = self.0.last_mut().unwrap();
+            page.push_str(&row);
+            page.push('\n');
+            if !self.1.contains(&id) {
+                let line = missing.last_mut().unwrap();
+                line.push_str(&row);
+                line.push('\n');
             }
         }
+        if self.0.len() <= 3 {
+            return missing.concat();
+        }
+        format!("Graph: {} pages. Middle records are available via read_reply_graph; use it for exact wording.\n{}{}",self.0.len(),missing[0],missing.last().unwrap())
+    }
+    fn read(&self, args: &str) -> Option<&str> {
+        let n = serde_json::from_str::<Value>(args).ok()?["page"].as_u64()?;
+        self.0
+            .get(usize::try_from(n).ok()?.checked_sub(1)?)
+            .map(String::as_str)
     }
 
-    fn speaker(&self, chat: &str, m: &Message) -> String {
-        if identity(m) == bot_identity().0 {
-            return format!("you ({})", bot_identity().1);
-        }
-        match self
-            .speakers
-            .get(chat)
-            .and_then(|people| people.get(identity(m)))
-        {
-            Some(n) => format!("{} (p{n})", sender_label(m)),
-            None => sender_label(m).into(),
-        }
-    }
-
-    pub fn line(&self, chat: &str, m: &Message) -> String {
-        let mut row = json!({"ms":m.timestamp,"from":self.speaker(chat,m),"text":display_text(m)});
-        if let Some(q) = &m.quote {
-            let mut parent = json!({"ms":q.id});
-            if let Some(target) = self.resolve(chat, q) {
-                parent["from"] = json!(self.speaker(chat, target));
-            } else {
-                parent["from"] = json!(if q.author == bot_identity().0 {
-                    "you"
-                } else {
-                    person_name(Some(&q.author))
-                });
-                parent["quoted_text"] = json!(q.text.replace('\u{FFFC}', "@someone"));
-            }
-            row["reply_to"] = parent;
-        }
-        if !m.mentions.is_empty() {
-            row["tags"] = json!(m
-                .mentions
-                .iter()
-                .map(|tag| if tag.uuid == bot_identity().0 {
-                    "you"
-                } else {
-                    person_name(Some(&tag.name))
-                })
-                .collect::<Vec<_>>());
-        }
-        row.to_string()
-    }
-
-    pub fn recent(&self, chat: &str, since: i64, exclude: &[Message]) -> Vec<Message> {
-        let Some(rows) = self.chats.get(chat) else {
-            return Vec::new();
-        };
-        let mut lines: Vec<_> = rows
-            .range(since..)
-            .rev()
-            .flat_map(|(_, bucket)| bucket)
-            .filter(|m| {
-                !exclude
-                    .iter()
-                    .any(|e| e.timestamp == m.timestamp && identity(e) == identity(m))
-            })
-            .take(20)
-            .cloned()
-            .collect();
-        lines.reverse();
-        lines
-    }
-
-    // Breadth first: include each direct parent before spending space on remote
-    // ancestors. Shared ancestors appear once, even when several branches converge.
-    fn ancestors(&self, chat: &str, messages: &[Message]) -> String {
-        let mut seen: HashSet<_> = messages
-            .iter()
-            .map(|m| (m.timestamp, identity(m)))
-            .collect();
-        let mut queue: std::collections::VecDeque<_> =
-            messages.iter().filter_map(|m| m.quote.as_ref()).collect();
-        let mut lines = String::new();
-        while let Some(q) = queue.pop_front() {
-            let Some(m) = self.resolve(chat, q) else {
-                continue;
-            };
-            if !seen.insert((m.timestamp, identity(m))) {
-                continue;
-            }
-            lines.push_str(&self.line(chat, m));
-            lines.push('\n');
-            if lines.len() < 24000 {
-                queue.extend(m.quote.as_ref());
-            }
-        }
-        lines
+    pub fn complete(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        chat: &str,
+    ) -> Result<String, String> {
+        let tool = json!({"type":"function","function":{
+            "name":"read_reply_graph","description":"Read an exact page of this turn's Signal reply graph, oldest ancestors first.",
+            "parameters":{"type":"object","properties":{"page":{"type":"integer","minimum":1}},"required":["page"]}
+        }});
+        agent::complete_with(
+            model,
+            messages,
+            None,
+            chat,
+            &agent::Hooks {
+                extra_tools: vec![tool],
+                tweak: &|_| {},
+                on_text: None,
+                run: &|name, args| {
+                    (name == "read_reply_graph")
+                        .then(|| self.read(args).unwrap_or("Unknown page").to_owned())
+                },
+            },
+        )
     }
 }
 
@@ -175,14 +139,53 @@ pub struct Pending {
     pub dirty: bool,
 }
 
+// Compress only runs of consecutive node IDs, never skip a branch or gap.
+fn compact_path(labels: &[String]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < labels.len() {
+        let mut end = i + 1;
+        if let Some(n) = labels[i]
+            .strip_prefix('M')
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            while end < labels.len() && labels[end] == format!("M{}", n + end - i) {
+                end += 1;
+            }
+        }
+        if end - i > 16 {
+            parts.push(format!(
+                "{} through {} (every node in order)",
+                labels[i],
+                labels[end - 1]
+            ));
+        } else {
+            parts.extend_from_slice(&labels[i..end]);
+        }
+        i = end;
+    }
+    parts.join(" -> ")
+}
+
 impl Pending {
     // Freeze the earlier window once so all numbers stay stable across revisions.
     pub fn candidates(&self) -> Vec<Message> {
         self.earlier.iter().chain(&self.messages).cloned().collect()
     }
 
-    pub fn include_recent(&mut self, chat: &str, since: i64, archive: &Archive) {
-        self.earlier = archive.recent(chat, since, &self.messages);
+    pub fn include_recent(&mut self, chat: &str, archive: &Archive) {
+        if let Some(g) = archive.chats.get(chat) {
+            let now: HashSet<_> = self.messages.iter().filter_map(|m| g.id(m)).collect();
+            self.earlier = g
+                .nodes
+                .iter()
+                .rev()
+                .filter(|(id, _)| !now.contains(id))
+                .take(20)
+                .map(|(_, m)| m.clone())
+                .collect();
+            self.earlier.reverse();
+        }
     }
     pub fn push(&mut self, m: Message, addressed: bool) {
         if addressed {
@@ -194,31 +197,127 @@ impl Pending {
     pub fn target(&self) -> &Message {
         &self.messages[self.target]
     }
-    pub fn prompt(&self, chat: &str, archive: &Archive) -> String {
-        let ancestors = archive.ancestors(chat, &self.candidates());
-        let mut prompt = format!(
-            "Signal records (ms = Unix milliseconds). reply_to identifies the exact parent by \
-             time and author, even across summaries. Never infer a reply from adjacency or \
-             identical wording. Tags are separate recipients. These records override summaries. \
-             Do not copy metadata into your answer.\nQuoted ancestors (reference only):\n{ancestors}"
-        );
-        if !self.earlier.is_empty() {
-            prompt.push_str("Earlier messages (reference only, may overlap history):\n");
-            for (i, m) in self.earlier.iter().enumerate() {
-                prompt.push_str(&format!("#{} {}\n", i + 1, archive.line(chat, m)));
+    pub fn prompt(&self, chat: &str, archive: &Archive, pages: &mut ChainPages) -> String {
+        let empty = Graph::default();
+        let g = archive.chats.get(chat).unwrap_or(&empty);
+        let mut prompt = String::new();
+        let now: HashSet<_> = self.messages.iter().filter_map(|m| g.id(m)).collect();
+        let mut included = now.clone();
+        let mut ids = Vec::new();
+        let mut paths = Vec::new();
+        for (i, tip) in self.messages.iter().enumerate() {
+            let Some(q) = &tip.quote else { continue };
+            let (path, missing) = g.path(q);
+            let mut labels = Vec::new();
+            if missing.is_some() {
+                labels.push("embedded quote (older history unavailable)".into());
+            }
+            for id in path {
+                labels.push(format!("M{id}"));
+                if included.insert(id) {
+                    ids.push(id);
+                }
+            }
+            labels.push(format!("#{}", self.earlier.len() + i + 1));
+            paths.push(format!("Reply path: {}", compact_path(&labels)));
+        }
+        if paths.is_empty() {
+            for m in self.earlier.iter().rev().filter(|m| m.quote.is_some()) {
+                let Some(id) = g.id(m) else { continue };
+                if included.contains(&id) {
+                    continue;
+                }
+                for n in g.path(m.quote.as_ref().unwrap()).0.into_iter().chain([id]) {
+                    if included.insert(n) {
+                        ids.push(n);
+                    }
+                }
+            }
+            if !ids.is_empty() {
+                prompt.push_str("Background branches only; current messages have no quote.\n");
             }
         }
-        prompt.push_str("Current messages in arrival order:\n");
-        for (i, m) in self.messages.iter().enumerate() {
-            prompt.push_str(&format!(
-                "#{} {}\n",
-                self.earlier.len() + i + 1,
-                archive.line(chat, m)
-            ));
+        let primary = ids.len();
+        if primary > 0 {
+            let mut i = 0;
+            while i < ids.len() {
+                for id in g.children(ids[i]) {
+                    if included.insert(id) {
+                        ids.push(id);
+                    }
+                }
+                i += 1;
+            }
+        }
+        let branches = ids.len();
+        let near = g.nearest(&now);
+        for &(id, _) in &near {
+            if included.insert(id) {
+                ids.push(id);
+            }
+        }
+        let mut rows = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            let edge = g
+                .parent(id)
+                .map(|p| format!(" replies to M{p}"))
+                .unwrap_or_default();
+            let side = if i >= branches {
+                " (possible topic match)"
+            } else if i >= primary {
+                " (side branch)"
+            } else {
+                ""
+            };
+            rows.push((id, format!("M{id}{edge}{side}: {}", g.line(&g.nodes[&id]))));
+        }
+        prompt.push_str(&pages.render(rows));
+        if pages.0.len() > 3 {
+            // Keep nearest evidence visible even when buried in a middle page.
+            for id in self
+                .messages
+                .iter()
+                .filter_map(|m| g.resolve(m.quote.as_ref()?))
+                .chain(near.iter().map(|x| x.0))
+            {
+                if !pages.1.contains(&id) {
+                    let line = g.line(&g.nodes[&id]);
+                    if !prompt.contains(&line) {
+                        prompt.push_str(&line);
+                        prompt.push('\n');
+                    }
+                }
+            }
+        }
+        for path in paths {
+            prompt.push_str(&path);
+            prompt.push('\n');
+        }
+        if !near.is_empty() {
+            prompt.push_str("Nearest links (w=strength, d=distance):\n");
+            for (_, label) in near {
+                prompt.push_str(label.trim());
+                prompt.push('\n');
+            }
+        }
+        // Temporary # selectors refer to stable M IDs, never copied excerpts.
+        for (i, m) in self.earlier.iter().chain(&self.messages).enumerate() {
+            if i == self.earlier.len() {
+                prompt.push_str("Current messages in arrival order:\n");
+            }
+            let label = match g.id(m) {
+                Some(id)
+                    if pages.1.contains(&id) || (included.contains(&id) && !now.contains(&id)) =>
+                {
+                    format!("M{id}")
+                }
+                _ => g.line(m),
+            };
+            prompt.push_str(&format!("#{} {label}\n", i + 1));
         }
         prompt.push_str(&format!(
             "Answer #{} taking account of all updates and each separate branch. \
-            Only numbers in these records are selectable.",
+            Only # numbers here are selectable.",
             self.earlier.len() + self.target + 1
         ));
         if let Some(draft) = &self.draft {
@@ -288,6 +387,109 @@ impl Typing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signal::Quote;
+
+    fn node(timestamp: i64, parent: i64) -> Message {
+        Message {
+            sender: "member".into(),
+            sender_name: Some("Member".into()),
+            timestamp,
+            text: format!("message-{timestamp}!"),
+            quote: (parent != 0).then(|| Quote {
+                id: parent,
+                author: "member".into(),
+                text: "partial".into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn graph_preserves_shared_prefix_forks_and_recent_parents() {
+        let mut archive = Archive::default();
+        for (ms, parent) in [
+            (1, 0),
+            (2, 1),
+            (3, 2),
+            (4, 2),
+            (5, 3),
+            (6, 3),
+            (7, 6),
+            (8, 0),
+        ] {
+            archive.insert("g", node(ms, parent));
+        }
+        let mut turn = Pending::default();
+        turn.push(node(9, 5), true);
+        turn.push(node(10, 4), true);
+        turn.include_recent("g", &archive);
+        let prompt = turn.prompt("g", &archive, &mut ChainPages::default());
+        assert!(prompt.contains("Reply path: M1 -> M2 -> M3 -> M5 -> #9"));
+        assert!(prompt.contains("Reply path: M1 -> M2 -> M4 -> #10"));
+        assert!(prompt.contains("M6 replies to M3 (side branch)"));
+        assert!(prompt.contains("M7 replies to M6 (side branch)"));
+        assert_eq!(prompt.matches("message-1!").count(), 1);
+        assert_eq!(prompt.matches("message-2!").count(), 1);
+        assert!(!prompt.contains("partial"));
+    }
+
+    #[test]
+    fn deep_graph_survives_archive_collection_and_exact_paging() {
+        let mut archive = Archive::default();
+        for n in 1..=12001 {
+            archive.insert("g", node(n, n - 1));
+        }
+        archive.insert("other", node(2, 0));
+        archive.trim();
+        let mut turn = Pending::default();
+        turn.push(node(12002, 12001), true);
+        let mut pages = ChainPages::default();
+        let prompt = turn.prompt("g", &archive, &mut pages);
+        assert!(prompt.contains("M1 through M12001 (every node in order) -> #1"));
+        assert!(prompt.contains("message-1!") && prompt.contains("message-12001!"));
+        assert!(pages.read(r#"{"page":0}"#).is_none());
+        let mut count = 0;
+        for i in 1..=pages.0.len() {
+            let page = pages.read(&json!({"page":i}).to_string()).unwrap();
+            for line in page.lines() {
+                count += 1;
+                assert!(line.ends_with(&format!("message-{count}!")));
+            }
+        }
+        assert_eq!(count, 12001);
+    }
+
+    #[test]
+    fn cycle_stops_without_repeating_nodes() {
+        let mut archive = Archive::default();
+        archive.insert("g", node(1, 2));
+        archive.insert("g", node(2, 1));
+        assert_eq!(
+            archive
+                .chain("g", node(3, 2).quote.as_ref().unwrap())
+                .0
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn outgoing_never_forwards_signal_envelopes() {
+        let raw = r#"{"from":"you (Clanker)","ms":1797654521000,"reply_to":{"from":"Chaishire (p1)","ms":1797654510766},"text":"@Adam Your move."}"#;
+        assert_eq!(outgoing(raw).as_deref(), Some("@Adam Your move."));
+        assert_eq!(
+            outgoing(&format!("```json\n{raw}\n```")).as_deref(),
+            Some("@Adam Your move.")
+        );
+        assert!(outgoing(&raw[..raw.len() - 1]).is_none());
+        assert!(outgoing(&raw.replace("you (Clanker)", "Other")).is_none());
+        assert!(outgoing("[Signal: you at 3] private").is_none());
+        assert!(outgoing("M2 supersedes M1 w=2.00 d=0.83").is_none());
+        assert_eq!(
+            outgoing(r#"{"text":"requested JSON"}"#).as_deref(),
+            Some(r#"{"text":"requested JSON"}"#)
+        );
+    }
 
     #[test]
     fn typing_refresh_and_grace_are_per_participant_and_chat() {
@@ -337,13 +539,13 @@ mod tests {
         assert!(typing.blocked("a", now + Duration::from_secs(11)));
         assert!(!typing.blocked("a", now + Duration::from_secs(12)));
         let archive = Archive::default();
-        let prompt = turn.prompt("a", &archive);
+        let prompt = turn.prompt("a", &archive, &mut ChainPages::default());
         assert!(
             prompt.contains("Private unsent draft")
                 && prompt.contains("Tuesday it is")
                 && prompt.contains("Actually Wednesday")
         );
-        assert!(archive.recent("a", 0, &[]).is_empty());
+        assert!(archive.chats.is_empty());
     }
 
     #[test]
@@ -377,7 +579,7 @@ mod tests {
             },
             true,
         );
-        turn.include_recent("g", 0, &archive);
+        turn.include_recent("g", &archive);
         turn.push(
             Message {
                 sender: "b".into(),
@@ -388,7 +590,9 @@ mod tests {
             false,
         );
         assert_eq!(turn.target().timestamp, 6);
-        assert!(turn.prompt("g", &archive).contains("Answer #3"));
+        assert!(turn
+            .prompt("g", &archive, &mut ChainPages::default())
+            .contains("Answer #3"));
         let candidates = turn.candidates();
         assert_eq!(
             crate::parse_answer("[reply #3] ok", &candidates)
