@@ -32,8 +32,9 @@ through open standards:
 ### Conversation
 
 - **In a DM** every allowed sender can talk to the bot without a mention.
-- **In a group** it answers when tagged. With `stay` it reads along for context but only speaks
-  when tagged, addressed by name, or answered in a reply to its own message. It leaves on `shut`
+- **In a group** it answers tags and replies to its own messages even without `stay`.
+  With `stay` it also answers ordinary conversation once per burst, after four seconds
+  of quiet. Addressing it by name during `stay` skips that wait. It leaves on `shut`
   or after six quiet minutes. After three replies in a minute it holds the next group answer
   and incorporates new messages while waiting.
 - **Replies follow a message graph** keyed by chat, author and timestamp. Crawly follows each
@@ -197,7 +198,7 @@ Everything above also works by just asking. These are shortcuts. In groups, tag 
 | `imagine <prompt>` | An image from exactly this prompt |
 | `models` / `use <model>` | List models / switch this chat's model |
 | `voices` / `voice <name>` | List voices / pick one for this chat or persona (`voice auto` lets the persona choose) |
-| `stay` / `shut` | Start / stop listening for direct addresses by name. Neither changes retention. |
+| `stay` / `shut` | Join / leave ordinary group conversation. Neither changes retention. |
 | `forget` | Clear the working context and hide earlier messages. Explicit replies can restore the quoted ancestry, not siblings (also `reset`, `/reset`, `new chat`). |
 | Reply + `is this true?` | Fact-check the replied-to thread |
 | `list characters` | This chat's character cards, numbered (0 = no persona) |

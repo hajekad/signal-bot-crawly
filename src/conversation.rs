@@ -163,6 +163,8 @@ pub struct Pending {
     pub messages: Vec<Message>,
     earlier: Vec<Message>,
     target: usize,
+    /// Only unaddressed stay bursts wait for a gap in incoming traffic.
+    quiet_until: Option<i64>,
     pub draft: Option<String>,
     pub dirty: bool,
 }
@@ -216,11 +218,22 @@ impl Pending {
         }
     }
     pub fn push(&mut self, m: Message, addressed: bool) {
+        self.push_at(m, addressed, crate::retention::now());
+    }
+    fn push_at(&mut self, m: Message, addressed: bool, now: i64) {
         if addressed {
-            self.target = self.messages.len()
+            self.target = self.messages.len();
+            self.quiet_until = None;
+        } else if self.messages.is_empty() || self.quiet_until.is_some() {
+            // A direct question keeps its target even if other people add context.
+            self.target = self.messages.len();
+            self.quiet_until = Some(now + 4_000);
         }
         self.messages.push(m);
         self.dirty = true;
+    }
+    pub fn waiting_for_quiet(&self, now: i64) -> bool {
+        self.quiet_until.is_some_and(|until| now < until)
     }
     pub fn refresh(&mut self, g: &Graph) -> bool {
         let Some(target) = g.id(self.target()) else {
@@ -522,6 +535,27 @@ mod tests {
             outgoing(r#"{"text":"requested JSON"}"#).as_deref(),
             Some(r#"{"text":"requested JSON"}"#)
         );
+    }
+
+    #[test]
+    fn stay_waits_for_a_gap_and_prioritizes_direct_questions() {
+        let mut turn = Pending::default();
+        let message = |timestamp| Message {
+            timestamp,
+            group_id: Some("g".into()),
+            ..Default::default()
+        };
+        turn.push_at(message(1), false, 0);
+        assert!(turn.waiting_for_quiet(3999));
+        assert!(!turn.waiting_for_quiet(4000));
+        turn.push_at(message(2), false, 3000);
+        assert!(turn.waiting_for_quiet(6999));
+        assert!(!turn.waiting_for_quiet(7000));
+        assert_eq!(turn.target().timestamp, 2);
+        turn.push_at(message(3), true, 5000);
+        turn.push_at(message(4), false, 5100);
+        assert!(!turn.waiting_for_quiet(5100));
+        assert_eq!(turn.target().timestamp, 3);
     }
 
     #[test]

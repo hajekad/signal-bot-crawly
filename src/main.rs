@@ -1081,11 +1081,11 @@ fn main() {
                 || msg.mentions_bot
                 || (stay
                     && called_by_name(&msg.text, &config.bot_name, cards.active(&chat).as_ref()));
-            if addressed || pending.contains_key(&chat) {
+            if addressed || stay || pending.contains_key(&chat) {
                 let mut turn: Pending = pending.remove(&chat).map(|p| p.read()).unwrap_or_default();
                 turn.push(msg, addressed);
                 pending.insert(chat, crypto::Private::new(&turn));
-            } else if persona || stay {
+            } else if persona {
                 let mut log = call::history(&chat).1;
                 let graph = archive.graph(&chat);
                 graph.append(&mut log, &msg, false);
@@ -1112,6 +1112,7 @@ fn main() {
         pending.retain(|chat, sealed| {
             let mut active: Pending = sealed.read();
             let turn = &mut active;
+            if turn.waiting_for_quiet(retention::now()) { return true; }
             let deadline = archive.graph(chat).deadline();
             if deadline <= retention::now() { return true; }
             if turn.target().group_id.is_some() && turn.draft.is_none() {
