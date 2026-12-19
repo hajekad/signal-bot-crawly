@@ -327,8 +327,9 @@ fn project_mesh(mesh: Mesh, total: usize) -> Cloud {
     // Dormant counts sit outside the simulation. No hidden node can influence
     // either solve, or disclose its old links through its position.
     for i in 0..mesh.faded {
-        let a = TAU * i as f32 / mesh.faded as f32;
-        let p = [a.cos(), a.sin(), 0.];
+        let a = 2.399_963 * i as f32 + TAU * mesh.hue;
+        let r = ((i as f32 + 0.5) / mesh.faded as f32).sqrt();
+        let p = [r * a.cos(), r * a.sin(), -0.5];
         positions.push(p);
         structural.push(p);
     }
@@ -411,8 +412,23 @@ fn layout(meshes: Vec<Mesh>) -> Vec<Cloud> {
         let [x, y, r] = cloud.center;
         extent = extent.max(x.hypot(y) + r);
     }
+    let dominant = clouds.first().map_or(0., |c| c.total as f32 / total as f32);
+    let tuck = if clouds.len() > 1 {
+        ((dominant - 0.65) * 4.).clamp(0., 1.)
+    } else {
+        0.
+    };
     for cloud in &mut clouds {
         cloud.center = cloud.center.map(|v| v / extent);
+        // Bring small satellites nearer the main cloud in a dominant-chat view.
+        if tuck > 0. {
+            let [x, y, r] = cloud.center;
+            cloud.center = mix(
+                cloud.center,
+                [x * 0.73, y * 0.73, r * (r * 2.7).clamp(0.7, 1.22)],
+                tuck,
+            );
+        }
     }
     clouds
 }
@@ -550,172 +566,247 @@ fn contours(clouds: &[Cloud]) -> Vec<Ribbon> {
     result
 }
 
-// One projected mark per message. Resolve overlaps in screen space only;
-// neither the force simulation nor the viewer inherits the icon's spacing.
-struct Dot {
-    x: f32,
-    y: f32,
-    r: f32,
-    ink: Point,
-}
-fn dots(cloud: &Cloud) -> Vec<Dot> {
-    let [ox, oy, size] = cloud.center;
-    let size = size * (size * 1.6).clamp(0.58, 1.);
-    let extent = cloud
-        .nodes
-        .iter()
-        .map(|p| p[0].hypot(p[1]))
-        .fold(0.01f32, f32::max);
-    let unit = (size * 0.31 / (cloud.total as f32).sqrt()).min(0.062);
-    let mut dots: Vec<_> = cloud
-        .nodes
-        .iter()
-        .zip(&cloud.paint)
-        .map(|(&[x, y, z, m], &ink)| {
-            let r = unit * (0.62 + 0.23 * m.abs().min(5.)) * (1. + 0.26 * z);
-            let ink = if m > 0. && ink[2] > ink[0] {
-                mix(ink, [144., 107., 255.], 0.46 * (1. - ink[0] / 255.))
-            } else {
-                ink
-            };
-            Dot {
-                x: ox + size * x / extent,
-                y: oy + size * y / extent,
-                r,
-                ink: ink.map(|v| v * (0.99 + 0.12 * z)),
+mod glass {
+    use super::*;
+    // Depth-composited graph junctions. Each blade is a single curved sheet, sampled
+    // across its short axis. Resolve the transparent fragments one scan band at a time.
+    pub(super) struct Sheet {
+        p: Point,
+        axis: Point,
+        width: f32,
+        bend: f32,
+        phase: f32,
+        dye: Point,
+        alpha: f32,
+        link: bool,
+    }
+
+    pub(super) fn geometry(clouds: &[Cloud]) -> (Vec<Sheet>, f32) {
+        let n = clouds.iter().map(|c| c.nodes.len()).sum::<usize>().max(1) as f32;
+        let mut sheets = Vec::new();
+        let mut extent = 0.01f32;
+        for cloud in clouds {
+            let [cx, cy, r] = cloud.center;
+            // Match the viewer's initial camera. Depth comes from the same
+            // rotation as the screen coordinates, not the order of the records.
+            let mut angles = Vec::new();
+            let points: Vec<Point> = cloud
+                .nodes
+                .iter()
+                .map(|&[x, y, z, _]| {
+                    let (s, c) = 0.38f32.sin_cos();
+                    let (v, u) = 0.54f32.sin_cos();
+                    let b = c * z - s * x;
+                    let depth = b * u + y * v;
+                    let q = r / (1. - 0.28 * depth);
+                    let (dx, dy) = ((c * x + s * z) * q, (y * u - b * v) * q);
+                    angles.push(dy.atan2(dx) + 1.2);
+                    [cx + dx, cy + dy, depth]
+                })
+                .collect();
+            // Weighted edge orientation tensor, regularized by the spiral tangent.
+            let mut tensor = vec![[0f32; 3]; points.len()];
+            let link_alpha = (9. * n.sqrt() / cloud.edges.len().max(1) as f32).clamp(0.035, 0.26);
+            for &(i, j, w) in &cloud.edges {
+                let (a, b) = (points[i], points[j]);
+                let axis: Point = std::array::from_fn(|k| (b[k] - a[k]) * 0.5);
+                let [x, y, _] = axis;
+                let norm = x * x + y * y;
+                if norm < 1e-10 {
+                    continue;
+                }
+                for h in [i, j] {
+                    tensor[h][0] += w * (x * x - y * y) / norm;
+                    tensor[h][1] += w * 2. * x * y / norm;
+                    tensor[h][2] += w;
+                }
+                sheets.push(Sheet {
+                    p: mix(a, b, 0.5),
+                    axis,
+                    width: 0.,
+                    bend: 0.,
+                    phase: 0.,
+                    dye: [204., 180., 250.],
+                    alpha: link_alpha * (1. + w.min(2.) * 0.3),
+                    link: true,
+                });
             }
-        })
-        .collect();
-    // Only the icon needs a gutter. Use local buckets for dense graphs.
-    let cell = unit * 6.;
-    let mut grid = std::collections::HashMap::<(i32, i32), Vec<usize>>::new();
-    for _ in 0..12 {
-        grid.clear();
-        let mut moved = false;
-        for i in 0..dots.len() {
-            let (prev, rest) = dots.split_at_mut(i);
-            let a = &mut rest[0];
-            let (x, y) = ((a.x / cell).floor() as i32, (a.y / cell).floor() as i32);
-            for u in x - 1..=x + 1 {
-                for v in y - 1..=y + 1 {
-                    for &j in grid.get(&(u, v)).into_iter().flatten() {
-                        let b = &mut prev[j];
-                        let dx = a.x - b.x;
-                        let dy = a.y - b.y;
-                        let d = dx.hypot(dy);
-                        let gap = 1.38 * (a.r + b.r) - d;
-                        if gap > 0.00001 {
-                            let (sx, sy) = if d > 0. {
-                                (dx / d, dy / d)
-                            } else {
-                                (i as f32 * 2.4).sin_cos()
-                            };
-                            a.x += sx * gap * 0.5;
-                            a.y += sy * gap * 0.5;
-                            b.x -= sx * gap * 0.5;
-                            b.y -= sy * gap * 0.5;
-                            moved = true;
+            for (i, &p) in points.iter().enumerate() {
+                let [xx, xy, weight] = tensor[i];
+                let a = angles[i];
+                let (s, c) = (2. * a).sin_cos();
+                let turn = 0.5 * (xy * c - xx * s).atan2(0.85 * weight + xx * c + xy * s);
+                let phase = (p[0] * 9. + p[1] * 13. + p[2] * 7. + cloud.hue * TAU).sin();
+                let (s, c) = (a + turn + 0.07 * phase).sin_cos();
+                let m = cloud.nodes[i][3];
+                let [red, green, blue] = cloud.paint[i];
+                let gold = red > blue + 45. && green > blue + 35.;
+                let ivory = green > 180. && !gold;
+                let dye = if m < 0. {
+                    [93., 93., 96.]
+                } else if gold {
+                    [339., 246., 28.]
+                } else if ivory {
+                    [279., 259., 226.]
+                } else {
+                    mix(
+                        [88., 33., 214.],
+                        [193., 152., 300.],
+                        (green / 200.).clamp(0., 1.),
+                    )
+                };
+                let dye = mix(dye, cloud.paint[i], (n.log10() - 3.).clamp(0., 4.) / 4.);
+                let strength =
+                    (0.76 + 0.085 * m.abs().min(5.) + 0.14 * phase + 0.12 * p[2]).max(0.5);
+                let length = 0.22 * (n + 4.).powf(-0.31) * strength;
+                let width = 0.175 * (n + 5.).powf(-0.62) * strength;
+                let bend = length * (0.24 + 0.11 * phase);
+                let axis = [length * c, length * s, length * (0.46 * phase + 0.2)];
+                for t in [-1f32, 0., 1.] {
+                    let x = p[0] + axis[0] * t - s * bend * t * t;
+                    let y = p[1] + axis[1] * t + c * bend * t * t;
+                    extent = extent.max(x.hypot(y) + width * (1. - t * t));
+                }
+                let alpha = if m < 0. {
+                    0.24
+                } else if gold {
+                    0.86
+                } else {
+                    0.77
+                };
+                sheets.push(Sheet {
+                    p,
+                    axis,
+                    width,
+                    bend,
+                    phase,
+                    dye,
+                    alpha,
+                    link: false,
+                });
+            }
+        }
+        (sheets, extent)
+    }
+    pub(super) fn render(clouds: &[Cloud], size: usize) -> Vec<[u8; 3]> {
+        let (sheets, extent) = geometry(clouds);
+        raster(&sheets, extent, size)
+    }
+    fn raster(sheets: &[Sheet], extent: f32, size: usize) -> Vec<[u8; 3]> {
+        let mid = size as f32 * 0.5;
+        let scale = mid * 0.93 / extent;
+        let mut image = vec![[0; 3]; size * size];
+        let mut bins = vec![Vec::<(f32, Point, f32)>::new(); size * 32];
+        for row in (0..size).step_by(32) {
+            let end = (row + 32).min(size);
+            for sh in sheets {
+                let [dx, dy, dz] = sh.axis.map(|v| v * scale);
+                let len = dx.hypot(dy);
+                let (c, s) = (dx / len, dy / len);
+                let [x, y, z] = sh.p.map(|v| mid + v * scale);
+                let w = if sh.link {
+                    1.14
+                } else {
+                    (sh.width * scale).max(0.65)
+                };
+                let b = scale * sh.bend;
+                let ry = dy.abs() + c.abs() * (w + b) + 1.;
+                if y + ry < row as f32 || y - ry >= end as f32 {
+                    continue;
+                }
+                let rx = dx.abs() + s.abs() * (w + b) + 1.;
+                for j in row.max((y - ry) as usize)..end.min((y + ry).ceil() as usize) {
+                    let v = j as f32 - y;
+                    let mut lo = x - rx;
+                    let mut hi = x + rx;
+                    if s.abs() > 0.01 {
+                        let span = (w + b + 1.) / s.abs();
+                        lo = lo.max(x + v * c / s - span);
+                        hi = hi.min(x + v * c / s + span);
+                    }
+                    for i in lo as usize..size.min(hi.ceil() as usize) {
+                        let u = i as f32 - x;
+                        let t = (u * c + v * s) / len;
+                        if t.abs() >= 1. {
+                            continue;
                         }
+                        let h = if sh.link {
+                            w
+                        } else {
+                            w * (1. - t * t) * (1. - 0.38 * t)
+                        };
+                        let cross = v * c - u * s - b * t * t;
+                        let edge = h - cross.abs();
+                        if edge <= -0.5 {
+                            continue;
+                        }
+                        let bin = &mut bins[(j - row) * size + i];
+                        let alpha = sh.alpha * (edge + 0.5).min(1.);
+                        let depth = z + t * dz;
+                        if sh.link {
+                            bin.push((depth, sh.dye, alpha));
+                            continue;
+                        }
+                        let q = (cross / h.max(0.5)).clamp(-1., 1.);
+                        let fold = q - 0.54 * (3.4 * t + sh.phase).sin();
+                        let ridge = 1. / (1. + 85. * fold * fold);
+                        let rim = 1. / (1. + edge.max(0.) * 1.6);
+                        let light = (0.98 + 0.49 * sh.p[2] - 0.22 * t).clamp(0.36, 1.26);
+                        let silk = 0.22 + 0.42 * fold.max(0.) + 0.54 * ridge + 0.65 * rim;
+                        let glint = (ridge.powi(4) + rim) * (0.5 + 0.5 * (5. * t + sh.phase).cos());
+                        let rgb = sh.dye.map(|v| light * (v * silk + 148. * glint));
+                        bin.push((
+                            depth + h * (0.66 - q * q),
+                            rgb,
+                            alpha * (0.72 + 0.28 * q.abs()),
+                        ));
                     }
                 }
             }
-            grid.entry((x, y)).or_default().push(i);
+            for (k, bin) in bins[..(end - row) * size].iter_mut().enumerate() {
+                bin.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut color = [6., 4., 11.];
+                for (depth, rgb, a) in bin.drain(..) {
+                    let haze = (0.055 - 0.13 * (depth - mid) / scale).clamp(0., 0.27);
+                    color = mix(color, mix(rgb, [24., 12., 44.], haze), a);
+                }
+                image[row * size + k] = color.map(|v| v as u8);
+            }
         }
-        if !moved {
-            break;
-        }
+        image
     }
-    dots
-}
 
+    #[test]
+    fn crossing_link_passes_in_front_then_behind_the_same_node() {
+        let blade = Sheet {
+            p: [0.; 3],
+            axis: [0.8, 0., 0.],
+            width: 0.14,
+            bend: 0.,
+            phase: 0.,
+            dye: [100., 50., 20.],
+            alpha: 0.9,
+            link: false,
+        };
+        let link = Sheet {
+            p: [0.; 3],
+            axis: [0.8, 0., 0.8],
+            width: 0.,
+            bend: 0.,
+            phase: 0.,
+            dye: [0., 0., 255.],
+            alpha: 0.9,
+            link: true,
+        };
+        let mut scene = [blade, link];
+        let image = raster(&scene, 1., 128);
+        assert!(image[64 * 128 + 88][2] > image[64 * 128 + 40][2]);
+        scene.reverse();
+        assert_eq!(image, raster(&scene, 1., 128));
+    }
+}
 fn jpeg(clouds: &[Cloud]) -> Option<Vec<u8>> {
-    const SIZE: usize = 1536;
-    let mid = SIZE as f32 / 2.;
-    let mut pixels = vec![[8u8, 7, 15]; SIZE * SIZE];
-    let mut layers: Vec<_> = clouds.iter().map(dots).collect();
-    // Fit the projected outlines together, rather than spending the icon's
-    // limited area on the empty corners of three-dimensional bounding boxes.
-    if layers.iter().map(Vec::len).sum::<usize>() < 2048 {
-        for (i, cloud) in clouds.iter().enumerate().skip(1) {
-            let (placed, rest) = layers.split_at_mut(i);
-            let [x, y, _] = cloud.center;
-            let (dx, dy) = (x / 64., y / 64.);
-            for _ in 0..64 {
-                if rest[0].iter().any(|a| {
-                    placed
-                        .iter()
-                        .flatten()
-                        .any(|b| (a.x - dx - b.x).hypot(a.y - dy - b.y) < a.r + b.r + 0.045)
-                }) {
-                    break;
-                }
-                for p in &mut rest[0] {
-                    p.x -= dx;
-                    p.y -= dy;
-                }
-            }
-        }
-    }
-    let points = layers.iter().flatten();
-    let center = |f: fn(&Dot) -> f32| {
-        (points.clone().map(f).fold(0., f32::min) + points.clone().map(f).fold(0., f32::max)) * 0.5
-    };
-    let (cx, cy) = (center(|p| p.x), center(|p| p.y));
-    for p in layers.iter_mut().flatten() {
-        p.x -= cx;
-        p.y -= cy;
-    }
-    let extent = layers
-        .iter()
-        .flatten()
-        .map(|p| p.x.hypot(p.y) + p.r)
-        .fold(0.25f32, f32::max);
-    let scale = mid * 0.93 / extent;
-    for p in layers.iter_mut().flatten() {
-        p.x = mid + p.x * scale;
-        p.y = mid + p.y * scale;
-        p.r = (p.r * scale).max(0.8);
-    }
-    let mut disk = |x: f32, y: f32, r: f32, ink: Point, alpha: f32| {
-        for j in (y - r - 1.) as usize..=((y + r + 1.) as usize).min(SIZE - 1) {
-            for i in (x - r - 1.) as usize..=((x + r + 1.) as usize).min(SIZE - 1) {
-                let a = alpha * (r + 0.5 - (x - i as f32).hypot(y - j as f32)).clamp(0., 1.);
-                if a > 0. {
-                    let pixel = &mut pixels[j * SIZE + i];
-                    *pixel = mix(pixel.map(f32::from), ink, a).map(|v| v as u8);
-                }
-            }
-        }
-    };
-    // Translucent violet filaments. Stronger relations get more pigment;
-    // crossings accumulate naturally, with clear space around each node.
-    for (cloud, points) in clouds.iter().zip(&layers) {
-        for &(i, j, w) in &cloud.edges {
-            let a = &points[i];
-            let b = &points[j];
-            let dx = b.x - a.x;
-            let dy = b.y - a.y;
-            let steps = dx.hypot(dy).ceil().max(1.) as usize;
-            let strength = (w / 3.).min(1.);
-            let width = (0.88 + strength * 0.68) * (cloud.center[2] * 2.).clamp(0.8, 1.);
-            for k in 0..steps {
-                let t = k as f32 / steps as f32;
-                let bend = t * (1. - t) * 0.20 / (1. + w);
-                let ink = mix([145., 109., 255.], mix(a.ink, b.ink, t), 0.38);
-                disk(
-                    a.x + dx * t - dy * bend,
-                    a.y + dy * t + dx * bend,
-                    width,
-                    ink,
-                    0.10 + 0.085 * strength,
-                );
-            }
-        }
-    }
-    for p in layers.iter().flatten() {
-        disk(p.x, p.y, p.r * 1.22, [8., 7., 15.], 0.94);
-        disk(p.x, p.y, p.r, p.ink, 1.);
-    }
+    let pixels = glass::render(clouds, 1536);
     let rgb = pixels.into_flattened();
     audio::ffmpeg(
         &rgb,
@@ -762,7 +853,7 @@ mod tests {
         let clouds = layout(meshes);
         assert_eq!(clouds.len(), 97);
         assert_eq!(clouds.iter().map(|c| c.nodes.len()).sum::<usize>(), 8289);
-        assert_eq!(dots(&clouds[0]).len(), 8193);
+        assert_eq!(glass::geometry(&clouds).0.len(), 8289);
     }
     use super::*;
     use crate::{

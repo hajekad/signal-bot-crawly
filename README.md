@@ -77,15 +77,16 @@ through open standards:
 - **Profile picture**: it can set its own last image as the bot's Signal avatar, on request from
   an owner (`BOT_ADMINS`) in a DM.
 - **Memory portrait**: set `MEMORY_MAP_DIR` to an existing private runtime directory to
-  have the live graph own the avatar instead. Each chat has a keyed colour. Larger dots
-  have more direct neighbours. The matte black, grey, white, yellow and purple palette
+  have the live graph own the avatar instead. Each chat has a keyed colour.
+  The black, grey, white, yellow and purple palette
   widens from 1,000 to 10 million messages. Forgotten messages dim to grey until recalled; deleted and
   expired messages disappear. Only the rendered JPEG goes to Signal. Even without labels,
   changing colours, shapes and update times can reveal activity. Old pictures and exported
   snapshots cannot be recalled.
-  - The avatar and default viewer draw one node per retained message, with translucent
-    connections. The icon adjusts projected spacing to reduce overlap. The viewer also
-    offers a contour view that wraps each cloud into a band of smooth folds.
+  - The avatar projects each message as a curved, translucent sheet. Its orientation
+    follows the local tangent and the directions of its weighted links. Sheets and links blend
+    back to front at each pixel. The viewer shows the underlying node positions with
+    depth-sorted links and offers a separate contour view.
   - Copy `memory.html` from that directory and open it offline. Pause or drag to rotate, scroll to
     zoom, select a colour to isolate its cloud, hover a node to highlight neighbours, and
     double-click to reset. No remote scripts, message bodies, names, chat IDs or timestamps.

@@ -79,21 +79,49 @@ function contours(w,h,scale){
 const scenes=clouds.map(({nodes,paint,edges,structural,center})=>{
   const points=nodes.map(([x,y,z,m],i)=>{
     const [a,b,c]=structural[i];
-    const tint=m<0?0:.24;
+    const tint=m<0?0:.12;
     const color=paint[i].map((v,k)=>v*(1-tint)+[212,192,255][k]*tint);
     return {a,b,c,dx:x-a,dy:y-b,dz:z-c,size:Math.abs(m)**.65,ink:rgb(color),
-      x:0,y:0,z:0,r:0,lit:false,degree:0}
+      x:0,y:0,z:0,q:1,r:0,lit:false,degree:0,axis:null}
   });
   const links=edges.map(([i,j,weight])=>{
     const a=points[i],b=points[j];a.degree++;b.degree++;
-    return {a,b,strength:weight/(weight+2)}
+    const strength=weight/(weight+2),link={a,b,strength,bend:.065-.03*strength,style:null,on:false};
+    for(const p of [a,b])if(!p.axis||strength>p.axis.strength)p.axis=link;
+    return link
   });
-  return {center,points,links,order:points.slice()}
+  return {center,points,links}
 });
+const fullFit=1/scenes.reduce((extent,{center:[x,y,r]})=>Math.max(extent,Math.max(Math.abs(x),Math.abs(y))+r),.7);
 function thread(x,y,u,v){
   const g=ctx.createLinearGradient(x,y,u,v);
   g.addColorStop(0,'#9366ff');g.addColorStop(.52,'#cebaff');g.addColorStop(1,'#ffefd2');
   return g
+}
+// Reuse curve pieces and sort them together with the junctions, back to front.
+const pieces=[],queue=[];
+function junction(p,highlight){
+  const {x,y,r,ink,z,lit,axis}=p;
+  // Follow the projected tangent of the strongest strand. Isolates follow the orbit.
+  let dx=p.tangentX,dy=p.tangentY;
+  if(axis){
+    const {a,b,bend}=axis,k=(p===a?2:-2)*bend;
+    const ex=b.x-a.x-(b.y-a.y)*k,ey=b.y-a.y+(b.x-a.x)*k;
+    const mix=(ex*dx+ey*dy<0?-.52:.52)*Math.hypot(dx,dy)/(Math.hypot(ex,ey)||1);
+    dx+=mix*ex;dy+=mix*ey
+  }
+  const len=Math.sqrt(dx*dx+dy*dy);
+  const u=len?dx/len:1,v=len?dy/len:0;
+  const reach=Math.min(35,3.8+r*2.35)*(1+.3*highlight),width=.7+reach*.28;
+  const l=x-u*reach,t=y-v*reach,right=x+u*reach,bottom=y+v*reach;
+  ctx.beginPath();ctx.moveTo(l,t);
+  ctx.quadraticCurveTo(x-v*width*1.65,y+u*width*1.65,right,bottom);
+  ctx.quadraticCurveTo(x-v*width*.09,y+u*width*.09,l,t);
+  const opacity=.72+.2*z;
+  ctx.globalAlpha=opacity+(lit?.96-opacity:-.78*opacity)*emphasis;
+  const sheen=ctx.createLinearGradient(l,t,right,bottom);
+  sheen.addColorStop(0,'#8054e235');sheen.addColorStop(.42,ink);sheen.addColorStop(.57,ink);sheen.addColorStop(1,'#c9bbff40');
+  ctx.fillStyle=sheen;ctx.fill()
 }
 function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,scale=Math.max(1,Math.min(w*.44,h*.4,h/2-68))*zoom;
   if(pull!==target){
@@ -109,16 +137,18 @@ function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,sca
   const c=Math.cos(yaw),s=Math.sin(yaw),u=Math.cos(pitch),v=Math.sin(pitch);
   const visible=selected<0?scenes:[scenes[selected]];
   let focus=null,best=Infinity,index=0;
+  const fit=selected<0?fullFit:1;
   for(const scene of visible){
     const [ox,oy,r]=selected<0?scene.center:[0,0,1];
-    const span=r*scale,cx=w/2+scale*ox,cy=h/2+scale*oy;
+    const span=r*scale*fit,cx=w/2+scale*fit*ox,cy=h/2+scale*fit*oy;
     const k=Math.max(.9,Math.min(10,span*.115/Math.sqrt(scene.points.length)));
     for(const p of scene.points){
       const x=p.a+p.dx*pull,y=p.b+p.dy*pull,z=p.c+p.dz*pull;
       const b=c*z-s*x;
       p.z=b*u+y*v;
-      const q=1/(1-.28*p.z);
+      const q=p.q=1/(1-.28*p.z);
       p.x=cx+span*(c*x+s*z)*q;p.y=cy+span*(y*u-b*v)*q;
+      p.tangentX=cy-p.y+.38*(p.x-cx);p.tangentY=p.x-cx+.38*(p.y-cy);
       p.r=Math.max(.75,Math.min(16,k*p.size)*q*(1+.14*p.z));
       if(index++===inspect)focus=p;
       if(hover){
@@ -137,37 +167,50 @@ function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,sca
   canvas.style.cursor=focus?'pointer':'';
   const description=inspect>=0&&focus?`Node ${inspect+1} of ${index}, ${focus.degree} connections`:'';
   if(statusText.value!==description)statusText.value=description;
-  for(const {points,order,links,field} of visible){
-    for(const p of points)p.lit=p===previous;
-    for(const {a,b,strength} of links){
-      const on=a===previous||b===previous;
-      if(on)a.lit=b.lit=true;
-      const depth=.5+.25*(a.z+b.z);
-      const alpha=(.19+.38*strength)*(.5+.85*depth);
-      ctx.globalAlpha=alpha+(on?.9-alpha:-.88*alpha)*emphasis;
-      ctx.lineWidth=.52+.35*strength+.18*depth+(on?.45*emphasis:0);
-      ctx.strokeStyle=field&&!on?field:thread(a.x,a.y,b.x,b.y);
-      const bend=.065-.03*strength;
-      ctx.beginPath();ctx.moveTo(a.x,a.y);
-      ctx.quadraticCurveTo((a.x+b.x)/2+(a.y-b.y)*bend,(a.y+b.y)/2+(b.x-a.x)*bend,b.x,b.y);
-      ctx.stroke()
+  queue.length=0;
+  let count=0;
+  for(const {points,links,field} of visible){
+    for(const p of points){
+      p.lit=p===previous;
+      if(p.x>=-14&&p.y>=-14&&p.x<=w+14&&p.y<=h+14)queue.push(p)
     }
-    order.sort((a,b)=>a.z-b.z);
-    for(const p of order){
-      if(p!==previous)dot(p)
+    for(const link of links){
+      const {a,b,bend}=link;
+      const on=link.on=a===previous||b===previous;
+      if(on)a.lit=b.lit=true;
+      const dx=b.x-a.x,dy=b.y-a.y,bx=-2*dy*bend,by=2*dx*bend;
+      const n=Math.min(32,Math.ceil(Math.max(1,Math.sqrt(dx*dx+dy*dy)/(field?40:24),Math.abs(a.z-b.z)*8)));
+      let x=a.x,y=a.y,started=false;
+      for(let i=1;i<=n;i++){
+        const t=i/n,f=t*(1-t),u=a.x+t*dx+f*bx,v=a.y+t*dy+f*by;
+        if(Math.max(x,u)>=-2&&Math.min(x,u)<=w+2&&Math.max(y,v)>=-2&&Math.min(y,v)<=h+2){
+          if(!started){link.style=field&&!on?field:thread(a.x,a.y,b.x,b.y);started=true}
+          const part=pieces[count]??={};
+          count++;
+          // Screen-space midpoint needs perspective-correct depth.
+          const m=(i-.5)/n,wa=(1-m)/a.q,wb=m/b.q;
+          part.z=(a.z*wa+b.z*wb)/(wa+wb);
+          part.link=link;part.x=x;part.y=y;part.u=u;part.v=v;
+          part.cx=(x+u+bx/(n*n))/2;part.cy=(y+v+by/(n*n))/2;
+          queue.push(part)
+        }
+        x=u;y=v
+      }
     }
   }
-  function dot({x,y,r,ink,z,lit}){
-    if(x<-r||y<-r||x>w+r||y>h+r)return;
-    ctx.beginPath();ctx.arc(x,y,r,0,2*Math.PI);
-    ctx.globalAlpha=1;ctx.strokeStyle='#0b0a11';ctx.lineWidth=Math.min(3,r*.75);ctx.stroke();
-    ctx.fillStyle='#0b0a11';ctx.fill();
-    const opacity=.78+.22*z;
-    ctx.globalAlpha=opacity+(lit?1-opacity:-.78*opacity)*emphasis;
-    ctx.fillStyle=ink;ctx.fill()
+  queue.sort((a,b)=>a.z-b.z);
+  ctx.lineCap='butt';
+  for(const p of queue){
+    if(!p.link){junction(p,p===previous?emphasis:0);continue}
+    const {strength,on,style}=p.link,depth=.5+.5*p.z;
+    const alpha=(.14+.34*strength)*(.32+1.05*depth);
+    ctx.globalAlpha=alpha+(on?.9-alpha:-.88*alpha)*emphasis;
+    ctx.lineWidth=.52+.35*strength+.18*depth+(on?.45*emphasis:0);
+    ctx.strokeStyle=style;
+    ctx.beginPath();ctx.moveTo(p.x,p.y);
+    ctx.quadraticCurveTo(p.cx,p.cy,p.u,p.v);ctx.stroke()
   }
   if(previous){
-    dot(previous);
     const {x,y,r}=previous;
     ctx.globalAlpha=emphasis;ctx.lineWidth=1;ctx.strokeStyle='#fff0d9';
     ctx.beginPath();ctx.arc(x,y,r+3+3*emphasis,0,2*Math.PI);ctx.stroke()
