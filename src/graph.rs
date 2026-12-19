@@ -580,43 +580,32 @@ impl Graph {
     /// A sparse multi-source Dijkstra walk can cross a branch via a correction
     /// but never changes the directed Signal path returned by `path`.
     pub fn nearest(&self, seeds: &HashSet<usize>) -> Vec<(usize, String)> {
-        let mut queue = BinaryHeap::new();
-        let mut best = HashMap::new();
-        for &seed in seeds {
-            best.insert(seed, 0u64);
-            queue.push(Reverse((0u64, seed, seed)));
-        }
         let mut nearby = Vec::new();
-        while let Some(Reverse((cost, id, via))) = queue.pop() {
-            if cost != best[&id] {
-                continue;
-            }
-            if id != via {
-                let (relation, w) = self.connection(id, via);
-                nearby.push((
-                    id,
-                    format!("{relation} w={w:.2} d={:.2}", cost as f64 / 1e6),
-                ));
-                if nearby.len() == 12 {
-                    break;
+        walk(
+            seeds.iter().copied(),
+            |id| {
+                self.parent(id)
+                    .into_iter()
+                    .chain(self.children(id))
+                    .chain(
+                        self.links
+                            .range((id, 0)..=(id, usize::MAX))
+                            .map(|(&(_, n), _)| n),
+                    )
+                    .filter(|&n| self.visible(n))
+                    .map(move |n| (n, self.connection(id, n).1))
+            },
+            |cost, id, via| {
+                if id != via {
+                    let (relation, w) = self.connection(id, via);
+                    nearby.push((
+                        id,
+                        format!("{relation} w={w:.2} d={:.2}", cost as f64 / 1e6),
+                    ));
                 }
-            }
-            for n in self.parent(id).into_iter().chain(self.children(id)).chain(
-                self.links
-                    .range((id, 0)..=(id, usize::MAX))
-                    .map(|(&(_, n), _)| n),
-            ) {
-                if !self.visible(n) {
-                    continue;
-                }
-                let (_, w) = self.connection(id, n);
-                let next = cost.saturating_add((1e6 / w).round() as u64);
-                if best.get(&n).is_none_or(|d| next < *d) {
-                    best.insert(n, next);
-                    queue.push(Reverse((next, n, id)));
-                }
-            }
-        }
+                nearby.len() < NEIGHBORS
+            },
+        );
         nearby
     }
 
@@ -637,14 +626,13 @@ impl Graph {
         }
         (active, dormant)
     }
-    pub fn topology(&self, now: i64, stride: usize) -> Vec<(usize, usize, f32)> {
+    pub fn topology(&self, now: i64) -> Vec<PortraitEdge> {
         let ids: BTreeMap<_, _> = self
             .nodes
             .iter()
             .filter(|(id, m)| self.visible(**id) && retention::deadline(m) > now)
             .enumerate()
-            .filter(|(i, _)| i % stride == 0)
-            .map(|(i, (&id, _))| (id, i / stride))
+            .map(|(i, (&id, _))| (id, i))
             .collect();
         let mut pairs = BTreeSet::new();
         for &a in ids.keys() {
@@ -660,7 +648,12 @@ impl Graph {
         }
         pairs
             .into_iter()
-            .map(|(a, b)| (ids[&a], ids[&b], self.connection(a, b).1 as f32))
+            .map(|(a, b)| PortraitEdge {
+                a: ids[&a],
+                b: ids[&b],
+                weight: self.connection(a, b).1,
+                semantic: self.links.get(&(a, b)).map_or(0., |edge| edge.1),
+            })
             .collect()
     }
 
@@ -689,6 +682,44 @@ impl Graph {
             w += 0.5;
         }
         (label, w)
+    }
+}
+
+pub struct PortraitEdge {
+    pub a: usize,
+    pub b: usize,
+    pub weight: f64,
+    /// Topic or typed inference only; no quote or mention bonus.
+    pub semantic: f64,
+}
+pub const NEIGHBORS: usize = 12;
+
+// The portrait and retrieval must agree even on indirect paths and equal-cost ties.
+pub fn walk<I: Iterator<Item = (usize, f64)>>(
+    seeds: impl Iterator<Item = usize>,
+    neighbors: impl Fn(usize) -> I,
+    mut visit: impl FnMut(u64, usize, usize) -> bool,
+) {
+    let mut queue = BinaryHeap::new();
+    let mut best = HashMap::new();
+    for seed in seeds {
+        best.insert(seed, 0u64);
+        queue.push(Reverse((0u64, seed, seed)));
+    }
+    while let Some(Reverse((cost, id, via))) = queue.pop() {
+        if cost != best[&id] {
+            continue;
+        }
+        if !visit(cost, id, via) {
+            break;
+        }
+        for (n, w) in neighbors(id) {
+            let next = cost.saturating_add((1e6 / w).round() as u64);
+            if best.get(&n).is_none_or(|d| next < *d) {
+                best.insert(n, next);
+                queue.push(Reverse((next, n, id)));
+            }
+        }
     }
 }
 

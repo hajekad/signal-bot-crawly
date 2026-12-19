@@ -77,13 +77,23 @@ through open standards:
   an owner (`BOT_ADMINS`) in a DM.
 - **Memory portrait**: set `MEMORY_MAP_DIR` to an existing private runtime directory to
   have the live graph own the avatar instead. Each chat has a keyed colour. Larger lights
-  have stronger connections. Forgotten messages dim to grey until recalled; deleted and
+  have more direct neighbours. The matte black, grey, white, yellow and purple palette
+  widens from 1,000 to 10 million messages. Forgotten messages dim to grey until recalled; deleted and
   expired messages disappear. Only the rendered JPEG goes to Signal. Even without labels,
   changing colours, shapes and update times can reveal activity. Old pictures and exported
   snapshots cannot be recalled.
-  - Copy `memory.html` from that directory and open it offline. Drag to rotate, scroll to
+  - Copy `memory.html` from that directory and open it offline. Pause or drag to rotate, scroll to
     zoom, select a colour to isolate its cloud, hover a node to highlight neighbours, and
     double-click to reset. No remote scripts, message bodies, names, chat IDs or timestamps.
+  - Before semantic pull, X is message order within the active chat, Y rises with the
+    log of one plus summed connection strength, and Z is proximity to the latest active
+    message (`1/(1+distance)`, zero if unreachable). Distance uses the same weighted
+    shortest paths as retrieval. Yellow marks that seed and its first 12 reachable neighbours
+    in the starting palette. This is a single-seed view, not a record of what a model saw.
+  - The inward arrows toggle semantic pull. Each node is anchored to its measurements
+    with unit weight and pulled toward neighbours in proportion to actual topic and typed
+    link weights. Quotes and mentions contribute to retrieval but get no extra semantic
+    force. Both views share a nonlinear display scale. Spacing between chats is only layout.
   - The renderer samples above 8,192 messages and groups colours into 96 density bins
     above 96 active or dormant chats. These are display limits, not retention limits.
 

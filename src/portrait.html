@@ -4,47 +4,78 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
 <title>Clanker · Memory</title>
 <style>
-*{box-sizing:border-box}body{margin:0;overflow:hidden;background:radial-gradient(ellipse at center,#101d39 0%,#070b1a 56%,#02040b)}
+*{box-sizing:border-box}body{margin:0;overflow:hidden;background:#070709}
 canvas{display:block;width:100vw;height:100dvh;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
-nav{position:fixed;bottom:4%;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:6px;max-width:90vw;overflow:auto;padding:7px 10px;background:#0a1021d9;backdrop-filter:blur(18px);border:1px solid #ffffff20;border-radius:32px;scrollbar-width:none}
-button{border:none;background:none;cursor:pointer;flex:none;color:#b6c8ed;width:34px;height:34px;border-radius:50%;display:grid;place-items:center}button:hover,button:focus-visible{background:#ffffff1a}button[aria-pressed=true]{outline:1px solid #ffffff7a}i{width:13px;height:13px;border-radius:50%;background:var(--c);box-shadow:0 0 14px var(--c)}
+nav{position:fixed;bottom:4%;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:6px;max-width:90vw;overflow:auto;padding:7px 10px;background:#151419ea;backdrop-filter:blur(18px);border:1px solid #ffffff20;border-radius:32px;scrollbar-width:none}
+button{border:none;background:none;cursor:pointer;flex:none;color:#d6d3db;width:34px;height:34px;border-radius:50%;display:grid;place-items:center}button:hover,button:focus-visible{background:#ffffff1a}button[aria-pressed=true]{outline:1px solid #ffffff7a}i{width:13px;height:13px;border-radius:50%;background:var(--c)}
 </style>
 <canvas></canvas>
-<nav><button title="Reset view" aria-label="Reset view"><svg width="19" height="19" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.7"><path d="M4 10a8 8 0 1 1 1 7M4 3v7h7"/></svg></button></nav>
+<nav><button title="Reset view" aria-label="Reset view"><svg width="19" height="19" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.7"><path d="M4 10a8 8 0 1 1 1 7M4 3v7h7"/></svg></button><button id="motion" aria-label="Pause rotation"></button></nav>
 <script>
 'use strict';
 const clouds=__CLOUDS__, canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d'), nav=document.querySelector('nav');
-let selected=-1, yaw=0, pitch=0, zoom=1, drag, hover, frame;
-function view(i){selected=i;zoom=1;yaw=pitch=0;hover=null;
-  [...nav.children].forEach((el,k)=>el.setAttribute('aria-pressed',k===i+1));schedule()}
+let selected=-1, yaw=.38, pitch=.54, zoom=1, drag, hover, frame, last=0;
+const motion=document.querySelector('#motion');
+let rotating=!matchMedia('(prefers-reduced-motion: reduce)').matches;
+function spin(on){rotating=on;last=0;motion.title=on?'Pause rotation':'Rotate';motion.setAttribute('aria-label',motion.title);
+  motion.innerHTML=`<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="${on?'M3 2h3v12H3zM10 2h3v12h-3z':'M4 2l10 6-10 6z'}"/></svg>`;schedule()}
+motion.onclick=()=>spin(!rotating);spin(rotating);
+const gravity=document.createElement('button');
+gravity.title='Semantic pull';gravity.setAttribute('aria-label',gravity.title);
+gravity.setAttribute('aria-pressed','true');
+gravity.innerHTML='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3" fill="currentColor"/><path d="M2 12h5m-3-3 3 3-3 3m18-3h-5m3-3-3 3 3 3"/></svg>';
+nav.append(gravity);
+let pull=1,target=1;
+gravity.onclick=()=>{spin(false);target=1-target;gravity.setAttribute('aria-pressed',String(!!target));schedule()};
+function view(i){selected=i;zoom=1;yaw=.38;pitch=.54;hover=null;
+  [...nav.children].slice(3).forEach((el,k)=>el.setAttribute('aria-pressed',k===i));schedule()}
 nav.firstChild.onclick=()=>view(-1);
-clouds.forEach(({hue,total},i)=>{const b=document.createElement('button');b.title=total.toLocaleString()+' nodes';b.setAttribute('aria-label',b.title);
-  b.innerHTML='<i></i>';b.style.setProperty('--c',`hsl(${hue*360} 100% 65%)`);b.onclick=()=>view(selected===i?-1:i);nav.append(b)});
+const rgb=(color,shade=1)=>`rgb(${color.map(v=>Math.round(v*shade)).join(',')})`;
+clouds.forEach(({accent,total},i)=>{const b=document.createElement('button');b.title=total.toLocaleString()+' nodes';b.setAttribute('aria-label',b.title);
+  b.innerHTML='<i></i>';b.style.setProperty('--c',rgb(accent));b.onclick=()=>view(selected===i?-1:i);nav.append(b)});
 function resize(){const d=Math.min(devicePixelRatio,2);canvas.width=canvas.clientWidth*d;canvas.height=canvas.clientHeight*d;ctx.setTransform(d,0,0,d,0,0);schedule()}
 function schedule(){if(!frame)frame=requestAnimationFrame(draw)}
-function draw(){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,scale=Math.min(w,h)*.42*zoom;
-  ctx.clearRect(0,0,w,h);ctx.globalCompositeOperation='lighter';
+function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,scale=Math.min(w,h)*.42*zoom;
+  let focused=false;
+  if(pull!==target){
+    pull+=Math.sign(target-pull)*Math.min(Math.abs(target-pull),Math.min(50,time-last)/480);
+    schedule()
+  }
+  ctx.clearRect(0,0,w,h);ctx.lineCap='round';
   const c=Math.cos(yaw),s=Math.sin(yaw),u=Math.cos(pitch),v=Math.sin(pitch);
   for(const [index,cloud] of clouds.entries()){
     if(selected>=0 && selected!==index)continue;
     const [ox,oy,r]=selected<0?cloud.center:[0,0,1];
-    const k=Math.max(1.7,Math.min(14,r*scale*.14/Math.sqrt(cloud.nodes.length)));
-    const points=cloud.nodes.map(([x,y,z,m])=>{
-      const a=c*x+s*z,b=c*z-s*x,t=b*u+y*v;
-      return {x:w/2+scale*(ox+r*a),y:h*.47+scale*(oy+r*(y*u-b*v)),z:t,r:k*Math.abs(m)*(1+.3*t),dim:m<0,h:(cloud.hue+.105*z+.052*x)*360}});
-    const focus=hover&&points.find(p=>Math.hypot(p.x-hover.x,p.y-hover.y)<p.r+5),lit=new Set([focus]);
+    const k=Math.max(.75,Math.min(19,r*scale*.095/Math.sqrt(cloud.nodes.length)));
+    function project([x,y,z]){
+      const a=c*x+s*z,b=c*z-s*x,t=b*u+y*v,q=1/(1-.38*t);
+      return {x:w/2+scale*(ox+r*a*q),y:h*.47+scale*(oy+r*(y*u-b*v)*q),z:t,q}}
+    const positions=pull===1?cloud.nodes:cloud.nodes.map(([x,y,z,m],i)=>{
+      const [a,b,c]=cloud.anchors[i];return [a+(x-a)*pull,b+(y-b)*pull,c+(z-c)*pull,m]});
+    const points=positions.map((node,i)=>{const p=project(node);
+      return {...p,r:k*Math.abs(node[3])*p.q*(1+.26*p.z),color:cloud.paint[i]}});
+    const items=points.slice().sort((a,b)=>a.z-b.z);
+    const focus=hover&&items.findLast(p=>Math.hypot(p.x-hover.x,p.y-hover.y)<p.r+4),lit=new Set([focus]);
+    if(focus)focused=true;
     for(const [i,j,weight] of cloud.edges){const a=points[i],b=points[j],on=focus===a||focus===b;
-      if(on){lit.add(a);lit.add(b)}ctx.globalAlpha=focus?(on?.92:.045):.24+.1*(a.z+b.z);
-      ctx.lineWidth=(on?1.9:.7)*Math.sqrt(weight);ctx.strokeStyle=`hsl(${(a.h+b.h)/2} 94% 67%)`;
-      ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.quadraticCurveTo((a.x+b.x)/2+(a.y-b.y)*.09,(a.y+b.y)/2+(b.x-a.x)*.09,b.x,b.y);ctx.stroke()}
-    for(const p of points){const {x,y,r,dim,h}=p;ctx.globalAlpha=focus&&!lit.has(p)?.16:1;
-      const radius=dim?r*1.6:r*4.8,g=ctx.createRadialGradient(x,y,0,x,y,radius);
-      if(dim){g.addColorStop(0,'#72788b');g.addColorStop(1,'#45506400')}
-      else{g.addColorStop(0,'#fff');g.addColorStop(.085,`hsl(${h} 100% 82%)`);g.addColorStop(.17,`hsla(${h},100%,57%,.94)`);g.addColorStop(.31,`hsla(${h},100%,55%,.22)`);g.addColorStop(1,`hsla(${h},100%,50%,0)`)}
-      ctx.fillStyle=g;ctx.fillRect(x-radius,y-radius,radius*2,radius*2)}
+      if(on){lit.add(a);lit.add(b)}
+      const [x,y,z]=positions[i],[l,m,n]=positions[j],bend=.17/(1+weight);
+      const ctrl=project([(x+l)/2+(y-m+n-z)*bend,(y+m)/2+(l-x+z-n)*bend,(z+n)/2+(m-y+x-l)*bend]);
+      const depth=(a.z+b.z)/2,t=Math.min(1,weight/3);
+      items.push({a,b,ctrl,z:depth,on,width:(.72+.96*Math.sqrt(weight))/(1-.38*depth),color:on?cloud.accent:[69+80*t,58+88*t,91+67*t]});
+    }
+    items.sort((a,b)=>a.z-b.z);
+    for(const p of items){const shade=.78+.30*p.z;
+      if(p.a){ctx.globalAlpha=focus&&!p.on?.12:1;ctx.lineWidth=p.width*(p.on?1.6:1);ctx.strokeStyle=rgb(p.color,shade);
+        ctx.beginPath();ctx.moveTo(p.a.x,p.a.y);ctx.quadraticCurveTo(p.ctrl.x,p.ctrl.y,p.b.x,p.b.y);ctx.stroke();continue}
+      const {x,y,r,color}=p;ctx.globalAlpha=focus&&!lit.has(p)?.22:1;
+      const g=ctx.createRadialGradient(x-.38*r,y-.49*r,0,x-.25*r,y-.3*r,r*1.24);
+      g.addColorStop(0,rgb(color,1.1*shade));g.addColorStop(.58,rgb(color,.87*shade));g.addColorStop(1,rgb(color,.42*shade));
+      ctx.fillStyle=g;ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fill()}
   }
+  if(rotating&&!focused&&!drag){if(last)yaw+=Math.min(time-last,100)*.00012;schedule()}last=time;
 }
-canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag=e;hover=null};
+canvas.onpointerdown=e=>{spin(false);canvas.setPointerCapture(e.pointerId);drag=e;hover=null};
 canvas.onpointermove=e=>{if(drag){yaw+=(e.clientX-drag.clientX)*.009;pitch+=(e.clientY-drag.clientY)*.009;drag=e}else hover={x:e.clientX,y:e.clientY};schedule()};
 canvas.onlostpointercapture=()=>drag=null;canvas.onpointerleave=()=>{hover=null;schedule()};
 canvas.onwheel=e=>{e.preventDefault();zoom=Math.max(.2,Math.min(16,zoom*Math.exp(-e.deltaY*.001)));schedule()};
