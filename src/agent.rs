@@ -109,14 +109,14 @@ static SETTINGS: OnceLock<Settings> = OnceLock::new();
 static REGISTRY: RwLock<Option<Arc<Registry>>> = RwLock::new(None);
 static REFRESHING: AtomicBool = AtomicBool::new(false);
 /// The last image made in each chat, with the request it was made for. Memory only.
-type ImagesByChat = HashMap<String, (Vec<u8>, String)>;
+type ImagesByChat = HashMap<String, (crate::crypto::Private, crate::crypto::Private)>;
 static LAST_IMAGE: Mutex<Option<ImagesByChat>> = Mutex::new(None);
 
 /// Vision answers for exactly the same model, image bytes and question. Memory only, bounded;
 /// checking a generated image and then viewing it shouldn't buy the same description twice.
 #[derive(Default)]
 struct VisionCache {
-    answers: HashMap<[u8; 32], String>,
+    answers: HashMap<[u8; 32], crate::crypto::Private>,
     order: VecDeque<[u8; 32]>,
 }
 static VISION_CACHE: Mutex<Option<VisionCache>> = Mutex::new(None);
@@ -141,7 +141,7 @@ fn cached_vision(key: &[u8; 32]) -> Option<String> {
         .as_ref()?
         .answers
         .get(key)
-        .cloned()
+        .map(crate::crypto::Private::read)
 }
 
 fn remember_vision(key: [u8; 32], answer: &str) {
@@ -150,7 +150,9 @@ fn remember_vision(key: [u8; 32], answer: &str) {
     if !cache.answers.contains_key(&key) {
         cache.order.push_back(key);
     }
-    cache.answers.insert(key, answer.to_string());
+    cache
+        .answers
+        .insert(key, crate::crypto::Private::new(answer));
     while cache.order.len() > VISION_CACHE_ENTRIES {
         if let Some(old) = cache.order.pop_front() {
             cache.answers.remove(&old);
@@ -173,11 +175,13 @@ thread_local! {
 
 /// Things sent to a chat after the answer that promised them, as (chat, note for the
 /// conversation), for the main loop to add to the conversation.
-static DELIVERED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static DELIVERED: Mutex<Vec<crate::crypto::Private>> = Mutex::new(Vec::new());
 
 /// What was sent to chats in the background since the last look, as (chat, note).
-pub fn take_delivered() -> Vec<(String, String)> {
+pub fn take_delivered() -> impl Iterator<Item = (String, String)> {
     std::mem::take(&mut *DELIVERED.lock().unwrap_or_else(|e| e.into_inner()))
+        .into_iter()
+        .map(|m| m.read())
 }
 
 thread_local! {
@@ -377,7 +381,7 @@ pub fn note_delivered(chat: &str, note: &str) {
     DELIVERED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((chat.to_string(), note.to_string()));
+        .push(crate::crypto::Private::new(&(chat, note)));
 }
 
 /// How many times a file is offered to signal-cli before giving up.
@@ -420,13 +424,35 @@ pub fn send_image(chat: &str, caption: &str, png: &[u8]) -> Result<(), String> {
 
 fn remember_image(chat: &str, png: &[u8], request: &str) {
     let mut last = LAST_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
-    last.get_or_insert_with(HashMap::new)
-        .insert(chat.to_string(), (png.to_vec(), request.to_string()));
+    last.get_or_insert_with(HashMap::new).insert(
+        chat.to_string(),
+        (
+            crate::crypto::Private::bytes(png),
+            crate::crypto::Private::new(request),
+        ),
+    );
 }
 
 fn last_image(chat: &str) -> Option<(Vec<u8>, String)> {
-    let last = LAST_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
-    last.as_ref().and_then(|m| m.get(chat).cloned())
+    let (png, request) = LAST_IMAGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(chat)
+        .cloned()?;
+    Some((png.open_bytes(), request.read()))
+}
+
+pub fn clear_media(chat: &str) {
+    if let Some(map) = LAST_IMAGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        map.remove(chat);
+    }
+    // Identical vision results can be shared across chats, so invalidate the cache.
+    *VISION_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[derive(Clone, Debug)]
@@ -1803,6 +1829,8 @@ pub fn complete_plain(
 
 /// How a caller changes the tool loop (calls: tools run in the background, extra tools).
 pub struct Hooks<'a> {
+    /// Do not start another request or tool with an expired chat snapshot.
+    pub deadline: i64,
     /// Tools besides the registry's, as OpenAI function specs
     pub extra_tools: Vec<Value>,
     /// Adjusts each registry tool's spec (e.g. an extra parameter)
@@ -1897,6 +1925,9 @@ pub fn complete_with(
     let streaming = hooks.on_text.is_some();
     let mut streamed_reply = String::new();
     for round in 0..=MAX_ROUNDS {
+        if crate::retention::now() >= hooks.deadline {
+            return Err("Chat context expired".into());
+        }
         let offer = round + 1 < MAX_ROUNDS && !must_answer;
         // The tools stay listed even when calls are off: the prompt prefix stays the same,
         // so the provider's cache still applies to the final answer
@@ -1960,6 +1991,9 @@ pub fn complete_with(
                           "tool_calls": calls}),
         );
         for call in &calls {
+            if crate::retention::now() >= hooks.deadline {
+                return Err("Chat context expired".into());
+            }
             let name = call["function"]["name"].as_str().unwrap_or("");
             let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
             let result = match (hooks.run)(name, arguments) {

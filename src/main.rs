@@ -10,6 +10,7 @@ mod http;
 mod json;
 mod mcp;
 mod memory;
+mod retention;
 mod rpc;
 mod scheduler;
 mod signal;
@@ -147,8 +148,8 @@ fn main() {
     let groups = fetch_groups_with_retry();
     println!("Monitoring {} group(s)", groups.len());
 
-    // Message store: group_id -> accumulated messages
-    let mut store: HashMap<String, Vec<signal::Message>> = HashMap::new();
+    // Summary queues reference the same records as the graph.
+    let mut store: HashMap<String, Vec<usize>> = HashMap::new();
     // Per-group model overrides: encrypted persistent store
     let store_path = config.store_path.clone();
     // Older versions keyed the store with the API key; it is re-encrypted with the state key
@@ -194,7 +195,7 @@ fn main() {
              Open WebUI API key. Set BOT_STATE_KEY to a long random secret (it takes over automatically)."
         );
     }
-    // Stay mode survives restarts (only the flag; the conversation itself is in memory only)
+    // Stay controls listening, independently of Signal message retention.
     let mut sessions = memory::SessionManager::default();
     for g in &groups {
         if group_models.get(&stay_key(&g.id)).is_some() {
@@ -203,9 +204,22 @@ fn main() {
         }
     }
     // Message archive for following reply chains, per chat
-    let mut archive = Archive::default();
+    let mut archive = if std::env::var("SIGNAL_HISTORY").as_deref() == Ok("true") {
+        assert!(
+            config.state_key != config.webui_api_key && config.state_key.len() >= 32,
+            "SIGNAL_HISTORY requires an independent BOT_STATE_KEY of at least 32 bytes"
+        );
+        Archive::open(retention::Vault::new(
+            std::path::Path::new(&store_path),
+            &config.state_key,
+            &bot_uuid,
+        ))
+    } else {
+        Archive::default()
+    };
     let mut next_scheduled = scheduler::next_run_timestamp(config.schedule);
     let mut groups = groups;
+    archive.group_timers(&groups);
     let mut last_group_refresh: u64 = 0;
     // People seen per group as (display name, uuid), so the bot's "@Name" becomes a real tag
     let mut people: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -214,10 +228,11 @@ fn main() {
     let mut reply_budget = ReplyBudget::new(3, 60);
     let mut declined_logged = 0;
     let mut typing = Typing::default();
-    let mut pending: HashMap<String, Pending> = HashMap::new();
+    let mut pending: HashMap<String, crypto::Private> = HashMap::new();
     // Handle events drained during generation in the next round.
-    let mut deferred_messages: Vec<signal::Message> = Vec::new();
+    let mut deferred_messages: Vec<(String, crypto::Private)> = Vec::new();
     let mut deferred_reactions: Vec<signal::Reaction> = Vec::new();
+    let mut changes = Vec::new();
     let mut deferred_files: Vec<String> = Vec::new();
 
     // Event loop: one round per batch of pushed messages, or per idle tick
@@ -227,6 +242,7 @@ fn main() {
         let now = scheduler::now_timestamp();
         if now - last_group_refresh > config.group_refresh_interval {
             if let Ok(new_groups) = signal::list_groups() {
+                archive.group_timers(&new_groups);
                 if !new_groups.is_empty() && new_groups.len() != groups.len() {
                     println!(
                         "Groups updated: {} -> {} group(s)",
@@ -247,7 +263,7 @@ fn main() {
         // Every received file is deleted from signal-cli's storage once this round is handled
         let mut received_files: Vec<String> = std::mem::take(&mut deferred_files);
         // Wait up to a tick for a message, then take whatever else is already queued
-        let mut messages: Vec<signal::Message> = std::mem::take(&mut deferred_messages);
+        let mut messages = std::mem::take(&mut deferred_messages);
         let mut reactions: Vec<signal::Reaction> = std::mem::take(&mut deferred_reactions);
         while messages.len() < MAX_BATCH {
             match signal::next_event() {
@@ -255,8 +271,9 @@ fn main() {
                     if let Some(env) = signal::envelope(&n) {
                         typing.observe(env, &own_ids, Instant::now());
                         received_files.extend(signal::attachment_ids(env));
-                        messages.extend(signal::parse_envelope(env, &own_ids));
+                        messages.extend(signal::parse_envelope(env, &own_ids).map(queue_message));
                         reactions.extend(signal::parse_reaction(env, &own_ids));
+                        changes.extend(retention::change(env));
                     }
                 }
                 Ok(rpc::Event::Idle) => break,
@@ -271,9 +288,49 @@ fn main() {
             println!("Received {} message(s)", messages.len());
         }
 
+        let mut invalidated = archive.expire(retention::now());
+        for (chat, change) in changes.drain(..) {
+            // A deletion can be in the same receive batch as its target.
+            if let retention::Change::Delete(q) | retention::Change::Edit(q, _) = &change {
+                messages.retain_mut(|(c, body)| {
+                    if *c != chat {
+                        return true;
+                    }
+                    let mut m: signal::Message = body.read();
+                    if m.timestamp != q.id
+                        || (m.sender != q.author && m.sender_uuid.as_ref() != Some(&q.author))
+                    {
+                        return true;
+                    }
+                    if let retention::Change::Edit(_, text) = &change {
+                        m.text.clone_from(text);
+                        *body = crypto::Private::new(&m);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            if archive.change(&chat, change) {
+                invalidated.push(chat);
+            }
+        }
+        for chat in invalidated {
+            agent::clear_media(&chat);
+            sessions.reset(&chat);
+            let graph = archive.graph(&chat);
+            // A compacted summary or draft may refer to a now-deleted node.
+            if let Some(sealed) = pending.remove(&chat) {
+                let mut turn: Pending = sealed.read();
+                if turn.refresh(graph) {
+                    pending.insert(chat, crypto::Private::new(&turn));
+                }
+            }
+        }
+
         // Collect commands and store regular messages
         let mut commands: Vec<(String, Command, String)> = Vec::new();
-        let mut incoming = Vec::new();
+        let mut incoming: Vec<(String, crypto::Private)> = Vec::new();
 
         // A call's transcript joins the DM conversation, so the chat remembers it
         for (chat, transcript) in call::take_finished() {
@@ -281,14 +338,14 @@ fn main() {
                 "[Transcript of the voice call you just had with them]\n{}",
                 transcript
             );
-            let log = sessions.log(&chat);
-            push_user_line(log, &record);
-            call::note_history(&chat, "", log);
+            let mut log = call::history(&chat).1;
+            push_user_line(&mut log, &record);
+            call::note_history(&chat, "", &log, archive.graph(&chat).deadline());
         }
         for (chat, note) in agent::take_delivered() {
-            let log = sessions.log(&chat);
+            let mut log = call::history(&chat).1;
             log.push(memory::ChatMessage::new("assistant", &note));
-            call::note_history(&chat, "", log);
+            call::note_history(&chat, "", &log, archive.graph(&chat).deadline());
         }
 
         // The bot's own messages, so reply chains through its answers can be followed
@@ -297,18 +354,22 @@ fn main() {
         }
         // Reactions become part of the reacted message, as the model sees it
         for r in &reactions {
-            if let Some(m) = store
-                .get_mut(&r.chat)
-                .and_then(|v| v.iter_mut().rfind(|m| m.timestamp == r.target_timestamp))
-            {
-                signal::apply_reaction(m, r);
-            }
-            if let Some(m) = archive.get_mut(&r.chat, r.target_timestamp) {
-                signal::apply_reaction(m, r);
-            }
+            archive.react(r);
         }
 
-        for mut msg in messages {
+        for (_, body) in messages {
+            let mut msg: signal::Message = body.read();
+            msg.ttl = msg.ttl.or_else(|| archive.observed_timer(&chat_of(&msg)));
+            if retention::deadline(&msg) <= retention::now() {
+                continue;
+            }
+            if msg.group_id.is_none() && !dm_allowed(&config, &msg) {
+                if declined_logged < DECLINED_LOG_LIMIT {
+                    declined_logged += 1;
+                    eprintln!("No reply: a DM from someone not in DM_ALLOW");
+                }
+                continue;
+            }
             // Skip bot's own messages
             if msg.sender == config.signal_phone
                 || msg.sender_uuid.as_deref() == Some(bot_uuid.as_str())
@@ -323,9 +384,21 @@ fn main() {
                 name_mentions(known, &mut msg, &bot_uuid);
                 call::note_people(&g, known);
             }
-            // Archive every message for reply chain lookups
-            if !msg.text.is_empty() {
-                archive.insert(&chat_of(&msg), msg.clone());
+            // Remember the observed timer even for commands and attachment-only messages.
+            if let Some(ttl) = msg.ttl {
+                archive.change(&chat_of(&msg), retention::Change::Timer(msg.timestamp, ttl));
+            }
+            if (msg.group_id.is_none() || msg.mentions_bot)
+                && matches!(extract_command(&msg.text, &msg.quote), Command::Reset)
+            {
+                let chat = chat_of(&msg);
+                for (_, earlier) in incoming.iter().filter(|(c, _)| c == &chat) {
+                    archive.insert(&chat, earlier.read());
+                }
+                incoming.retain(|(c, _)| c != &chat);
+                archive.forget(&chat);
+                agent::clear_media(&chat);
+                store.remove(&chat);
             }
             let user_name = sender_label(&msg).to_string();
             let images: Vec<signal::Attachment> = msg
@@ -362,7 +435,7 @@ fn main() {
                         // A card upload's caption isn't a chat message
                         Command::Unknown if has_files && viewed.is_empty() => {}
                         Command::Unknown => {
-                            incoming.push((group_id, msg));
+                            incoming.push(queue_message(msg));
                         }
                         cmd => commands.push((group_id, cmd, user_name)),
                     }
@@ -415,17 +488,10 @@ fn main() {
                 if msg.text.is_empty() {
                     continue;
                 }
-                incoming.push((group_id, msg));
+                incoming.push(queue_message(msg));
             } else {
                 // Direct message — no @mention needed
                 let sender = msg.sender.clone();
-                if !dm_allowed(&config, &msg) {
-                    if declined_logged < DECLINED_LOG_LIMIT {
-                        declined_logged += 1;
-                        eprintln!("No reply: a DM from someone not in DM_ALLOW");
-                    }
-                    continue;
-                }
                 acknowledge(&config, &msg);
                 agent::note_dm_sender(&sender, msg.sender_uuid.as_deref());
                 if !images.is_empty() {
@@ -462,7 +528,7 @@ fn main() {
                 match cmd {
                     Command::Unknown => {
                         // Not a command — treat as LLM chat
-                        incoming.push((sender, msg));
+                        incoming.push(queue_message(msg));
                     }
                     _ => {
                         // It's a command — route it, reply to sender
@@ -475,8 +541,6 @@ fn main() {
         for id in &received_files {
             signal::delete_attachment(&config.attachments_dir, id);
         }
-
-        archive.trim();
 
         // Process commands (from both groups and DMs)
         for (target_id, cmd, user_name) in &commands {
@@ -532,8 +596,8 @@ fn main() {
                              *{}connection* — List hosts; *{}connection <n>* — Pick one\n\
                              *{}voices* — List voices; *{}voice <name>* — Pick one\n\
                              *{}stay* — Join the conversation and listen\n\
-                             *{}shut* — Leave and wipe session memory\n\
-                             *{}reset* — Forget the conversation and start fresh\n\
+                             *{}shut* — Turn off stay mode\n\
+                             *{}forget* — Hide previous branches until quoted\n\
                              {}\
                              *{}list characters* — Show this chat's character cards\n\
                              *{}persona <n>* — Speak as character n (0 = plain me)\n\
@@ -769,14 +833,14 @@ fn main() {
                 }
                 Command::Summarize => {
                     let model = &webui::chat_models(group_models.get(target_id), &config.model);
-                    if let Some(stored) = store.remove(target_id) {
+                    if let Some(ids) = store.remove(target_id) {
                         send_typing(&config, send_id);
                         println!("Summarization requested");
                         summarize_and_send(
                             &config,
                             send_id,
                             context_name,
-                            &stored,
+                            &ids,
                             model,
                             &task_prompt(&config.summary_prompt),
                             &archive,
@@ -855,24 +919,21 @@ fn main() {
                 Command::Reset => {
                     pending.remove(target_id);
                     sessions.reset(target_id);
-                    archive.forget(target_id);
+
                     println!("Conversation reset");
                     let _ = signal::send_message(
                         send_id,
-                        "Fresh start: I've forgotten our conversation so far.",
+                        "Fresh start. Earlier branches stay hidden unless explicitly quoted.",
                     );
                 }
                 Command::Shut => {
                     if sessions.is_stay_active(target_id) {
                         pending.remove(target_id);
                         sessions.end_stay(target_id);
-                        archive.forget(target_id);
+
                         group_models.remove(&stay_key(target_id));
                         println!("Stay mode deactivated");
-                        let _ = signal::send_message(
-                            send_id,
-                            "Session ended. All conversation memory wiped.",
-                        );
+                        let _ = signal::send_message(send_id, "Stay mode off.");
                     } else {
                         let _ = signal::send_message(
                             send_id,
@@ -903,7 +964,7 @@ fn main() {
                                 // A new persona starts a fresh conversation
                                 pending.remove(target_id);
                                 sessions.reset(target_id);
-                                archive.forget(target_id);
+
                                 println!("Persona switched to {}", n);
                                 match n {
                                     0 => format!("Persona off. I'm plain {} again.", config.bot_name),
@@ -954,7 +1015,7 @@ fn main() {
                                     if before == n {
                                         pending.remove(target_id);
                                         sessions.reset(target_id);
-                                        archive.forget(target_id);
+
                                         reply.push_str(&format!(
                                             " It was the active persona, so I'm plain {} again.",
                                             config.bot_name
@@ -979,13 +1040,18 @@ fn main() {
 
         // Route in arrival order. Passive conversation can update an outstanding
         // answer without becoming the person it should be addressed to.
-        for (chat, msg) in incoming {
+        for (chat, body) in incoming {
+            let msg: signal::Message = body.read();
+            if retention::deadline(&msg) <= retention::now() {
+                continue;
+            }
             archive.insert(&chat, msg.clone());
             let group = msg.group_id.is_some();
             let stay = sessions.is_stay_active(&chat);
             let persona = cards.persona(&chat) != 0;
             if group {
-                store.entry(chat.clone()).or_default().push(msg.clone());
+                let id = archive.graph(&chat).id(&msg).unwrap();
+                store.entry(chat.clone()).or_default().push(id);
             }
             if stay {
                 sessions.touch_stay(&chat);
@@ -995,32 +1061,35 @@ fn main() {
                 || (stay
                     && called_by_name(&msg.text, &config.bot_name, cards.active(&chat).as_ref()));
             if addressed || pending.contains_key(&chat) {
-                pending.entry(chat).or_default().push(msg, addressed);
+                let mut turn: Pending = pending.remove(&chat).map(|p| p.read()).unwrap_or_default();
+                turn.push(msg, addressed);
+                pending.insert(chat, crypto::Private::new(&turn));
             } else if persona || stay {
-                let log = sessions.log(&chat);
+                let mut log = call::history(&chat).1;
                 let graph = archive.graph(&chat);
-                graph.append(log, &msg, false);
+                graph.append(&mut log, &msg, false);
                 memory::compact(
-                    log,
+                    &mut log,
                     &webui::chat_models(group_models.get(&chat), &config.model),
                     graph,
                 );
+                call::note_history(&chat, "", &log, graph.deadline());
             }
         }
         for chat in pending.keys() {
             sessions.touch_stay(chat);
         }
         for id in sessions.expire_idle_stays() {
-            archive.forget(&id);
             group_models.remove(&stay_key(&id));
-            let _ = signal::send_message(
-                &id,
-                "_Session ended (idle timeout). All conversation memory wiped._",
-            );
+            let _ = signal::send_message(&id, "_Stay mode off (idle timeout)._");
         }
 
         // A held draft never occupies the event loop or enters delivered history.
-        pending.retain(|chat, turn| {
+        pending.retain(|chat, sealed| {
+            let mut active: Pending = sealed.read();
+            let turn = &mut active;
+            let deadline = archive.graph(chat).deadline();
+            if deadline <= retention::now() { return true; }
             if turn.target().group_id.is_some() && turn.draft.is_none() {
                 turn.include_recent(chat, &archive);
             }
@@ -1033,12 +1102,15 @@ fn main() {
                     &mut deferred_reactions,
                     &mut deferred_files,
                     &mut typing,
+                    &mut changes,
                 ) {
                     eprintln!("{}", e);
                     std::process::exit(1);
                 }
-                !typing.blocked(chat, Instant::now())
-                    && !deferred_messages.iter().any(|m| chat_of(m) == *chat)
+                deadline > retention::now()
+                    && !changes.iter().any(|(c, _)| c == chat)
+                    && !typing.blocked(chat, Instant::now())
+                    && !deferred_messages.iter().any(|(c,_)| c == chat)
             };
             // Hold one turn instead of dropping direct questions at the group
             // loop limit. Neither waiting nor an interrupted send spends a slot.
@@ -1052,12 +1124,15 @@ fn main() {
             let known = people.get(chat).map(Vec::as_slice).unwrap_or_default();
             let persona = cards.active(chat);
             let model = webui::chat_models(group_models.get(chat), &config.model);
-            let log = sessions.log(chat);
+            let mut log = call::history(chat).1;
+            if log.is_empty() {
+                archive.graph(chat).restore_recent(&mut log, &turn.messages);
+            }
             if turn.dirty {
                 send_typing(&config, chat);
                 agent::set_requester(msg.sender_uuid.as_deref().unwrap_or(&msg.sender), user);
                 let graph = archive.graph(chat);
-                memory::compact(log, &model, graph);
+                memory::compact(&mut log, &model, graph);
                 let mut history = log.clone();
                 // The exact same immutable turns are committed after sending. Only
                 // the trailing focus, draft and relevant graph slice are transient.
@@ -1099,11 +1174,12 @@ fn main() {
                     let reply = persona.as_ref().map(|card| card.clean_reply(text));
                     conversation::outgoing(reply.as_deref().unwrap_or(text))
                 };
-                let answer = pages.complete(&model, &messages, chat).and_then(|text| {
+                let answer = pages.complete(&model, &messages, chat, &archive.chats[chat]).and_then(|text| {
                     if let Some(reply) = clean(&text) {
                         return Ok(reply);
                     }
                     // Retry without tools so completed actions cannot repeat.
+                    if deadline <= retention::now() { return Err("Chat context expired".into()); }
                     let mut retry = messages;
                     retry.push(memory::ChatMessage::new(
                         "user",
@@ -1123,6 +1199,8 @@ fn main() {
                     }
                 });
                 turn.dirty = false;
+                *sealed = crypto::Private::new(turn);
+                call::note_history(chat, sender_label(turn.target()), &log, deadline);
             }
             if !ready() {
                 return true;
@@ -1135,15 +1213,15 @@ fn main() {
                 reply_budget.record(chat, scheduler::now_timestamp());
             }
             for m in &turn.messages {
-                archive.graph(chat).append(log, m, false);
+                archive.graph(chat).append(&mut log, m, false);
             }
             for (dest, sent) in signal::take_sent() {
                 archive.insert(&dest, sent.clone());
                 if dest == *chat {
-                    archive.graph(chat).append(log, &sent, true);
+                    archive.graph(chat).append(&mut log, &sent, true);
                 }
             }
-            call::note_history(chat, sender_label(turn.target()), log);
+            call::note_history(chat, sender_label(turn.target()), &log, archive.graph(chat).deadline());
             false
         });
 
@@ -1153,7 +1231,7 @@ fn main() {
             println!("--- Scheduled summarization ---");
             let internal_ids: Vec<String> = store.keys().cloned().collect();
             for internal_id in internal_ids {
-                if let Some(stored) = store.remove(&internal_id) {
+                if let Some(ids) = store.remove(&internal_id) {
                     let group = find_group(&groups, &internal_id);
                     let send_id = group.map(|g| g.id.as_str()).unwrap_or(internal_id.as_str());
                     let group_name = group.map(|g| g.name.as_str()).unwrap_or("unknown");
@@ -1166,7 +1244,7 @@ fn main() {
                         &config.scheduled_summary_prompt,
                     );
                     summarize_and_send(
-                        &config, send_id, group_name, &stored, model, &prompt, &archive,
+                        &config, send_id, group_name, &ids, model, &prompt, &archive,
                     );
                 }
             }
@@ -1308,6 +1386,10 @@ fn display_text(msg: &signal::Message) -> String {
 }
 
 /// The chat a received message belongs to: its group, or the DM with its sender.
+fn queue_message(msg: signal::Message) -> (String, crypto::Private) {
+    (chat_of(&msg), crypto::Private::new(&msg))
+}
+
 fn chat_of(msg: &signal::Message) -> String {
     msg.group_id.clone().unwrap_or_else(|| msg.sender.clone())
 }
@@ -1887,10 +1969,11 @@ fn file_slug(name: &str) -> String {
 /// Nothing is interpreted here: the next round handles messages, reactions and files normally.
 fn drain_deferred_events(
     own_ids: &[&str],
-    messages: &mut Vec<signal::Message>,
+    messages: &mut Vec<(String, crypto::Private)>,
     reactions: &mut Vec<signal::Reaction>,
     files: &mut Vec<String>,
     typing: &mut Typing,
+    changes: &mut Vec<(String, retention::Change)>,
 ) -> Result<(), String> {
     loop {
         match signal::next_event_now()? {
@@ -1898,8 +1981,9 @@ fn drain_deferred_events(
                 if let Some(env) = signal::envelope(&n) {
                     typing.observe(env, own_ids, Instant::now());
                     files.extend(signal::attachment_ids(env));
-                    messages.extend(signal::parse_envelope(env, own_ids));
+                    messages.extend(signal::parse_envelope(env, own_ids).map(queue_message));
                     reactions.extend(signal::parse_reaction(env, own_ids));
+                    changes.extend(retention::change(env));
                 }
             }
             rpc::Event::Idle => return Ok(()),
@@ -2109,7 +2193,7 @@ fn build_reply_chain(chat: &str, start_quote: &signal::Quote, archive: &Archive)
     }
     chain.extend(
         path.into_iter()
-            .map(|m| format!("{}: {}", sender_label(m), display_text(m))),
+            .map(|m| format!("{}: {}", sender_label(&m), display_text(&m))),
     );
     chain
 }
@@ -2272,46 +2356,58 @@ fn summarize_and_send(
     config: &config::Config,
     group_id: &str,
     group_name: &str,
-    messages: &[signal::Message],
+    ids: &[usize],
     model: &str,
     system_prompt: &str,
     archive: &Archive,
 ) {
-    if messages.is_empty() {
+    let Some(graph) = archive.chats.get(group_id) else {
+        return;
+    };
+    let mut count = 0;
+    let mut summary = String::new();
+    let mut remaining = ids
+        .iter()
+        .copied()
+        .filter(|id| graph.visible(*id) && graph.nodes.contains_key(id))
+        .peekable();
+    // Never reconstruct the weekly message store as a plaintext Vec. Fold one
+    // prompt-sized page at a time, invalidating the result on expiry.
+    while remaining.peek().is_some() {
+        let mut page = String::new();
+        for id in remaining.by_ref() {
+            if graph.deadline() <= retention::now() {
+                return;
+            }
+            let m = graph.message(id);
+            page.push_str(&format_transcript(&[m], archive));
+            page.push('\n');
+            count += 1;
+            if page.len() >= 48000 {
+                break;
+            }
+        }
+        let user_prompt=format!("Summarize the group {group_name:?}. Incorporate any earlier notes: {summary}\n\n{page}");
+        let Ok(answer) = webui::chat(
+            &config.webui_host,
+            config.webui_port,
+            &config.webui_api_key,
+            model,
+            system_prompt,
+            &user_prompt,
+        ) else {
+            eprintln!("Summarization failed");
+            return;
+        };
+        let Some(clean) = conversation::outgoing(&answer) else {
+            return;
+        };
+        summary = clean;
+    }
+    if count == 0 || graph.deadline() <= retention::now() {
         return;
     }
-
-    println!(
-        "Summarizing {} message(s) with model '{}'",
-        messages.len(),
-        model
-    );
-    let transcript = format_transcript(messages, archive);
-    let user_prompt = format!(
-        "Summarize these messages from the group \"{}\":\n\n{}",
-        group_name, transcript
-    );
-
-    let summary = match webui::chat(
-        &config.webui_host,
-        config.webui_port,
-        &config.webui_api_key,
-        model,
-        system_prompt,
-        &user_prompt,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Summarization failed: {}", e);
-            return;
-        }
-    };
-
-    let formatted = format!(
-        "**Chat Summary**\n\n{}\n\n_({} messages summarized)_",
-        summary,
-        messages.len()
-    );
+    let formatted = format!("**Chat Summary**\n\n{summary}\n\n_({count} messages summarized)_");
 
     match signal::send_message(group_id, &formatted) {
         Ok(()) => println!("Summary sent"),
@@ -2515,11 +2611,11 @@ fn format_transcript(messages: &[signal::Message], archive: &Archive) -> String 
             // Try to get the quoted author's display name from archive
             let quoted_name = if quote.id != 0 {
                 match archive.resolve(&chat_of(msg), quote) {
-                    Some(m) => sender_label(m),
-                    None => person_name(Some(&quote.author)),
+                    Some(m) => sender_label(&m).to_owned(),
+                    None => person_name(Some(&quote.author)).to_owned(),
                 }
             } else {
-                person_name(Some(&quote.author))
+                person_name(Some(&quote.author)).to_owned()
             };
             let short_quote: String = quote.text.chars().take(80).collect();
             let ellipsis = if quote.text.len() > 80 { "..." } else { "" };
@@ -2809,6 +2905,7 @@ mod tests {
             reactions: Vec::new(),
             voice_note: false,
             sticker: None,
+            ttl: None,
         }
     }
 
@@ -2838,6 +2935,7 @@ mod tests {
             reactions: Vec::new(),
             voice_note: false,
             sticker: None,
+            ttl: None,
         }
     }
 
@@ -3462,6 +3560,7 @@ mod tests {
             reactions: Vec::new(),
             voice_note: false,
             sticker: None,
+            ttl: None,
         };
         assert!(msg.group_id.is_none()); // DM
     }

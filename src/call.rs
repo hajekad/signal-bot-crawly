@@ -73,23 +73,50 @@ pub struct Settings {
 }
 
 /// Each DM's conversation as the main loop last left it: (their name, messages).
-type Histories = HashMap<String, (String, Vec<ChatMessage>)>;
+type Histories = HashMap<String, (i64, crate::crypto::Private)>;
 static HISTORIES: Mutex<Option<Histories>> = Mutex::new(None);
 /// Calls that ended, as (chat, transcript), for the main loop to add to the conversation.
-static FINISHED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static FINISHED: Mutex<Vec<crate::crypto::Private>> = Mutex::new(Vec::new());
 
 /// The main loop's latest copy of a DM conversation, so a call can pick it up.
-pub fn note_history(chat: &str, name: &str, messages: &[ChatMessage]) {
+pub fn note_history(chat: &str, name: &str, messages: &[ChatMessage], deadline: i64) {
     let mut h = HISTORIES.lock().unwrap_or_else(|e| e.into_inner());
-    h.get_or_insert_with(HashMap::new)
-        .insert(chat.to_string(), (name.to_string(), messages.to_vec()));
+    let map = h.get_or_insert_with(HashMap::new);
+    if messages.is_empty() {
+        map.remove(chat);
+        return;
+    }
+    let rows: Vec<_> = messages
+        .iter()
+        .map(|m| (&m.role, &m.content, m.node))
+        .collect();
+    map.insert(
+        chat.into(),
+        (deadline, crate::crypto::Private::new(&(name, rows))),
+    );
 }
 
-fn history(chat: &str) -> (String, Vec<ChatMessage>) {
+pub fn history(chat: &str) -> (String, Vec<ChatMessage>) {
     let h = HISTORIES.lock().unwrap_or_else(|e| e.into_inner());
-    h.as_ref()
-        .and_then(|m| m.get(chat).cloned())
-        .unwrap_or_default()
+    let Some((_, sealed)) = h
+        .as_ref()
+        .and_then(|h| h.get(chat))
+        .filter(|(t, _)| *t > crate::retention::now())
+    else {
+        return Default::default();
+    };
+    type Row = (String, String, Option<usize>);
+    let (name, rows): (String, Vec<Row>) = sealed.read();
+    (
+        name,
+        rows.into_iter()
+            .map(|(role, content, node)| ChatMessage {
+                role,
+                content,
+                node,
+            })
+            .collect(),
+    )
 }
 
 /// Who a planned call goes to.
@@ -255,8 +282,10 @@ pub fn people(chat: &str) -> Vec<(String, String)> {
 }
 
 /// Transcripts of calls that ended since the last look, as (chat, transcript).
-pub fn take_finished() -> Vec<(String, String)> {
+pub fn take_finished() -> impl Iterator<Item = (String, String)> {
     std::mem::take(&mut *FINISHED.lock().unwrap_or_else(|e| e.into_inner()))
+        .into_iter()
+        .map(|m| m.read())
 }
 
 /// Answer calls from now on (a thread with its own connection to signal-cli).
@@ -867,7 +896,7 @@ struct Call {
     song_running: AtomicBool,
     hang_up: AtomicBool,
     /// The call so far, for the conversation afterwards
-    transcript: Mutex<Vec<String>>,
+    transcript: Mutex<Vec<crate::crypto::Private>>,
 }
 
 impl Call {
@@ -1414,7 +1443,7 @@ impl Call {
         self.transcript
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(line);
+            .push(crate::crypto::Private::new(&line));
     }
 
     /// The models for this call: `CALL_MODEL`, or the chat's own (its pick, or the default).
@@ -1480,10 +1509,10 @@ impl Call {
                 self.voice.lock().unwrap_or_else(|e| e.into_inner()).name
             );
         }
-        let (name, prior) = if self.group {
-            ("everyone".to_string(), Vec::new())
+        let name = if self.group {
+            "everyone".to_string()
         } else {
-            history(&self.chat)
+            history(&self.chat).0
         };
         let name = if name.is_empty() {
             "them".to_string()
@@ -1495,7 +1524,7 @@ impl Call {
         if self.group && self.planned.is_some() && !self.wait_for_people() {
             return self.wrap_up();
         }
-        let mut turns: Vec<ChatMessage> = Vec::new();
+        let mut turns: Vec<crate::crypto::Private> = Vec::new();
         // Notes and words not answered yet
         let mut pending: Vec<String> = vec![self.opening()];
         let mut respond = true;
@@ -1533,7 +1562,7 @@ impl Call {
                 }
                 let user_turn = pending.join("\n");
                 pending.clear();
-                turns.push(ChatMessage::new("user", &user_turn));
+                turns.push(crate::crypto::Private::new(&("user", &user_turn)));
                 // Someone addressed: speak even if more audio arrives. Otherwise an interruption
                 // can keep restarting the answer forever and the call goes quiet.
                 let force = addressed;
@@ -1542,16 +1571,15 @@ impl Call {
                 if std::env::var("CALL_TRACE").is_ok() {
                     eprintln!("Call timing: answer started (addressed={})", force);
                 }
-                let mut result =
-                    self.answer(&model, persona.as_ref(), &name, &prior, &turns, force);
+                let mut result = self.answer(&model, persona.as_ref(), &name, &turns, force);
                 if force
                     && matches!(&result, Ok((r, _)) if voice::speakable(r, persona.is_some()).0.is_empty())
                 {
-                    turns.push(ChatMessage::new(
+                    turns.push(crate::crypto::Private::new(&(
                         "user",
                         "[They addressed you and are waiting. Answer their whole last message out                          loud now; [silent] is not an answer.]",
-                    ));
-                    result = self.answer(&model, persona.as_ref(), &name, &prior, &turns, true);
+                    )));
+                    result = self.answer(&model, persona.as_ref(), &name, &turns, true);
                 }
                 match result {
                     // Newer words came in before the answer was out (and before any of it was
@@ -1571,7 +1599,7 @@ impl Call {
                         if std::env::var("CALL_TRACE").is_ok() {
                             eprintln!("Call reply: {}", reply);
                         }
-                        turns.push(ChatMessage::new("assistant", &reply));
+                        turns.push(crate::crypto::Private::new(&("assistant", &reply)));
                         let (spoken, links) = voice::speakable(&reply, persona.is_some());
                         if !spoken.is_empty() {
                             self.log(format!(
@@ -1782,6 +1810,9 @@ impl Call {
             .transcript
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|line| line.read::<String>())
+            .collect::<Vec<_>>()
             .join("\n");
         let _ = self.show_frame(None);
         // Never picked up: what was made ahead was never heard
@@ -1794,7 +1825,7 @@ impl Call {
         FINISHED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((self.chat.clone(), transcript));
+            .push(crate::crypto::Private::new(&(&self.chat, transcript)));
     }
 
     /// A call someone asked for in another chat: a short report goes there.
@@ -1926,11 +1957,23 @@ impl Call {
         model: &str,
         persona: Option<&tavern::Card>,
         name: &str,
-        prior: &[ChatMessage],
-        turns: &[ChatMessage],
+        turns: &[crate::crypto::Private],
         force: bool,
     ) -> Result<(String, Option<bool>), String> {
-        let history: Vec<ChatMessage> = prior.iter().chain(turns.iter()).cloned().collect();
+        // A deletion or forget during a call must also invalidate its chat prefix.
+        let mut history = if self.group {
+            Vec::new()
+        } else {
+            history(&self.chat).1
+        };
+        history.extend(turns.iter().map(|row| {
+            let (role, content) = row.read();
+            ChatMessage {
+                role,
+                content,
+                node: None,
+            }
+        }));
         let me = self.settings.bot_name.clone();
         let rules = if self.group {
             format!("{} {}", call_rules(), group_call_rules())
@@ -1973,6 +2016,7 @@ impl Call {
         let voicer = Voicer::new(self.clone(), persona.cloned(), force);
         let on_text = |piece: &str| voicer.take(piece);
         let hooks = agent::Hooks {
+            deadline: i64::MAX,
             extra_tools: call_tools(),
             tweak: &add_chat_note,
             run: &run,

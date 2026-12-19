@@ -9,6 +9,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Where the daemon listens: `signal-cli daemon --socket PATH` or `--tcp HOST:PORT`.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,7 +82,7 @@ pub struct Rpc {
     /// Bytes read but not yet terminated by a newline. Survives read timeouts,
     /// so a line split across two reads is never lost.
     buf: Vec<u8>,
-    pending: VecDeque<Value>,
+    pending: VecDeque<crate::crypto::Private>,
     next_id: u64,
     tick: Duration,
 }
@@ -116,11 +117,13 @@ impl Rpc {
         if !params.is_null() {
             request["params"] = params;
         }
-        let line = request.to_string() + "\n";
+        let line = Zeroizing::new(request.to_string() + "\n");
+        drop(request);
         self.conn
             .write_all(line.as_bytes())
             .and_then(|_| self.conn.flush())
             .map_err(|e| format!("write {}: {}", method, e))?;
+        drop(line);
 
         let deadline = Instant::now() + CALL_TIMEOUT;
         loop {
@@ -139,7 +142,7 @@ impl Rpc {
                 return Ok(msg["result"].clone());
             }
             if !msg["method"].is_null() {
-                self.pending.push_back(msg);
+                self.pending.push_back(crate::crypto::Private::new(&msg));
             }
             // Anything else is a stale response to a call that already timed out.
         }
@@ -148,7 +151,7 @@ impl Rpc {
     /// The next notification, or `Idle` once the read timeout passes.
     pub fn next_event(&mut self) -> Result<Event, String> {
         if let Some(msg) = self.pending.pop_front() {
-            return Ok(Event::Notification(msg));
+            return Ok(Event::Notification(msg.read()));
         }
         loop {
             match self.read_message()? {
@@ -183,13 +186,17 @@ impl Rpc {
     fn read_message(&mut self) -> Result<Option<Value>, String> {
         loop {
             if let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = self.buf.drain(..=nl).collect();
-                let text = String::from_utf8_lossy(&line);
-                let text = text.trim();
-                if text.is_empty() {
+                let line = &self.buf[..nl];
+                let parsed = (!line.iter().all(u8::is_ascii_whitespace))
+                    .then(|| serde_json::from_slice(line));
+                let remaining = self.buf.len() - nl - 1;
+                self.buf.copy_within(nl + 1.., 0);
+                self.buf[remaining..].zeroize();
+                self.buf.truncate(remaining);
+                let Some(parsed) = parsed else {
                     continue;
-                }
-                match serde_json::from_str(text) {
+                };
+                match parsed {
                     Ok(v) => return Ok(Some(v)),
                     // Never log the line itself: it may be a message
                     Err(e) => {
@@ -201,7 +208,10 @@ impl Rpc {
             let mut chunk = [0u8; 65536];
             match self.conn.read(&mut chunk) {
                 Ok(0) => return Err("signal-cli closed the connection".to_string()),
-                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    chunk[..n].zeroize();
+                }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     return Ok(None)
                 }

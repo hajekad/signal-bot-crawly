@@ -14,6 +14,51 @@ use sha2::Sha256;
 const MAGIC: &[u8; 4] = b"CRW2";
 const NONCE_LEN: usize = 24;
 
+/// Separate the archive from settings and from other Signal accounts.
+pub fn derive(secret: &str, scope: &[u8]) -> String {
+    use base64::Engine;
+    let mut key = [0; 32];
+    Hkdf::<Sha256>::new(Some(b"crawly history v1"), secret.as_bytes())
+        .expand(scope, &mut key)
+        .expect("fixed HKDF output");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
+}
+
+/// Ephemeral working state. Never write these buffers or this key to disk.
+#[derive(Clone)]
+pub struct Private(Vec<u8>);
+
+impl Private {
+    fn key() -> &'static str {
+        static KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(XNonce::generate())
+        });
+        &KEY
+    }
+
+    pub fn new<T: serde::Serialize + ?Sized>(value: &T) -> Self {
+        Self(seal(
+            Self::key(),
+            &zeroize::Zeroizing::new(serde_json::to_vec(value).expect("serialize working state")),
+        ))
+    }
+
+    pub fn read<T: serde::de::DeserializeOwned>(&self) -> T {
+        serde_json::from_slice(&zeroize::Zeroizing::new(
+            open(Self::key(), &self.0).expect("authenticate working state"),
+        ))
+        .expect("decode working state")
+    }
+
+    pub fn bytes(data: &[u8]) -> Self {
+        Self(seal(Self::key(), data))
+    }
+    pub fn open_bytes(&self) -> Vec<u8> {
+        open(Self::key(), &self.0).expect("authenticate working bytes")
+    }
+}
+
 fn cipher(secret: &str) -> XChaCha20Poly1305 {
     let hk = Hkdf::<Sha256>::new(Some(b"signal-bot-crawly state v2"), secret.as_bytes());
     let mut key = [0u8; 32];

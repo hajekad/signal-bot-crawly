@@ -1,10 +1,5 @@
-//! Ephemeral conversation sessions, held only in the bot's memory.
-//!
-//! - `stay` mode: one session per group
-//! - DMs: one session per sender
-//! - Sessions end on `shut`, idle timeout or bot restart; nothing is written anywhere, and no
-//!   chat is created in Open WebUI (the full history is sent with every request instead)
-
+//! Sealed working context shared by the chat and call channels. Retained
+//! Signal records have a separate lifetime governed by their own timers.
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -36,17 +31,12 @@ const MAX_SESSION_MESSAGES: usize = 96;
 /// Stay is a listening policy, not a second copy of the conversation.
 #[derive(Default)]
 pub struct SessionManager {
-    pub logs: HashMap<String, Vec<ChatMessage>>,
     stays: HashMap<String, u64>,
 }
 
 impl SessionManager {
-    pub fn log(&mut self, chat: &str) -> &mut Vec<ChatMessage> {
-        self.logs.entry(chat.into()).or_default()
-    }
     pub fn reset(&mut self, chat: &str) {
-        self.logs.remove(chat);
-        crate::call::note_history(chat, "", &[]);
+        crate::call::note_history(chat, "", &[], 0);
     }
     pub fn start_stay(&mut self, chat: &str) {
         self.stays
@@ -54,7 +44,6 @@ impl SessionManager {
     }
     pub fn end_stay(&mut self, chat: &str) {
         self.stays.remove(chat);
-        self.reset(chat);
     }
     pub fn is_stay_active(&self, chat: &str) -> bool {
         self.stays.contains_key(chat)
@@ -163,11 +152,11 @@ mod tests {
     #[test]
     fn session_has_one_log_across_stay_and_reset() {
         let mut mgr = SessionManager::default();
-        mgr.log("g").push(ChatMessage::new("user", "hi"));
+        crate::call::note_history("g", "", &[ChatMessage::new("user", "hi")], i64::MAX);
         mgr.start_stay("g");
-        assert_eq!(mgr.log("g").len(), 1);
+        assert_eq!(crate::call::history("g").1.len(), 1);
         mgr.reset("g");
-        assert!(mgr.log("g").is_empty() && mgr.is_stay_active("g"));
+        assert!(crate::call::history("g").1.is_empty() && mgr.is_stay_active("g"));
         mgr.start_stay("other");
         mgr.stays.insert("g".into(), 0);
         assert_eq!(mgr.expire_idle_stays(), vec!["g"]);

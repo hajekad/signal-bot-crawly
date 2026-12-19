@@ -9,12 +9,13 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct Group {
     pub name: String,
+    pub timer: Option<u64>,
     /// Base64 group id, the same value envelopes carry in `groupInfo.groupId`.
     pub id: String,
 }
 
 /// A quoted/replied-to message.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Quote {
     /// Timestamp of the quoted message, which is how Signal identifies it.
     pub id: i64,
@@ -23,8 +24,10 @@ pub struct Quote {
 }
 
 /// A message someone sent: text, files, or both.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Message {
+    /// Signal timer on this message. None for our own sends (inherit chat timer).
+    pub ttl: Option<u64>,
     /// Phone number when Signal shares it, otherwise the sender's UUID.
     pub sender: String,
     pub sender_name: Option<String>,
@@ -118,7 +121,7 @@ pub fn send_reaction(to: &str, emoji: &str, target: &Message) -> Result<(), Stri
 }
 
 /// A file received with a message.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Attachment {
     /// signal-cli's attachment id (also its file name on disk)
     pub id: String,
@@ -130,7 +133,7 @@ pub struct Attachment {
 }
 
 /// Someone tagged in a received message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Mention {
     pub name: String,
     pub uuid: String,
@@ -235,7 +238,7 @@ pub fn envelope(notification: &Value) -> Option<&Value> {
 /// and a mention of either addresses the bot.
 pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
     let dm = &env["dataMessage"];
-    if !dm.is_object() {
+    if !dm.is_object() || dm["viewOnce"] == true {
         return None;
     }
     let text = dm["message"].as_str().unwrap_or("").trim().to_string();
@@ -285,6 +288,7 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
     mentions.sort_by_key(|(start, _)| *start);
     let voice_note = text.is_empty() && attachments.iter().any(|a| a.voice_note);
     Some(Message {
+        ttl: dm["expiresInSeconds"].as_u64(),
         voice_note,
         sender,
         sender_name: first_str(env, &["sourceName"]),
@@ -384,6 +388,7 @@ pub fn parse_groups(result: &Value) -> Vec<Group> {
         .filter_map(|g| {
             let id = first_str(g, &["id"])?;
             Some(Group {
+                timer: g["messageExpirationTime"].as_u64(),
                 name: first_str(g, &["name"]).unwrap_or_else(|| "(unnamed)".to_string()),
                 id,
             })
@@ -609,7 +614,7 @@ pub fn send_reply_tagging(
 
 /// Messages the bot sent since the last `take_sent`, with their chat, for the reply-chain
 /// archive (memory only).
-static SENT: Mutex<Vec<(String, Message)>> = Mutex::new(Vec::new());
+static SENT: Mutex<Vec<crate::crypto::Private>> = Mutex::new(Vec::new());
 
 fn send_and_record(
     to: &str,
@@ -645,34 +650,39 @@ fn send_and_record_as(
     let res = call("send", params)?;
     if let Some(timestamp) = res["timestamp"].as_i64().filter(|_| !text.is_empty()) {
         let (uuid, name) = crate::bot_identity();
-        SENT.lock().unwrap_or_else(|e| e.into_inner()).push((
-            to.to_string(),
-            Message {
-                sender: uuid.clone(),
-                sender_name: Some(name.clone()),
-                text,
-                timestamp,
-                group_id: match Thread::of(to) {
-                    Thread::Group(g) => Some(g),
-                    Thread::Dm(_) => None,
+        SENT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(crate::crypto::Private::new(&(
+                to.to_string(),
+                Message {
+                    ttl: None,
+                    sender: uuid.clone(),
+                    sender_name: Some(name.clone()),
+                    text,
+                    timestamp,
+                    group_id: match Thread::of(to) {
+                        Thread::Group(g) => Some(g),
+                        Thread::Dm(_) => None,
+                    },
+                    mentions_bot: false,
+                    quote,
+                    sender_uuid: Some(uuid.clone()),
+                    mentions,
+                    attachments: Vec::new(),
+                    reactions: Vec::new(),
+                    voice_note: false,
+                    sticker: None,
                 },
-                mentions_bot: false,
-                quote,
-                sender_uuid: Some(uuid.clone()),
-                mentions,
-                attachments: Vec::new(),
-                reactions: Vec::new(),
-                voice_note: false,
-                sticker: None,
-            },
-        ));
+            )));
     }
     Ok(())
 }
 
 /// The bot's own messages sent since the last call, as (chat, message).
-pub fn take_sent() -> Vec<(String, Message)> {
+pub fn take_sent() -> impl Iterator<Item = (String, Message)> {
     std::mem::take(&mut *SENT.lock().unwrap_or_else(|e| e.into_inner()))
+        .into_iter()
+        .map(|m| m.read())
 }
 
 /// Send an image as an attachment, with a caption.

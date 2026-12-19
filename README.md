@@ -31,8 +31,7 @@ through open standards:
 
 ### Conversation
 
-- **In a DM** every message gets an answer; the conversation is remembered until it goes idle,
-  someone says `reset`, or the bot restarts.
+- **In a DM** every allowed sender can talk to the bot without a mention.
 - **In a group** it answers when tagged. With `stay` it reads along for context but only speaks
   when tagged, addressed by name, or answered in a reply to its own message. It leaves on `shut`
   or after six quiet minutes. After three replies in a minute it holds the next group answer
@@ -42,7 +41,7 @@ through open standards:
   Nearest context uses shortest paths with cost `1 / strength` per hop. A quote contributes
   3, a correction or contradiction 2, continuation 1.5, topic overlap up to 1, and a matching
   mention adds 0.5. Inferred links never set reply targets. Compaction also extracts topic
-  aliases and typed links; the model can page through the exact branch records in memory.
+  aliases and typed links; the model can page through exact retained branch records on demand.
   Stable tools and transcript precede the changing graph and draft for prompt-cache reuse. If an
   original is unavailable (for example after a restart), only Signal's embedded quote remains.
 - **Chat replies wait for typing indicators** from everyone in the chat to clear, plus ten
@@ -157,8 +156,8 @@ Everything above also works by just asking. These are shortcuts. In groups, tag 
 | `imagine <prompt>` | An image from exactly this prompt |
 | `models` / `use <model>` | List models / switch this chat's model |
 | `voices` / `voice <name>` | List voices / pick one for this chat or persona (`voice auto` lets the persona choose) |
-| `stay` / `shut` | Join the group conversation / leave it and forget it |
-| `reset` | Forget the conversation so far (also `/reset`, `forget`, `new chat`) |
+| `stay` / `shut` | Start / stop listening for direct addresses by name. Neither changes retention. |
+| `forget` | Clear the working context and hide earlier messages. Explicit replies can restore the quoted ancestry, not siblings (also `reset`, `/reset`, `new chat`). |
 | Reply + `is this true?` | Fact-check the replied-to thread |
 | `list characters` | This chat's character cards, numbered (0 = no persona) |
 | `persona <n>` / `persona` | Speak as character *n* (number or name, `0` = off) / show the current one |
@@ -172,9 +171,23 @@ Built for small groups of friends who don't want their chats anywhere they didn'
   `"provider": {"zdr": true, "data_collection": "deny"}`, so routers that support it only use
   providers that keep nothing and don't train on your data, and fail rather than fall back.
   Speech requests carry it too. Backends that reject unknown fields: `REQUIRE_ZDR=false`.
-- **Conversations live in memory only.** Nothing is created in Open WebUI's chat history.
-  Pending summary messages, calls, transcripts and planned calls are gone on restart.
-- **Nothing incriminating on disk.**
+- **Signal history is opt-in.** By default the archive disappears on restart. With
+  `SIGNAL_HISTORY=true`, the bot keeps a separate authenticated, encrypted record for each
+  retained message under `BOT_STORE_PATH` with the extension replaced by `.history`.
+  The state key and Signal account must stay stable. No prior history can be downloaded.
+  No Open WebUI chat is created. Drafts, call transcripts, working summaries, inferred
+  annotations and planned calls are not persisted. The local index is rebuilt on restart.
+- **Signal controls retention.** Zero timer means no age limit. For disappearing messages
+  the bot uses the message timestamp plus its timer, conservatively earlier than read-based
+  expiration. Changes apply to new messages; outgoing replies inherit the observed timer.
+  View-once messages are excluded. Received deletes for everyone remove the record; another
+  device's local-only deletion is invisible. The event loop removes expired files when
+  it next runs and checks again on startup. `forget` is a retrieval boundary, not erasure.
+- **Trust boundary.** Signal-cli decrypts on the host. The bot, Open WebUI and selected
+  provider process plaintext during use. The host can access keys, routing metadata and
+  working memory. File counts, sizes and times are visible. Keep the history directory
+  out of snapshots and backups: removing a file cannot erase copies elsewhere.
+- **Files and settings.**
   - Received files are encrypted as they arrive, with a key that exists only in signal-cli's
     memory. They are deleted after use, and unreadable after a restart.
   - Generated images are kept in memory and deleted from Open WebUI right after download.
@@ -301,6 +314,7 @@ Everything is set through environment variables. Only the first two are required
 | `CALL_TRACE` | off | Per-second call diagnostics: who is talking, audio levels, recognition queue, generation and playback. **While on, recognised speech and replies are logged too; use only for debugging** |
 | `CALL_MODEL` | the chat's | Models for calls instead, same format: e.g. without a slow thinking model, since calls need the first words fast |
 | `BOT_STATE_KEY` | the API key | Encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |
+| `SIGNAL_HISTORY` | `false` | Persist encrypted Signal messages across restarts. Requires a separate random `BOT_STATE_KEY` of at least 32 bytes. |
 | `BOT_STORE_PATH` | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; cards go in `cards/` next to it |
 | `BOT_NAME` | its Signal profile name | Only for a profile without a name |
 | `DM_ALLOW` | `*` (anyone) | Numbers or UUIDs that get answers in DMs, comma separated |

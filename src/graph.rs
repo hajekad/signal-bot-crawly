@@ -11,31 +11,35 @@ use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
 };
 
-fn terms(s: &str) -> BTreeSet<String> {
-    s.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 3)
-        .map(str::to_lowercase)
-        .collect()
-}
+use crate::{
+    crypto::Private,
+    retention::{self, Change, Files, Policy, Vault},
+};
+use std::hash::{BuildHasher, RandomState};
 
 #[derive(Default)]
 pub struct Archive {
     pub chats: HashMap<String, Graph>,
-    count: usize,
-    last_trim: usize,
+    vault: Option<Vault>,
 }
 
 #[derive(Default)]
 pub struct Graph {
-    // IDs grow in arrival order, even when a phone's clock runs behind.
     next: usize,
+    pub sizes: HashMap<usize, usize>,
+    policy: Policy,
+    files: Option<Files>,
+    volatile: HashMap<usize, Private>,
+    deadlines: BTreeSet<(i64, usize)>,
+    recalled: HashSet<usize>,
+    // Only routing metadata here. Message bodies are opened on demand.
     pub nodes: BTreeMap<usize, Message>,
     times: HashMap<i64, Vec<usize>>,
     replies: HashMap<i64, Vec<usize>>,
     people: HashMap<String, usize>,
-    words: HashMap<String, Vec<usize>>,
-    concepts: HashMap<String, Vec<usize>>,
-    // Direction and kind are preserved. Only distance treats links as symmetric.
+    hash: RandomState,
+    words: HashMap<u64, Vec<usize>>,
+    concepts: HashMap<u64, Vec<usize>>,
     links: BTreeMap<(usize, usize), (&'static str, f64)>,
 }
 
@@ -44,132 +48,275 @@ fn identity(m: &Message) -> &str {
 }
 
 impl Archive {
+    pub fn open(vault: Vault) -> Self {
+        let mut chats = HashMap::new();
+        vault
+            .restore(|chat, policy, files, ids| {
+                let mut g = Graph {
+                    next: policy.boundary,
+                    policy,
+                    files: Some(files),
+                    ..Default::default()
+                };
+                for id in ids {
+                    let m = g.message(id);
+                    g.next = g.next.max(id);
+                    if retention::deadline(&m) <= retention::now() {
+                        g.files.as_ref().unwrap().remove(id);
+                        continue;
+                    }
+                    g.index(id, m);
+                }
+                chats.insert(chat, g);
+            })
+            .expect("Cannot restore sealed Signal history");
+        Self {
+            chats,
+            vault: Some(vault),
+        }
+    }
     pub fn graph(&mut self, chat: &str) -> &mut Graph {
-        self.chats.entry(chat.into()).or_default()
+        self.chats.entry(chat.into()).or_insert_with(|| {
+            let mut g = Graph::default();
+            if let Some(v) = &self.vault {
+                v.policy(chat, &g.policy);
+                g.files = Some(v.chat(chat));
+            }
+            g
+        })
+    }
+    fn save_policy(&self, chat: &str) {
+        if let Some(v) = &self.vault {
+            v.policy(chat, &self.chats[chat].policy);
+        }
     }
     pub fn forget(&mut self, chat: &str) {
-        if let Some(g) = self.chats.remove(chat) {
-            self.count -= g.nodes.len();
+        let g = self.graph(chat);
+        g.policy.boundary = g.next;
+        g.recalled.clear();
+        g.links.clear();
+        g.words.clear();
+        g.concepts.clear();
+        self.save_policy(chat);
+    }
+    pub fn group_timers(&mut self, groups: &[crate::signal::Group]) {
+        let now = retention::now();
+        for group in groups {
+            if let Some(ttl) = group.timer {
+                self.timer(&group.id, now, ttl);
+            }
         }
     }
-    pub fn insert(&mut self, chat: &str, m: Message) {
-        let graph = self.graph(chat);
-        let n = graph.people.len() + 1;
-        graph.people.entry(identity(&m).into()).or_insert(n);
-        let id = if let Some(id) = graph.id(&m) {
-            // Attachment processing can enrich a previously indexed caption.
-            let old = &graph.nodes[&id];
-            if old.text == m.text && old.quote == m.quote {
-                graph.nodes.insert(id, m);
+    pub fn observed_timer(&self, chat: &str) -> Option<u64> {
+        self.chats.get(chat)?.policy.timer
+    }
+    fn timer(&mut self, chat: &str, ts: i64, ttl: u64) {
+        let g = self.graph(chat);
+        if ts >= g.policy.updated {
+            g.policy.updated = ts;
+            if g.policy.timer == Some(ttl) {
                 return;
             }
-            for word in terms(&old.text) {
-                if let Some(ids) = graph.words.get_mut(&word) {
-                    ids.retain(|n| *n != id);
+            g.policy.timer = Some(ttl);
+            self.save_policy(chat);
+        }
+    }
+    pub fn insert(&mut self, chat: &str, mut m: Message) {
+        if let Some(ttl) = m.ttl {
+            self.timer(chat, m.timestamp, ttl);
+        }
+        let g = self.graph(chat);
+        if g.id(&m).is_some() {
+            return;
+        }
+        m.ttl = m.ttl.or(g.policy.timer);
+        // A quote is an edge, not another copy surviving its parent's expiry.
+        if let Some(q) = &mut m.quote {
+            q.text = String::new();
+        }
+        m.attachments.clear();
+        g.next += 1;
+        g.save(g.next, m);
+    }
+    pub fn change(&mut self, chat: &str, change: Change) -> bool {
+        let (target, edit) = match change {
+            Change::Timer(ts, ttl) => {
+                self.timer(chat, ts, ttl);
+                return false;
+            }
+            Change::Delete(q) => (q, None),
+            Change::Edit(q, text) => (q, Some(text)),
+        };
+        let Some(g) = self.chats.get_mut(chat) else {
+            return false;
+        };
+        let Some(id) = g.resolve(&target) else {
+            return false;
+        };
+        let replacement = edit.map(|text| Message {
+            text,
+            ..g.message(id)
+        });
+        g.remove(id, replacement.is_none());
+        if let Some(m) = replacement {
+            g.save(id, m);
+        }
+        true
+    }
+    pub fn expire(&mut self, now: i64) -> Vec<String> {
+        let mut changed = Vec::new();
+        for (chat, g) in &mut self.chats {
+            if g.deadline() > now {
+                continue;
+            }
+            while let Some(&(t, id)) = g.deadlines.first() {
+                if t > now {
+                    break;
                 }
+                g.remove(id, true);
             }
-            if let Some(ids) = old
-                .quote
-                .as_ref()
-                .and_then(|q| graph.replies.get_mut(&q.id))
-            {
-                ids.retain(|n| *n != id);
-            }
-            for ids in graph.concepts.values_mut() {
-                ids.retain(|n| *n != id);
-            }
-            graph.links.retain(|(a, b), _| *a != id && *b != id);
-            id
-        } else {
-            graph.next += 1;
-            graph.times.entry(m.timestamp).or_default().push(graph.next);
-            graph.next
-        };
-        // Only index a message once, not once per prompt or tool round.
-        for (other, strength) in graph.matches(&m.text, id) {
-            graph.link(id, other, ("related_to", strength));
+            changed.push(chat.clone());
         }
-        for word in terms(&m.text) {
-            graph.words.entry(word).or_default().push(id);
-        }
-        if let Some(q) = &m.quote {
-            graph.replies.entry(q.id).or_default().push(id);
-        }
-        if graph.nodes.insert(id, m).is_none() {
-            self.count += 1;
-        }
+        changed
     }
-    pub fn get_mut(&mut self, chat: &str, ms: i64) -> Option<&mut Message> {
-        let graph = self.chats.get_mut(chat)?;
-        let [id] = graph.times.get(&ms)?.as_slice() else {
-            return None;
+    pub fn react(&mut self, r: &crate::signal::Reaction) {
+        let Some(g) = self.chats.get_mut(&r.chat) else {
+            return;
         };
-        graph.nodes.get_mut(id)
+        let Some(&[id]) = g.times.get(&r.target_timestamp).map(Vec::as_slice) else {
+            return;
+        };
+        let mut m = g.message(id);
+        crate::signal::apply_reaction(&mut m, r);
+        g.write(id, &m);
     }
-    pub fn resolve(&self, chat: &str, q: &Quote) -> Option<&Message> {
+    pub fn resolve(&self, chat: &str, q: &Quote) -> Option<Message> {
         let g = self.chats.get(chat)?;
-        g.nodes.get(&g.resolve(q)?)
+        Some(g.message(g.resolve(q)?))
     }
-    pub fn chain<'a>(
-        &'a self,
-        chat: &str,
-        first: &'a Quote,
-    ) -> (Vec<&'a Message>, Option<&'a Quote>) {
+    pub fn chain<'a>(&'a self, chat: &str, first: &'a Quote) -> (Vec<Message>, Option<&'a Quote>) {
         let Some(g) = self.chats.get(chat) else {
             return (vec![], Some(first));
         };
         let (path, missing) = g.path(first);
-        (path.iter().map(|id| &g.nodes[id]).collect(), missing)
-    }
-    // Trim whole disconnected components, not arbitrary segments of a live thread.
-    pub fn trim(&mut self) {
-        if self.count <= 12000 || self.count < self.last_trim + 2000 {
-            return;
-        }
-        let mut keys: Vec<_> = self
-            .chats
-            .iter()
-            .flat_map(|(chat, g)| {
-                g.nodes
-                    .iter()
-                    .map(move |(&id, m)| (m.timestamp, chat.as_str(), id))
-            })
-            .collect();
-        keys.sort_unstable();
-        let mut keep: HashMap<String, HashSet<usize>> = HashMap::new();
-        for (_, chat, id) in keys.into_iter().rev().take(10000) {
-            keep.entry(chat.to_owned()).or_default().insert(id);
-        }
-        self.count = 0;
-        for (chat, g) in &mut self.chats {
-            // A compact transcript may still reference an evicted ID.
-            let ids = keep.entry(chat.clone()).or_default();
-            let mut work: Vec<_> = ids.iter().copied().collect();
-            while let Some(id) = work.pop() {
-                for n in g.parent(id).into_iter().chain(g.children(id)) {
-                    if ids.insert(n) {
-                        work.push(n);
-                    }
-                }
-            }
-            g.nodes.retain(|id, _| ids.contains(id));
-            let prune = |bucket: &mut Vec<usize>| {
-                bucket.retain(|id| ids.contains(id));
-                !bucket.is_empty()
-            };
-            g.times.retain(|_, bucket| prune(bucket));
-            g.replies.retain(|_, bucket| prune(bucket));
-            g.words.retain(|_, bucket| prune(bucket));
-            g.concepts.retain(|_, bucket| prune(bucket));
-            g.links
-                .retain(|(a, b), _| ids.contains(a) && ids.contains(b));
-            self.count += g.nodes.len();
-        }
-        self.last_trim = self.count;
+        (path.into_iter().map(|id| g.message(id)).collect(), missing)
     }
 }
 
 impl Graph {
+    pub fn restore_recent(&self, log: &mut Vec<ChatMessage>, pending: &[Message]) {
+        let ids = self
+            .nodes
+            .iter()
+            .rev()
+            .filter(|(id, _)| {
+                self.visible(**id) && !pending.iter().any(|m| self.id(m) == Some(**id))
+            })
+            .take(20)
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
+        for id in ids.into_iter().rev() {
+            let m = self.message(id);
+            self.append(log, &m, identity(&m) == bot_identity().0);
+        }
+    }
+    pub fn deadline(&self) -> i64 {
+        self.deadlines.first().map_or(i64::MAX, |x| x.0)
+    }
+    pub fn visible(&self, id: usize) -> bool {
+        id > self.policy.boundary || self.recalled.contains(&id)
+    }
+    pub fn message(&self, id: usize) -> Message {
+        if let Some(m) = self.volatile.get(&id) {
+            return m.read();
+        }
+        self.files.as_ref().unwrap().read(id)
+    }
+    fn write(&mut self, id: usize, m: &Message) {
+        if let Some(files) = self.files.as_ref().filter(|_| m.ttl.is_some()) {
+            files.write(id, m);
+        } else {
+            self.volatile.insert(id, Private::new(m));
+        }
+    }
+    fn save(&mut self, id: usize, m: Message) {
+        self.write(id, &m);
+        self.index(id, m);
+    }
+    fn index(&mut self, id: usize, mut m: Message) {
+        let n = self.people.len() + 1;
+        self.people.entry(identity(&m).into()).or_insert(n);
+        self.times.entry(m.timestamp).or_default().push(id);
+        if let Some(q) = &m.quote {
+            self.replies.entry(q.id).or_default().push(id);
+            if id > self.policy.boundary
+                && self.policy.boundary > 0
+                && self.resolve(q).is_some_and(|p| !self.visible(p))
+            {
+                for old in self.path(q).0 {
+                    if old <= self.policy.boundary && self.recalled.insert(old) {
+                        self.index_terms(old, &self.message(old));
+                    }
+                }
+            }
+        }
+        if self.visible(id) {
+            self.index_terms(id, &m);
+        }
+        let deadline = retention::deadline(&m);
+        if deadline < i64::MAX {
+            self.deadlines.insert((deadline, id));
+        }
+        self.sizes.insert(id, m.text.len());
+        zeroize::Zeroize::zeroize(&mut m.text);
+        m.text = String::new();
+        m.reactions.clear();
+        self.nodes.insert(id, m);
+    }
+    fn index_terms(&mut self, id: usize, m: &Message) {
+        for (other, strength) in self.matches(m, id).into_iter().take(3) {
+            self.link(id, other, ("related_to", strength));
+        }
+        for word in self.terms(&m.text) {
+            self.words.entry(word).or_default().push(id);
+        }
+    }
+    fn remove(&mut self, id: usize, erase: bool) {
+        if self.volatile.remove(&id).is_none() && erase {
+            self.files.as_ref().unwrap().remove(id);
+        }
+        self.sizes.remove(&id);
+        let m = self.nodes.remove(&id).unwrap();
+        self.deadlines.remove(&(retention::deadline(&m), id));
+        self.recalled.remove(&id);
+        let prune = |bucket: &mut Vec<usize>| {
+            bucket.retain(|n| *n != id);
+            !bucket.is_empty()
+        };
+        self.times.retain(|_, v| prune(v));
+        self.replies.retain(|_, v| prune(v));
+        self.words.retain(|_, v| prune(v));
+        self.concepts.retain(|_, v| prune(v));
+        self.links.retain(|(a, b), _| *a != id && *b != id);
+    }
+    // Random per-chat fingerprints, never a readable vocabulary. Include ordered
+    // word pairs so recurring phrases survive even when individual terms are common.
+    fn terms(&self, text: &str) -> BTreeSet<u64> {
+        let mut result = BTreeSet::new();
+        let mut last = None;
+        for word in text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 3)
+        {
+            let hash = self.hash.hash_one(word.to_lowercase());
+            result.insert(hash);
+            if let Some(prev) = last {
+                result.insert(self.hash.hash_one((prev, hash)));
+            }
+            last = Some(hash);
+        }
+        result
+    }
     fn link(&mut self, a: usize, b: usize, edge: (&'static str, f64)) {
         // Index both directions for local walks; the larger ID is the source.
         self.links.insert((a, b), edge);
@@ -194,7 +341,9 @@ impl Graph {
                 let m = &self.nodes[id];
                 m.sender == q.author || identity(m) == q.author
             })
-            .or_else(|| (q.author == "unknown" && ids.len() == 1).then(|| ids[0]))
+            .or_else(|| {
+                (q.author == "unknown" && ids.len() == 1 && self.visible(ids[0])).then(|| ids[0])
+            })
     }
     pub fn parent(&self, id: usize) -> Option<usize> {
         self.resolve(self.nodes.get(&id)?.quote.as_ref()?)
@@ -205,7 +354,7 @@ impl Graph {
             .into_iter()
             .flatten()
             .copied()
-            .filter(move |child| self.parent(*child) == Some(id))
+            .filter(move |child| self.visible(*child) && self.parent(*child) == Some(id))
     }
     pub fn path<'a>(&'a self, first: &'a Quote) -> (Vec<usize>, Option<&'a Quote>) {
         let mut path = Vec::new();
@@ -309,7 +458,7 @@ impl Graph {
         };
         for row in value["topics"].as_array().into_iter().flatten() {
             if let (Some(n), Some(topic)) = (id(&row[0]), row[1].as_str()) {
-                for word in terms(topic) {
+                for word in self.terms(topic) {
                     let ids = self.concepts.entry(word).or_default();
                     if !ids.contains(&n) {
                         ids.push(n);
@@ -338,8 +487,8 @@ impl Graph {
 
     // Claude-loops: rare shared anchors (wiki-edges), lexical and concept
     // rankings fused with salience-daemon's RRF. Only this chat is a corpus.
-    fn matches(&self, query: &str, before: usize) -> Vec<(usize, f64)> {
-        let wanted = terms(query);
+    fn matches(&self, query: &Message, before: usize) -> Vec<(usize, f64)> {
+        let wanted = self.terms(&query.text);
         let mut scores = BTreeMap::<usize, f64>::new();
         for hits in [&self.words, &self.concepts] {
             let mut rank = BTreeMap::<usize, f64>::new();
@@ -350,7 +499,7 @@ impl Graph {
             {
                 let df = ids.len() as f64;
                 let weight = ((self.nodes.len() + 1) as f64 / df).ln() / (2. * df).log2();
-                if df * 2. > self.nodes.len() as f64 {
+                if before != usize::MAX && df > 64. && df * 2. > self.nodes.len() as f64 {
                     continue;
                 }
                 for id in ids {
@@ -359,20 +508,65 @@ impl Graph {
                     }
                 }
             }
+            // Shared participants strengthen a topic; they do not imply a reply.
+            for (&id, weight) in &mut rank {
+                let old = &self.nodes[&id];
+                if identity(old) == identity(query) {
+                    *weight *= 1.6;
+                }
+                if query.mentions.iter().any(|t| {
+                    t.uuid == identity(old) || old.mentions.iter().any(|x| x.uuid == t.uuid)
+                }) {
+                    *weight *= 1.3;
+                }
+            }
             let mut order: Vec<_> = rank.into_iter().collect();
             order.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
-            for (i, (id, mass)) in order.into_iter().take(6).enumerate() {
+            for (i, (id, mass)) in order
+                .into_iter()
+                .take(if before == usize::MAX { usize::MAX } else { 6 })
+                .enumerate()
+            {
                 // Bound a soft match below an explicit correction or quote.
                 *scores.entry(id).or_default() += (1. - (-mass).exp()) * 61. / (61 + i) as f64;
             }
         }
         let mut sorted: Vec<_> = scores.into_iter().collect();
         sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
-        sorted
+        sorted.into_iter().map(|(id, w)| (id, w.min(1.))).collect()
+    }
+
+    pub fn lookup(&self, topic: Option<&str>, page: usize) -> Option<String> {
+        let offset = page.checked_mul(10)?;
+        let ids: Vec<_> = if let Some(text) = topic {
+            self.matches(
+                &Message {
+                    text: text.into(),
+                    ..Default::default()
+                },
+                usize::MAX,
+            )
             .into_iter()
-            .take(3)
-            .map(|(id, w)| (id, w.min(1.)))
+            .map(|(id, _)| id)
+            .filter(|&id| self.visible(id))
+            .skip(offset)
+            .take(10)
             .collect()
+        } else {
+            self.nodes
+                .keys()
+                .copied()
+                .filter(|&id| self.visible(id))
+                .skip(offset)
+                .take(10)
+                .collect()
+        };
+        (!ids.is_empty()).then(|| {
+            ids.into_iter()
+                .map(|id| self.line(&self.message(id)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
     }
 
     /// Claude-loops' weighted adjacency, with inverse strength as traversal
@@ -406,6 +600,9 @@ impl Graph {
                     .range((id, 0)..=(id, usize::MAX))
                     .map(|(&(_, n), _)| n),
             ) {
+                if !self.visible(n) {
+                    continue;
+                }
                 let (_, w) = self.connection(id, n);
                 let next = cost.saturating_add((1e6 / w).round() as u64);
                 if best.get(&n).is_none_or(|d| next < *d) {

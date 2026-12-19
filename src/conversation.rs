@@ -17,7 +17,8 @@ pub const GRAPH_RULES: &str =
     to the exact quoted parent, then the current message. Siblings are separate branches. \
     Quotes outrank summaries, inferred topic links, tags and adjacency. Track continuations, \
     disagreements and corrections separately. Use the latest correction within its branch. \
-    Only the final # selectors choose a reply target. Write only your message, never records, \
+    When the original task or an older discussion is missing, use read_reply_graph with \
+    beginning or topic before saying you cannot remember. Only the final # selectors choose a reply target. Write only your message, never records, \
     speaker labels, timestamps or internal graph references.";
 
 /// Keep transcript syntax out of drafts, commands, Signal text and speech.
@@ -67,39 +68,62 @@ pub fn outgoing(raw: &str) -> Option<String> {
 /// The model can page through every exact record in a long branch. Skip text
 /// already in its cached transcript when building the transient focus window.
 #[derive(Default)]
-pub struct ChainPages(Vec<String>, HashSet<usize>);
+pub struct ChainPages(Vec<Vec<(usize, &'static str)>>, HashSet<usize>);
 
 impl ChainPages {
     pub fn new(history: &[ChatMessage]) -> Self {
         Self(Vec::new(), history.iter().filter_map(|m| m.node).collect())
     }
-    fn render(&mut self, rows: Vec<(usize, String)>) -> String {
+    fn render(&mut self, g: &Graph, ids: Vec<usize>, primary: usize, branches: usize) -> String {
         self.0.clear();
-        let mut missing = Vec::new();
-        for (id, row) in rows {
-            if self.0.last().is_none_or(|p| p.len() + row.len() > 12000) {
-                self.0.push(String::new());
-                missing.push(String::new());
+        let mut size = 0;
+        for (i, id) in ids.into_iter().enumerate() {
+            let len = g.sizes[&id] + 160;
+            if self.0.is_empty() || size + len > 12000 {
+                self.0.push(Vec::new());
+                size = 0;
             }
-            let page = self.0.last_mut().unwrap();
-            page.push_str(&row);
-            page.push('\n');
-            if !self.1.contains(&id) {
-                let line = missing.last_mut().unwrap();
-                line.push_str(&row);
-                line.push('\n');
-            }
+            size += len;
+            let side = if i >= branches {
+                " (possible topic match)"
+            } else if i >= primary {
+                " (side branch)"
+            } else {
+                ""
+            };
+            self.0.last_mut().unwrap().push((id, side));
         }
-        if self.0.len() <= 3 {
-            return missing.concat();
+        let n = self.0.len();
+        if n <= 3 {
+            return (0..n).map(|p| self.page(g, p, true)).collect();
         }
-        format!("Graph: {} pages. Middle records are available via read_reply_graph; use it for exact wording.\n{}{}",self.0.len(),missing[0],missing.last().unwrap())
+        format!("Graph: {n} pages. Middle records are available via read_reply_graph; use it for exact wording.\n{}{}",self.page(g,0,true),self.page(g,n-1,true))
     }
-    fn read(&self, args: &str) -> Option<&str> {
-        let n = serde_json::from_str::<Value>(args).ok()?["page"].as_u64()?;
-        self.0
-            .get(usize::try_from(n).ok()?.checked_sub(1)?)
-            .map(String::as_str)
+    fn page(&self, g: &Graph, index: usize, missing: bool) -> String {
+        let mut text = String::new();
+        for &(id, side) in &self.0[index] {
+            if missing && self.1.contains(&id) {
+                continue;
+            }
+            let edge = g
+                .parent(id)
+                .map(|p| format!(" replies to M{p}"))
+                .unwrap_or_default();
+            text.push_str(&format!("M{id}{edge}{side}: {}\n", g.line(&g.message(id))));
+        }
+        text
+    }
+    fn read(&self, g: &Graph, args: &str) -> Option<String> {
+        if g.deadline() <= crate::retention::now() {
+            return None;
+        }
+        let args = serde_json::from_str::<Value>(args).ok()?;
+        let n = args["page"].as_u64().unwrap_or(1);
+        let i = usize::try_from(n).ok()?.checked_sub(1)?;
+        if args["beginning"] == true || args["topic"].is_string() {
+            return g.lookup(args["topic"].as_str(), i);
+        }
+        (i < self.0.len()).then(|| self.page(g, i, false))
     }
 
     pub fn complete(
@@ -107,10 +131,11 @@ impl ChainPages {
         model: &str,
         messages: &[ChatMessage],
         chat: &str,
+        graph: &Graph,
     ) -> Result<String, String> {
         let tool = json!({"type":"function","function":{
-            "name":"read_reply_graph","description":"Read an exact page of this turn's Signal reply graph, oldest ancestors first.",
-            "parameters":{"type":"object","properties":{"page":{"type":"integer","minimum":1}},"required":["page"]}
+            "name":"read_reply_graph","description":"Read retained messages in this chat only. By default follow this turn's quote graph. Use beginning=true for the earliest available conversation or topic for earlier related discussions. Page numbers start at 1.",
+            "parameters":{"type":"object","properties":{"page":{"type":"integer","minimum":1},"beginning":{"type":"boolean"},"topic":{"type":"string"}}}
         }});
         agent::complete_with(
             model,
@@ -118,19 +143,22 @@ impl ChainPages {
             None,
             chat,
             &agent::Hooks {
+                deadline: graph.deadline(),
                 extra_tools: vec![tool],
                 tweak: &|_| {},
                 on_text: None,
                 run: &|name, args| {
-                    (name == "read_reply_graph")
-                        .then(|| self.read(args).unwrap_or("Unknown page").to_owned())
+                    (name == "read_reply_graph").then(|| {
+                        self.read(graph, args)
+                            .unwrap_or_else(|| "Unknown page".into())
+                    })
                 },
             },
         )
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Pending {
     pub messages: Vec<Message>,
     earlier: Vec<Message>,
@@ -180,9 +208,9 @@ impl Pending {
                 .nodes
                 .iter()
                 .rev()
-                .filter(|(id, _)| !now.contains(id))
+                .filter(|(id, _)| g.visible(**id) && !now.contains(id))
                 .take(20)
-                .map(|(_, m)| m.clone())
+                .map(|(&id, _)| g.message(id))
                 .collect();
             self.earlier.reverse();
         }
@@ -193,6 +221,24 @@ impl Pending {
         }
         self.messages.push(m);
         self.dirty = true;
+    }
+    pub fn refresh(&mut self, g: &Graph) -> bool {
+        let Some(target) = g.id(self.target()) else {
+            return false;
+        };
+        self.messages.retain(|m| g.id(m).is_some());
+        for m in &mut self.messages {
+            *m = g.message(g.id(m).unwrap());
+        }
+        self.target = self
+            .messages
+            .iter()
+            .position(|m| g.id(m) == Some(target))
+            .unwrap();
+        self.earlier.clear();
+        self.draft = None;
+        self.dirty = true;
+        true
     }
     pub fn target(&self) -> &Message {
         &self.messages[self.target]
@@ -256,22 +302,7 @@ impl Pending {
                 ids.push(id);
             }
         }
-        let mut rows = Vec::new();
-        for (i, &id) in ids.iter().enumerate() {
-            let edge = g
-                .parent(id)
-                .map(|p| format!(" replies to M{p}"))
-                .unwrap_or_default();
-            let side = if i >= branches {
-                " (possible topic match)"
-            } else if i >= primary {
-                " (side branch)"
-            } else {
-                ""
-            };
-            rows.push((id, format!("M{id}{edge}{side}: {}", g.line(&g.nodes[&id]))));
-        }
-        prompt.push_str(&pages.render(rows));
+        prompt.push_str(&pages.render(g, ids, primary, branches));
         if pages.0.len() > 3 {
             // Keep nearest evidence visible even when buried in a middle page.
             for id in self
@@ -281,7 +312,7 @@ impl Pending {
                 .chain(near.iter().map(|x| x.0))
             {
                 if !pages.1.contains(&id) {
-                    let line = g.line(&g.nodes[&id]);
+                    let line = g.line(&g.message(id));
                     if !prompt.contains(&line) {
                         prompt.push_str(&line);
                         prompt.push('\n');
@@ -440,17 +471,19 @@ mod tests {
             archive.insert("g", node(n, n - 1));
         }
         archive.insert("other", node(2, 0));
-        archive.trim();
+
         let mut turn = Pending::default();
         turn.push(node(12002, 12001), true);
         let mut pages = ChainPages::default();
         let prompt = turn.prompt("g", &archive, &mut pages);
         assert!(prompt.contains("M1 through M12001 (every node in order) -> #1"));
         assert!(prompt.contains("message-1!") && prompt.contains("message-12001!"));
-        assert!(pages.read(r#"{"page":0}"#).is_none());
+        assert!(pages.read(&archive.chats["g"], r#"{"page":0}"#).is_none());
         let mut count = 0;
         for i in 1..=pages.0.len() {
-            let page = pages.read(&json!({"page":i}).to_string()).unwrap();
+            let page = pages
+                .read(&archive.chats["g"], &json!({"page":i}).to_string())
+                .unwrap();
             for line in page.lines() {
                 count += 1;
                 assert!(line.ends_with(&format!("message-{count}!")));
