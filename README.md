@@ -390,7 +390,7 @@ Everything is set through environment variables. Only the first two are required
 | Variable | Default | Description |
 |---|---|---|
 | `SPEECH_API_URL` / `SPEECH_API_KEY` | off | OpenAI-compatible audio API that serves the voice catalog's models. Turns on voice replies and calls |
-| `STT_MODEL` | `mistralai/voxtral-mini-transcribe-3-0` | Speech recognition model |
+| `STT_MODEL` | `mistralai/voxtral-mini-transcribe-3-0` | Speech recognition model. On OpenRouter HTTP 402, retries the clip using `AUDIO_MODEL` with ZDR on the same endpoint and retries primary STT after one minute. `AUDIO_MODEL=none` disables this fallback. |
 | `TTS_VOICE` | `jessica` | Default voice (a name from `voices`) |
 | `CALLS` | on with speech | `false` stops it from answering or making calls |
 | `LOCAL_UTC_OFFSET` / `LOCAL_EU_DST` | `1` / `true` | Local time for planned calls: hours from UTC, EU summer time |

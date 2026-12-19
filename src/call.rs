@@ -990,6 +990,7 @@ impl Call {
         *call.stt.lock().unwrap_or_else(|e| e.into_inner()) = Some(stt);
         let c = call.clone();
         thread::spawn(move || {
+            let mut outage = false;
             for (pcm, who, at) in heard {
                 if c.stopped() {
                     break;
@@ -997,6 +998,9 @@ impl Call {
                 let pcm_ms = pcm.len() * 1000 / SECOND;
                 let started = Instant::now();
                 let result = voice::transcribe(&audio::call_pcm_to_wav16k(&pcm));
+                if result.is_ok() {
+                    outage = false;
+                }
                 c.stt_waiting.fetch_sub(1, Ordering::SeqCst);
                 if std::env::var("CALL_TRACE").is_ok() {
                     eprintln!(
@@ -1025,12 +1029,9 @@ impl Call {
                     }
                     Err(e) => {
                         eprintln!("Speech recognition failed: {}", e);
-                        if pcm_ms >= 500 {
-                            c.post(Input::Heard {
-                                text: "(unclear speech)".to_string(),
-                                who,
-                                at,
-                            });
+                        if !outage {
+                            c.note("[Speech recognition service unavailable. No transcript was received. This is a service failure, not evidence of poor audio.]".into(),!c.group);
+                            outage = true;
                         }
                     }
                 }

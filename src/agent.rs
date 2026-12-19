@@ -1335,6 +1335,13 @@ pub fn view_sent_image(chat: &str, image: &[u8], file_name: &str, caption: &str)
     }
 }
 
+pub fn audio_model() -> Option<&'static str> {
+    SETTINGS
+        .get()
+        .map(|s| s.audio_model.as_str())
+        .filter(|m| !m.is_empty())
+}
+
 /// Audio someone sent (a voice message, a song): the audio model listens and its account goes
 /// into the conversation. Returns a note for the message.
 pub fn listen_to_audio(clip: &[u8], file_name: &str, caption: &str) -> String {
