@@ -10,6 +10,7 @@ mod http;
 mod json;
 mod mcp;
 mod memory;
+mod mimic;
 mod portrait;
 mod relay;
 mod retention;
@@ -447,7 +448,9 @@ fn main() {
                         Command::Unknown => {
                             incoming.push(queue_message(msg));
                         }
-                        cmd => commands.push((group_id, cmd, user_name)),
+                        cmd => {
+                            commands.push((group_id, with_people(cmd, &msg, &bot_uuid), user_name))
+                        }
                     }
                     continue;
                 }
@@ -552,7 +555,7 @@ fn main() {
                     }
                     _ => {
                         // It's a command — route it, reply to sender
-                        commands.push((sender, cmd, user_name));
+                        commands.push((sender, with_people(cmd, &msg, &bot_uuid), user_name));
                     }
                 }
             }
@@ -624,6 +627,8 @@ fn main() {
                              *{}persona <n>* — Speak as character n (0 = plain me)\n\
                              *{}persona* — Show the current persona\n\
                              *{}remove character <n>* — Delete a character card\n\
+                             *{}export character <n>*: the card as PNG and JSON\n\
+                             {mimic}\
                              _To add a character, send its card PNG{} (on desktop, renamed to .card)._\n\
                              *{}help* — Show this help message\n\n\
                              _{}_\n_Persona: {}_{}",
@@ -644,6 +649,7 @@ fn main() {
                             prefix,
                             prefix,
                             prefix,
+                            prefix,
                             if is_dm {
                                 ""
                             } else {
@@ -652,7 +658,15 @@ fn main() {
                             prefix,
                             state_line(group_models.get(target_id), &config.model),
                             persona.as_ref().map(|c| c.name.as_str()).unwrap_or("none"),
-                            dm_note
+                            dm_note,
+                            mimic = match config.mimic {
+                                mimic::Mode::Off => String::new(),
+                                _ if is_dm => "*mimic me*: a persona of how you write here\n".to_string(),
+                                _ => format!(
+                                    "*{p}mimic me* or *{p}mimic @someone*: a persona of how they write here\n",
+                                    p = prefix
+                                ),
+                            },
                         ),
                     ) {
                         eprintln!("Failed to send help: {}", e);
@@ -1050,6 +1064,23 @@ fn main() {
                     };
                     let _ = signal::send_message(send_id, &reply);
                 }
+                Command::Mimic { subject, asker } => {
+                    let prefix = command_prefix(&config, group.is_some());
+                    send_typing(&config, send_id);
+                    let model = webui::chat_models(group_models.get(target_id), &config.model);
+                    let reply = make_persona(
+                        &config, &mut cards, &archive, target_id, &model, subject, asker, &prefix,
+                    );
+                    let _ = signal::send_message(send_id, &reply);
+                }
+                Command::ExportCharacter(arg) => {
+                    let prefix = command_prefix(&config, group.is_some());
+                    if let Err(e) =
+                        export_character(&mut cards, target_id, send_id, arg.as_deref(), &prefix)
+                    {
+                        let _ = signal::send_message(send_id, &e);
+                    }
+                }
                 Command::Unknown => {
                     let _ = signal::send_message(
                         send_id,
@@ -1378,6 +1409,152 @@ fn person_name(name: Option<&str>) -> &str {
 /// The sender's display name, never their number.
 fn sender_label(msg: &signal::Message) -> &str {
     person_name(msg.sender_name.as_deref())
+}
+
+/// `mimic`: a character card of how `subject` writes in this chat, added to its characters.
+#[allow(clippy::too_many_arguments)]
+fn make_persona(
+    config: &config::Config,
+    cards: &mut cards::CardStore,
+    archive: &Archive,
+    chat: &str,
+    model: &str,
+    subject: &(String, String),
+    asker: &[String],
+    prefix: &str,
+) -> String {
+    let (who, name) = subject;
+    let asker: Vec<&str> = asker.iter().map(String::as_str).collect();
+    if let Err(e) = mimic::allowed(config.mimic, &asker, who, &config.admins) {
+        return e;
+    }
+    // The same person in every chat: their UUID and any number Signal gave with it
+    let aliases = archive.aliases(who);
+    let ids: Vec<&str> = aliases.iter().map(String::as_str).collect();
+    let now = retention::now();
+    let said = archive
+        .chats
+        .get(chat)
+        .map(|g| g.spoken_by(&ids, now, mimic::MAX_MESSAGES))
+        .unwrap_or_default();
+    let own = asker.iter().any(|a| ids.contains(a));
+    let asker_aci = asker.iter().copied().find(|a| signal::is_aci(a));
+    let elsewhere = mimic::elsewhere(archive, chat, &ids, own, now, |group| {
+        asker_aci.and_then(|a| signal::membership(group, a))
+    });
+    let here = mimic::usable(&said);
+    let count = here
+        + elsewhere
+            .iter()
+            .filter(|m| !m.text.trim().is_empty())
+            .count();
+    if count < mimic::MIN_MESSAGES {
+        return format!(
+            "I've seen {} message(s) from {} in the chats you share; I need at least {} to tell how they write.",
+            count,
+            name,
+            mimic::MIN_MESSAGES
+        );
+    }
+    println!("Making a persona from {} messages", count);
+    let messages = mimic::prompt(name, &mimic::excerpt(name, &said, &elsewhere));
+    let card = webui::complete(
+        &config.webui_host,
+        config.webui_port,
+        &config.webui_api_key,
+        model,
+        &messages,
+        Some(0.7),
+    )
+    .and_then(|reply| mimic::card_from_reply(name, &reply));
+    let card = match card {
+        Ok(card) => card,
+        Err(e) => {
+            eprintln!("Persona not made: {}", signal::redact_ids(&e));
+            return "I couldn't put the persona together just now. Try again in a bit.".to_string();
+        }
+    };
+    let json = serde_json::to_vec_pretty(&card).unwrap_or_default();
+    match cards.add(chat, &json) {
+        Ok(added) => format!(
+            "Made *{}* from {} of their messages here{}: character {}. \
+             *{}persona {}* and I talk like them; *{}export character {}* gives you the card.",
+            name,
+            here,
+            match count - here {
+                0 => String::new(),
+                n => format!(" and {} from other chats you share (for style only)", n),
+            },
+            added.number,
+            prefix,
+            added.number,
+            prefix,
+            added.number
+        ),
+        Err(e) => e,
+    }
+}
+
+/// `export character <n>`: the card as a PNG and as JSON, for SillyTavern, CharaVault and the like.
+fn export_character(
+    cards: &mut cards::CardStore,
+    chat: &str,
+    send_id: &str,
+    arg: Option<&str>,
+    prefix: &str,
+) -> Result<(), String> {
+    let arg = arg.ok_or_else(|| format!("Which one? *{}export character <number>*", prefix))?;
+    let n = resolve_card(cards, chat, arg)?;
+    if n == 0 {
+        return Err("Character 0 is plain me; there's no card to export.".to_string());
+    }
+    let card = cards.card(chat, n)?;
+    let bytes = cards.bytes(chat, n)?;
+    let (png, json) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let json = tavern::card_json_from_png(&bytes)?;
+        (bytes, json.into_bytes())
+    } else {
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "That card's JSON can't be read.".to_string())?;
+        (mimic::card_png(&value), bytes)
+    };
+    let stem = mimic::file_stem(&card.name);
+    println!("Character exported");
+    signal::send_files(
+        send_id,
+        &format!("*{}*: import the PNG or the JSON.", card.name),
+        &[
+            (format!("{}.png", stem), "image/png", png),
+            (format!("{}.json", stem), "application/json", json),
+        ],
+    )
+}
+
+/// `mimic` learns who asked and who it is about: the first person tagged other than the bot,
+/// else the asker. Ids are the graph's (UUID, else number).
+fn with_people(cmd: Command, msg: &signal::Message, bot_uuid: &str) -> Command {
+    match cmd {
+        Command::Mimic { .. } => {
+            let asker_id = msg
+                .sender_uuid
+                .clone()
+                .unwrap_or_else(|| msg.sender.clone());
+            let subject = msg
+                .mentions
+                .iter()
+                .find(|m| !m.uuid.is_empty() && m.uuid != bot_uuid)
+                .map(|m| (m.uuid.clone(), m.name.clone()))
+                .unwrap_or_else(|| (asker_id, sender_label(msg).to_string()));
+            Command::Mimic {
+                subject,
+                asker: [Some(msg.sender.clone()), msg.sender_uuid.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            }
+        }
+        cmd => cmd,
+    }
 }
 
 /// Message text with Signal's mention placeholders (U+FFFC) replaced by "@Name". A tag of the
@@ -2117,6 +2294,16 @@ enum Command {
     /// `persona` (show) or `persona <number|name>` (pick)
     Persona(Option<String>),
     RemoveCharacter(Option<String>),
+    /// `mimic me` or `mimic @someone`: a persona from how they write here. Who asked and who
+    /// it is about are filled in from the message (`with_people`).
+    Mimic {
+        /// The subject's id (UUID, else number) and name; empty until filled in
+        subject: (String, String),
+        /// The asker's number and UUID
+        asker: Vec<String>,
+    },
+    /// `export character <n>`: the card as PNG and JSON files
+    ExportCharacter(Option<String>),
     Unknown,
 }
 
@@ -2163,6 +2350,23 @@ fn extract_command(text: &str, quote: &Option<signal::Quote>) -> Command {
         Command::Persona(None)
     } else if let Some(arg) = strip_command_prefix(&lower, cleaned, "persona ") {
         Command::Persona(Some(arg))
+    } else if lower == "mimic" || lower.starts_with("mimic ") {
+        Command::Mimic {
+            subject: (String::new(), String::new()),
+            asker: Vec::new(),
+        }
+    } else if matches!(lower.as_str(), "export character" | "export persona") {
+        Command::ExportCharacter(None)
+    } else if let Some(arg) = ["export character", "export persona"]
+        .iter()
+        .find_map(|p| strip_command_prefix(&lower, cleaned, p))
+        .or_else(|| {
+            strip_command_prefix(&lower, cleaned, "export ")
+                .filter(|a| a.trim_start_matches('#').parse::<usize>().is_ok())
+        })
+    {
+        let arg = arg.trim_start_matches(['s', ' ']).trim().to_string();
+        Command::ExportCharacter((!arg.is_empty()).then_some(arg))
     } else if lower.starts_with("remove character") || lower.starts_with("delete character") {
         let rest = cleaned["remove character".len()..]
             .trim()
@@ -2708,6 +2912,63 @@ mod answer_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_mimic_and_export_commands() {
+        let mimic = |t: &str| matches!(extract_command(t, &None), Command::Mimic { .. });
+        assert!(mimic("mimic me"));
+        assert!(mimic("Mimic \u{FFFC}"));
+        assert!(mimic("mimic"));
+        assert!(!mimic("mimicry is fun"));
+        let export = |t: &str| match extract_command(t, &None) {
+            Command::ExportCharacter(arg) => Some(arg),
+            _ => None,
+        };
+        assert_eq!(export("export character 2"), Some(Some("2".to_string())));
+        assert_eq!(
+            export("export persona Iris"),
+            Some(Some("Iris".to_string()))
+        );
+        assert_eq!(export("export #3"), Some(Some("#3".to_string())));
+        assert_eq!(export("export character"), Some(None));
+        // Ordinary requests that start with "export" stay chat
+        assert_eq!(export("export the chat to pdf"), None);
+        assert_eq!(export("exportuj to"), None);
+    }
+
+    #[test]
+    fn test_with_people_picks_the_tagged_person_or_the_asker() {
+        let msg = |mentions: Vec<signal::Mention>| signal::Message {
+            sender: "+10000000001".into(),
+            sender_uuid: Some("asker-uuid".into()),
+            sender_name: Some("Anna".into()),
+            mentions,
+            ..Default::default()
+        };
+        let tag = |uuid: &str, name: &str| signal::Mention {
+            uuid: uuid.into(),
+            name: name.into(),
+        };
+        let fill = |m: &signal::Message| match with_people(
+            Command::Mimic {
+                subject: (String::new(), String::new()),
+                asker: Vec::new(),
+            },
+            m,
+            "bot-uuid",
+        ) {
+            Command::Mimic { subject, asker } => (subject, asker),
+            _ => unreachable!(),
+        };
+        let (subject, asker) = fill(&msg(vec![tag("bot-uuid", "Crawly")]));
+        assert_eq!(subject, ("asker-uuid".to_string(), "Anna".to_string()));
+        assert_eq!(asker, ["+10000000001", "asker-uuid"]);
+        let (subject, _) = fill(&msg(vec![
+            tag("bot-uuid", "Crawly"),
+            tag("petr-uuid", "Petr"),
+        ]));
+        assert_eq!(subject, ("petr-uuid".to_string(), "Petr".to_string()));
+    }
+
     #[test]
     fn test_pick_connection() {
         assert_eq!(pick_connection("auto", 2), Ok(0));
@@ -3429,6 +3690,7 @@ mod tests {
             require_zdr: true,
             model: "test".to_string(),
             call_model: String::new(),
+            mimic: mimic::Mode::Off,
             connections: String::new(),
             signal_phone: "+1234567890".to_string(),
             bot_name: "TestBot".to_string(),

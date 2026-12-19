@@ -184,6 +184,12 @@ impl CardStore {
         Ok(card)
     }
 
+    /// The stored file of the card with this number (1-based): its PNG, or its JSON.
+    pub fn bytes(&self, chat: &str, number: usize) -> Result<Vec<u8>, String> {
+        let id = self.id_at(chat, number)?;
+        read_sealed(&self.file(&id), &self.secret)
+    }
+
     /// The original PNG of the card with this number (1-based); None for a card uploaded as JSON.
     pub fn png(&self, chat: &str, number: usize) -> Result<Option<Vec<u8>>, String> {
         let id = self.id_at(chat, number)?;

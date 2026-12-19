@@ -95,6 +95,7 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 | `memory.rs` | In-memory conversation sessions (DMs, stay mode) |
 | `tavern.rs` | Character cards (V1/V2/V3 PNG), macros, lorebook, SillyTavern-order prompts |
 | `cards.rs` | Per-chat encrypted card storage and the picked persona (persists across restarts) |
+| `mimic.rs` | Personas from how someone writes (`MIMIC`): permission rule, graph excerpt, card from the model's reply, card PNG writer for export |
 
 ### Architecture direction
 
@@ -132,7 +133,7 @@ messages, `call.rs` for calls); move toward that shape when touching them.
 ### Bot Commands
 
 Commands are triggered by `@bot` mentions in groups or plain text in DMs:
-`summarize`, `search <query>`, `imagine <prompt>`, `models`, `use <model>`, `voices`, `voice <name>`, `help`, `is this true?` (reply-chain fact-check).
+`summarize`, `search <query>`, `imagine <prompt>`, `models`, `use <model>`, `voices`, `voice <name>`, `help`, `is this true?` (reply-chain fact-check), `export character <n>`, and with `MIMIC` on `mimic me` / `mimic @someone`.
 
 Calls on request go through the agent's `schedule_call` tool (no command): who ("me", "this group", a member's name), when (`at` local HH:MM or `in_minutes`), and the purpose. Planned calls live in memory only.
 
