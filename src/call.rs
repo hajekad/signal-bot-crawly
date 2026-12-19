@@ -131,7 +131,7 @@ pub enum Target {
 /// A call to place later.
 #[derive(Clone, Debug)]
 pub struct Planned {
-    /// Originating ACI, Signal message and expiry, only for a tagged delegation.
+    /// Originating ACI, Signal message and expiry for a group-to-person call.
     pub assignment: Option<(String, i64, i64)>,
     pub revoked: Arc<AtomicBool>,
     /// UNIX seconds
@@ -277,7 +277,7 @@ fn not_reached(mut call: Planned) {
     }
     call.tries += 1;
     if call.tries < CALL_TRIES {
-        println!("Planned call not answered, trying again later");
+        println!("Planned call did not connect, trying again later");
         call.due = crate::scheduler::now_timestamp() + RETRY_AFTER;
         plan(call);
         return;
@@ -285,17 +285,19 @@ fn not_reached(mut call: Planned) {
     let who = match &call.target {
         Target::Person { name, .. } | Target::Group { name, .. } => name.clone(),
     };
-    let _ = signal::send_message(
-        &call.report_to,
-        &format!(
-            "I called {} {} times, but nobody answered.",
-            who, CALL_TRIES
-        ),
-    );
+    let mut text=format!("I tried to reach {who} {CALL_TRIES} times. The call didn't connect, and I can't tell whether it rang.");
+    if call
+        .assignment
+        .as_ref()
+        .is_some_and(|(sender, _, _)| sender != call.target.id())
+    {
+        text.push_str(" If they didn't see a call, ask them to message me on Signal first.");
+    }
+    let _ = signal::send_message(&call.report_to, &text);
     agent::note_delivered(
         &call.report_to,
         &format!(
-            "(You called {} as asked ({}), but nobody answered.)",
+            "(You tried to call {} as asked ({}). No connection; ringing unconfirmed.)",
             who, call.purpose
         ),
     );

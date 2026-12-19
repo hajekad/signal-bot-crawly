@@ -153,7 +153,8 @@ through open standards:
 "Call me in 10 minutes", "wake me up at 7 with a motivational speech", "call this group in an
 hour", "@Clanker call @Petr at 9 pm and remind him to press the button".
 
-- It calls the DM sender, the whole group or one Signal-tagged member in a group request.
+- It calls the requester in a DM or group, the whole group or one Signal-tagged member in a group request.
+  For “call me” in a group, tag the bot. Your Signal sender ID identifies you.
   Omit the time to call now. A delegated call uses the current request and the call itself,
   without the recipient's earlier conversations or the group's history.
 - One planned call per target per originating chat: asking again replaces it, "stop calling" cancels

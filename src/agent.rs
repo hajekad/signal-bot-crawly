@@ -257,15 +257,36 @@ fn schedule_call(chat: &str, args: &Value) -> String {
         {
             return "No current tagged request.".into();
         }
-        let Some(tag) = crate::relay::tagged(&m, &crate::bot_identity().0) else {
-            return "No call scheduled: use one real Signal tag for the person to call.".into();
+        let bot = crate::bot_identity().0.as_str();
+        let target = if is_self_target(who) {
+            // The authenticated sender is already identified by Signal. Never
+            // redirect a failed third-party assignment to the sender.
+            if !signal::is_aci(&asker_id)
+                || m.mentions
+                    .iter()
+                    .any(|t| t.uuid != bot && t.uuid != asker_id)
+            {
+                return "No call scheduled: for a call to yourself, tag only the bot.".into();
+            }
+            Target::Person {
+                id: asker_id.clone(),
+                name: asker_name.clone(),
+            }
+        } else {
+            let Some(tag) = crate::relay::tagged(&m, bot) else {
+                return "No call scheduled: use one real Signal tag for the person to call.".into();
+            };
+            if !tag
+                .name
+                .eq_ignore_ascii_case(who.trim().trim_start_matches('@'))
+            {
+                return "No call scheduled: the person must match the Signal tag.".into();
+            }
+            Target::Person {
+                id: tag.uuid.clone(),
+                name: tag.name.clone(),
+            }
         };
-        if !tag
-            .name
-            .eq_ignore_ascii_case(who.trim().trim_start_matches('@'))
-        {
-            return "No call scheduled: the person must match the Signal tag.".into();
-        }
         // Never forward a model's reconstruction from the group history.
         purpose = crate::display_text(&m);
         assignment = Some((
@@ -273,10 +294,7 @@ fn schedule_call(chat: &str, args: &Value) -> String {
             m.timestamp,
             crate::retention::deadline(&m),
         ));
-        Target::Person {
-            id: tag.uuid.clone(),
-            name: tag.name.clone(),
-        }
+        target
     } else {
         match resolve_who(chat, who) {
             Ok(t) if t.id() == chat => t,
@@ -355,6 +373,13 @@ fn asker(chat: &str) -> (String, String) {
     (asker_id, asker_name)
 }
 
+fn is_self_target(who: &str) -> bool {
+    matches!(
+        who.trim().trim_end_matches('.').to_lowercase().as_str(),
+        "me" | "myself" | "mě" | "mne" | "mně" | "mi"
+    )
+}
+
 /// The person or group `who` means in `chat`: "me" (who's asking), "this group", or a
 /// member's name.
 fn resolve_who(chat: &str, who: &str) -> Result<crate::call::Target, String> {
@@ -378,8 +403,7 @@ fn resolve_who(chat: &str, who: &str) -> Result<crate::call::Target, String> {
         "všechny",
         "vsechny",
     ];
-    let me_words = ["me", "myself", "", "mě", "me.", "mne", "mně"];
-    let target = if me_words.contains(&lower.as_str()) {
+    let target = if who.is_empty() || is_self_target(who) {
         if asker_id.is_empty() {
             return Err("I don't know who's asking.".to_string());
         }
@@ -704,7 +728,7 @@ fn build() -> Registry {
                 now
             ),
             json!({"type": "object", "properties": {
-                "who": {"type": "string", "description": "\"me\" in a DM, \"this group\", or the exact name from one real Signal tag in the current request"},
+                "who": {"type": "string", "description": "Use \"me\" for the requester in a group or DM (including 'zavolat mne'), \"this group\" for everyone, or the exact name from one real Signal tag for another person. Never claim a rejected call is scheduled or ringing."},
                 "at": {"type": "string", "description": "Local 24-hour time: \"HH:MM\" for its next occurrence (e.g. \"07:00\" is the nearest 7 am), or \"YYYY-MM-DD HH:MM\""},
                 "in_minutes": {"type": "number", "description": "Or: call in this many minutes; 0 when they want it now"},
                 "purpose": {"type": "string", "description": "What to do on the call, in detail"}},
@@ -2014,6 +2038,8 @@ pub fn complete_with(
     // final post-tool one, so its later context matches what happened (persona actions included).
     let streaming = hooks.on_text.is_some();
     let mut streamed_reply = String::new();
+    let mut call_scheduled = false;
+    let mut rejected_call = None;
     for round in 0..=MAX_ROUNDS {
         if crate::retention::now() >= hooks.deadline {
             return Err("Chat context expired".into());
@@ -2060,6 +2086,11 @@ pub fn complete_with(
             }
         }
         if calls.is_empty() || !offer {
+            if !streaming && !call_scheduled {
+                if let Some(reason) = rejected_call {
+                    return Ok(reason);
+                }
+            }
             if let Some(text) = text {
                 return Ok(if streaming {
                     std::mem::take(&mut streamed_reply)
@@ -2090,6 +2121,22 @@ pub fn complete_with(
                 Some(result) => result,
                 None => execute(name, arguments, to),
             };
+            if name == "schedule_call" {
+                if result.starts_with("Call scheduled:") {
+                    call_scheduled = true;
+                } else {
+                    rejected_call = Some(
+                        if result.starts_with("No call scheduled:")
+                            && !result.contains("couldn't read the time")
+                        {
+                            result.clone()
+                        } else {
+                            "I couldn't schedule that call. Please check the recipient and time."
+                                .into()
+                        },
+                    );
+                }
+            }
             allow_links(&result);
             convo.push(json!({"role": "tool", "tool_call_id": call["id"], "content": result}));
         }
@@ -2100,6 +2147,47 @@ pub fn complete_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_call_me_uses_the_current_sender_not_a_previous_recipient() {
+        let group = "c2VsZi1jYWxs";
+        let id = "c349d799-84e8-422a-81cd-156c95df93e2";
+        let other = "526abf0d-e8bf-441f-8aa1-274cd30f2ec6";
+        let mut m = signal::Message {
+            sender_uuid: Some(id.into()),
+            group_id: Some(group.into()),
+            text: "tak zkus zavolat mne".into(),
+            mentions_bot: true,
+            timestamp: 123,
+            ..Default::default()
+        };
+        let schedule = |msg: &signal::Message, who: &str| {
+            with_assignment(msg, || {
+                schedule_call(group, &json!({"who":who,"purpose":"old assignment"}))
+            })
+            .starts_with("Call scheduled:")
+        };
+        set_requester(other, "Another");
+        assert!(!schedule(&m, "me"));
+        set_requester(id, "Requester");
+        assert!(!schedule(&m, "Another"));
+        assert!(schedule(&m, "me"));
+        assert!(schedule(&m, "mne"));
+        let planned = crate::call::planned();
+        let call = planned.iter().find(|p| p.report_to == group).unwrap();
+        assert_eq!(call.target.id(), id);
+        assert_eq!(call.purpose, m.text);
+        assert_eq!(call.assignment.as_ref().unwrap().1, 123);
+        crate::call::cancel(group, None);
+        m.mentions.push(signal::Mention {
+            uuid: other.into(),
+            name: "Another".into(),
+        });
+        assert!(!schedule(&m, "me"));
+        m.mentions.clear();
+        m.mentions_bot = false;
+        assert!(!schedule(&m, "me"));
+    }
 
     #[test]
     fn test_schedule_call_resolves_who_and_when() {
