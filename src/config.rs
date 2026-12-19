@@ -16,6 +16,8 @@ pub struct Config {
     pub model: String,
     /// Models for calls instead of the chat's, e.g. without a slow thinking model (CALL_MODEL)
     pub call_model: String,
+    /// Who may make a persona from how someone writes in a chat (MIMIC, default off)
+    pub mimic: crate::mimic::Mode,
     pub connections: String,
     pub signal_phone: String,
     pub bot_name: String,
@@ -378,6 +380,7 @@ impl Config {
             .unwrap_or_else(|_| "gurubot/jackrong-qwen3.5-claude-reasoning:latest".to_string());
 
         let call_model = var("CALL_MODEL").unwrap_or_default();
+        let mimic = crate::mimic::Mode::parse(&var("MIMIC").unwrap_or_default())?;
         let connections = var("CONNECTIONS").unwrap_or_default();
 
         let group_refresh_interval = match env::var("GROUP_REFRESH_INTERVAL") {
@@ -398,6 +401,7 @@ impl Config {
             require_zdr,
             model,
             call_model,
+            mimic,
             connections,
             signal_phone,
             bot_name,

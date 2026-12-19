@@ -6,6 +6,12 @@ settings keep their old names working.
 ## [Unreleased]
 
 ### Added
+- Personas from chat (`MIMIC`, off by default): `mimic me` (or an admin's `mimic @someone`)
+  has the chat model write a character card with lore from how that person writes in this
+  chat, read from the message graph with what each message answered. It joins the chat's
+  characters, so `persona <n>` makes the bot talk like them.
+- `export character <n>` sends any character as a card PNG (V3 in `ccv3`, V2 in `chara`) and
+  as JSON, for SillyTavern, CharaVault and the like.
 - Connections: `CONNECTIONS` names the hosts behind your models. `connection` lists them,
   `connection <n>` picks one for a chat (it stays picked and the bot never moves to another
   host by itself), `connection auto` goes back to the priority list. Models are lettered per

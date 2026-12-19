@@ -204,6 +204,8 @@ Everything above also works by just asking. These are shortcuts. In groups, tag 
 | `list characters` | This chat's character cards, numbered (0 = no persona) |
 | `persona <n>` / `persona` | Speak as character *n* (number or name, `0` = off) / show the current one |
 | `remove character <n>` | Delete a character card |
+| `export character <n>` | The card as a PNG and as JSON, to import in SillyTavern, CharaVault and the like |
+| `mimic me` / `mimic @someone` | With `MIMIC` on: a character card of how that person writes in this chat, with lore, added as a character |
 
 ## Privacy and security
 
@@ -241,6 +243,13 @@ Built for small groups of friends who don't want their chats anywhere they didn'
     encrypted swap, or none.
   - Settings and character cards are encrypted (XChaCha20-Poly1305, key from `BOT_STATE_KEY`),
     with file names that reveal nothing.
+- **Personas from chat are off unless you turn them on** (`MIMIC`). With `self`, people can
+  only make a persona of themselves; with `admins`, `BOT_ADMINS` can also make one of anyone
+  in the chat. The model reads only that chat's messages from that person (with what each
+  one answered), up to the last 300 still visible, so it covers more with `SIGNAL_HISTORY` on.
+  It writes new example lines in their style instead of copying messages. The card is stored
+  like any character card, encrypted, and an export leaves the bot, so it goes wherever the
+  file goes.
 - **No identifiers to models.** Phone numbers and UUIDs are replaced by display names, and any
   phone number left in a prompt is redacted. Logs never contain message content, prompts,
   numbers or group names.
@@ -357,6 +366,7 @@ Everything is set through environment variables. Only the first two are required
 | `CALL_MODEL` | the chat's | Models for calls instead, same format: e.g. without a slow thinking model, since calls need the first words fast |
 | `BOT_STATE_KEY` | the API key | Encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |
 | `SIGNAL_HISTORY` | `false` | Persist encrypted Signal messages across restarts. Requires a separate random `BOT_STATE_KEY` of at least 32 bytes. |
+| `MIMIC` | `off` | Personas from how someone writes (`mimic me`): `self` lets people make one of themselves, `admins` also lets `BOT_ADMINS` make one of anyone in the chat |
 | `MEMORY_MAP_DIR` | off | Auto-update the Signal avatar and write `avatar.jpg` and `memory.html` here (private tmpfs recommended, requires ffmpeg). |
 | `BOT_STORE_PATH` | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; cards go in `cards/` next to it |
 | `BOT_NAME` | its Signal profile name | Only for a profile without a name |
