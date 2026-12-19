@@ -131,6 +131,9 @@ pub enum Target {
 /// A call to place later.
 #[derive(Clone, Debug)]
 pub struct Planned {
+    /// Originating ACI, Signal message and expiry, only for a tagged delegation.
+    pub assignment: Option<(String, i64, i64)>,
+    pub revoked: Arc<AtomicBool>,
     /// UNIX seconds
     pub due: u64,
     pub target: Target,
@@ -144,6 +147,8 @@ pub struct Planned {
 
 /// Calls to place, soonest first. In memory only, like the conversations.
 static PLANNED: Mutex<Vec<Planned>> = Mutex::new(Vec::new());
+type InFlight = (String, i64, std::sync::Weak<AtomicBool>);
+static IN_FLIGHT: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Whether calls are on (answering, and placing planned ones).
@@ -166,16 +171,16 @@ impl Target {
 }
 
 /// Targets whose calls were called off, so a call ringing right now stops too.
-static CANCELLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static CANCELLED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// Place a call later. One planned call per person or group: a new one replaces the old.
 pub fn plan(call: Planned) {
     let mut planned = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
-    planned.retain(|p| p.target.id() != call.target.id());
+    planned.retain(|p| p.target.id() != call.target.id() || p.report_to != call.report_to);
     CANCELLED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|id| id != call.target.id());
+        .retain(|(chat, id)| chat != &call.report_to || id != call.target.id());
     planned.push(call);
     planned.sort_by_key(|p| p.due);
 }
@@ -190,7 +195,7 @@ pub fn cancel(chat: &str, target: Option<&str>) -> Vec<String> {
         let hit = p.report_to == chat && target.is_none_or(|t| t == p.target.id());
         if hit {
             names.push(p.target.name().to_string());
-            cancelled.push(p.target.id().to_string());
+            cancelled.push((chat.into(), p.target.id().to_string()));
         }
         !hit
     });
@@ -200,7 +205,7 @@ pub fn cancel(chat: &str, target: Option<&str>) -> Vec<String> {
         .clone();
     if let Some((report_to, id, name)) = ringing {
         if report_to == chat && target.is_none_or(|t| t == id) {
-            cancelled.push(id);
+            cancelled.push((chat.into(), id));
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -212,12 +217,40 @@ pub fn cancel(chat: &str, target: Option<&str>) -> Vec<String> {
 /// The planned call ringing right now: (chat it was asked in, target id, target name).
 static RINGING_NOW: Mutex<Option<(String, String, String)>> = Mutex::new(None);
 
-fn is_cancelled(target: &str) -> bool {
-    CANCELLED
+fn is_cancelled(p: &Planned) -> bool {
+    p.revoked.load(Ordering::Acquire)
+        || CANCELLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(chat, id)| chat == &p.report_to && id == p.target.id())
+        || p.assignment
+            .as_ref()
+            .is_some_and(|(_, _, until)| *until <= crate::retention::now())
+}
+
+pub fn invalidate_request(chat: &str, ts: Option<i64>) {
+    PLANNED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|id| id == target)
+        .retain(|p| {
+            p.report_to != chat
+                || p.assignment
+                    .as_ref()
+                    .is_none_or(|(_, source, _)| ts.is_some_and(|t| t != *source))
+        });
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(origin, source, token)| {
+            let Some(token) = token.upgrade() else {
+                return false;
+            };
+            if origin == chat && ts.is_none_or(|t| t == *source) {
+                token.store(true, Ordering::Release)
+            }
+            true
+        });
 }
 
 /// The calls waiting to be placed.
@@ -228,12 +261,18 @@ pub fn planned() -> Vec<Planned> {
 fn take_due(now: u64) -> Option<Planned> {
     let mut planned = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
     let i = planned.iter().position(|p| p.due <= now)?;
-    Some(planned.remove(i))
+    let p = planned.remove(i);
+    if let Some((_, source, _)) = &p.assignment {
+        let mut running = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        running.retain(|(_, _, token)| token.strong_count() > 0);
+        running.push((p.report_to.clone(), *source, Arc::downgrade(&p.revoked)));
+    }
+    Some(p)
 }
 
 /// Nobody took the call: try again later, or tell the chat it was asked in.
 fn not_reached(mut call: Planned) {
-    if is_cancelled(call.target.id()) {
+    if is_cancelled(&call) {
         return;
     }
     call.tries += 1;
@@ -360,11 +399,7 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
             rpc::Event::Idle => {
                 // A planned call that was called off stops ringing (or talking)
                 if let Some(c) = current.as_ref() {
-                    if c.kind
-                        .planned
-                        .as_ref()
-                        .is_some_and(|p| is_cancelled(p.target.id()))
-                    {
+                    if c.kind.planned.as_ref().is_some_and(is_cancelled) {
                         let _ = rpc.call("hangupCall", json!({ "callId": c.id }));
                         if let Some(call) = &c.call {
                             call.stop();
@@ -389,6 +424,15 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                 // Time for a call someone asked for
                 if current.is_none() {
                     if let Some(planned) = take_due(crate::scheduler::now_timestamp()) {
+                        if let Some((requester, _, expires)) = &planned.assignment {
+                            if *expires <= crate::retention::now()
+                                || signal::membership(&planned.report_to, requester).is_none()
+                                || signal::membership(&planned.report_to, planned.target.id())
+                                    .is_none()
+                            {
+                                continue;
+                            }
+                        }
                         // Crawly only calls people it would take calls from
                         if let Target::Person { id, .. } = &planned.target {
                             if !s
@@ -397,12 +441,13 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                                 .any(|a| a == "*" || a.eq_ignore_ascii_case(id))
                             {
                                 eprintln!("Not placing a call to someone outside DM_ALLOW");
-                                let _ = signal::send_message(
-                                    &planned.report_to,
-                                    "I can't call them: they're not on my list of people I talk to.",
-                                );
+                                let text="I can't call them: they're not on my list of people I talk to.";
+                                let _ = signal::send_message(&planned.report_to, text);
                                 continue;
                             }
+                        }
+                        if is_cancelled(&planned) {
+                            continue;
                         }
                         match place(&mut rpc, &planned) {
                             Ok((id, socket)) => {
@@ -1467,8 +1512,17 @@ impl Call {
         let model = self.chat_model();
         let mut card_store =
             cards::CardStore::open_migrating(&s.cards_dir, &s.state_key, &s.state_key);
-        let persona_number = card_store.persona(&self.chat);
-        let persona = card_store.active(&self.chat);
+        let delegated = self.planned.as_ref().filter(|p| p.report_to != self.chat);
+        let persona_number = if delegated.is_some() {
+            0
+        } else {
+            card_store.persona(&self.chat)
+        };
+        let persona = if delegated.is_some() {
+            None
+        } else {
+            card_store.active(&self.chat)
+        };
         let persona_image = if persona_number == 0 {
             None
         } else {
@@ -1511,6 +1565,8 @@ impl Call {
         }
         let name = if self.group {
             "everyone".to_string()
+        } else if let Some(p) = delegated {
+            p.target.name().to_owned()
         } else {
             history(&self.chat).0
         };
@@ -1771,7 +1827,7 @@ impl Call {
                 people,
                 if p.report_to != self.chat {
                     format!(
-                        " Tell them early on that {} gets a short report of the call.",
+                        " Start by telling them the group where {} asked gets one report. Ask what to pass back.",
                         p.asked_by
                     )
                 } else {
@@ -1832,9 +1888,9 @@ impl Call {
     fn report(&self, p: &Planned, transcript: &str) {
         let ask = format!(
             "You are {}. In a Signal chat, {} asked you to call {} for this: {}. Below is the \
-             call's transcript. Write a short report for that chat (2 to 4 sentences, in the \
-             language they asked in): whether you reached them, what was said, and the outcome. \
-             Only what happened in the call; no numbers or other private details beyond it.",
+             call's transcript. Write one message to the requesting group, only what the person \
+             wants passed back about this request. Respect anything marked private. If unclear, \
+             report only whether they answered. Never include unrelated conversation or numbers.",
             self.settings.bot_name,
             p.asked_by,
             p.target.name(),
@@ -1844,26 +1900,26 @@ impl Call {
             ChatMessage::new("system", &ask),
             ChatMessage::new("user", transcript),
         ];
-        match agent::complete_plain(&self.settings.model, &messages, None) {
-            Ok(text) if !text.trim().is_empty() => {
-                let _ = signal::send_message(&p.report_to, text.trim());
-                agent::note_delivered(
-                    &p.report_to,
-                    &format!(
-                        "(Your report on the call with {}: {})",
-                        p.target.name(),
-                        text.trim()
-                    ),
-                );
-            }
-            _ => {
-                let _ = signal::send_message(
-                    &p.report_to,
-                    &format!(
-                        "I talked to {}, but couldn't write up the call.",
+        if p.report_to != self.chat && !is_cancelled(p) {
+            let text = agent::complete_plain(&self.chat_model(), &messages, None)
+                .ok()
+                .and_then(|s| crate::conversation::outgoing(&s))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "I reached {}, but couldn't prepare the report.",
                         p.target.name()
-                    ),
-                );
+                    )
+                });
+            if !is_cancelled(p)
+                && p.assignment.as_ref().is_some_and(|(who, _, until)| {
+                    signal::membership(&p.report_to, who).is_some()
+                        && signal::membership(&p.report_to, p.target.id()).is_some()
+                        && *until > crate::retention::now()
+                })
+                && signal::send_message(&p.report_to, &text).is_ok()
+            {
+                agent::note_delivered(&p.report_to, &text);
             }
         }
     }
@@ -1961,7 +2017,11 @@ impl Call {
         force: bool,
     ) -> Result<(String, Option<bool>), String> {
         // A deletion or forget during a call must also invalidate its chat prefix.
-        let mut history = if self.group {
+        let delegated = self
+            .planned
+            .as_ref()
+            .is_some_and(|p| p.report_to != self.chat);
+        let mut history = if self.group || delegated {
             Vec::new()
         } else {
             history(&self.chat).1
@@ -2022,7 +2082,11 @@ impl Call {
             run: &run,
             on_text: Some(&on_text),
         };
-        let reply = agent::complete_with(model, &messages, None, &self.chat, &hooks);
+        let reply = if delegated {
+            agent::isolated_call(model, &messages, &on_text)
+        } else {
+            agent::complete_with(model, &messages, None, &self.chat, &hooks)
+        };
         let spoken = voicer.finish();
         let reply = reply?;
         let reply = match persona {
@@ -2981,6 +3045,8 @@ mod end_to_end {
     #[ignore]
     fn planned_call_end_to_end() {
         plan(Planned {
+            revoked: Default::default(),
+            assignment: None,
             due: 0,
             target: Target::Person {
                 id: "+15550001111".to_string(),

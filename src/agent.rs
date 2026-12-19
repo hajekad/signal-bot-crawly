@@ -187,6 +187,16 @@ pub fn take_delivered() -> impl Iterator<Item = (String, String)> {
 thread_local! {
     /// Who asked, in the answer being made: (number or UUID, name)
     static REQUESTER: std::cell::RefCell<(String, String)> = Default::default();
+    static ASSIGNMENT: std::cell::RefCell<Option<crate::crypto::Private>> = const {std::cell::RefCell::new(None)};
+}
+
+pub fn with_assignment<T>(msg: &signal::Message, f: impl FnOnce() -> T) -> T {
+    ASSIGNMENT.with(|slot| {
+        let previous = slot.replace(Some(crate::crypto::Private::new(msg)));
+        let result = f();
+        slot.replace(previous);
+        result
+    })
 }
 
 /// Who the message being answered is from (for "call me").
@@ -196,19 +206,19 @@ pub fn set_requester(id: &str, name: &str) {
 
 /// Whether a chat id is a DM (a number or a UUID) rather than a group.
 fn is_dm_chat(chat: &str) -> bool {
-    chat.starts_with('+') || (chat.len() == 36 && chat.chars().filter(|c| *c == '-').count() == 4)
+    matches!(signal::Thread::of(chat), signal::Thread::Dm(_))
 }
 
 /// The schedule_call tool: who, when, why.
 fn schedule_call(chat: &str, args: &Value) -> String {
     use crate::call::{Planned, Target};
-    let purpose = args["purpose"].as_str().unwrap_or("").trim().to_string();
+    let mut purpose = args["purpose"].as_str().unwrap_or("").trim().to_string();
     if purpose.is_empty() {
         return "No call scheduled: say what the call is for (purpose).".to_string();
     }
     let now = crate::scheduler::now_timestamp();
     let due = if let Some(minutes) = args["in_minutes"].as_f64().filter(|m| *m >= 0.0) {
-        now + (minutes * 60.0).round() as u64
+        now.saturating_add((minutes * 60.0).round() as u64)
     } else if let Some(at) = args["at"].as_str() {
         match crate::scheduler::parse_local(at, now) {
             Some(t) => t,
@@ -221,15 +231,57 @@ fn schedule_call(chat: &str, args: &Value) -> String {
             }
         }
     } else {
-        return "No call scheduled: give a time (at) or in_minutes.".to_string();
+        if !args["in_minutes"].is_null() || !args["at"].is_null() {
+            return "No call scheduled: invalid time.".into();
+        }
+        now
     };
     if due > now + 14 * 86400 {
         return "No call scheduled: that's more than two weeks away.".to_string();
     }
     let (asker_id, asker_name) = asker(chat);
-    let target = match resolve_who(chat, args["who"].as_str().unwrap_or("me")) {
-        Ok(t) => t,
-        Err(e) => return format!("No call scheduled: {}", e),
+    let who = args["who"].as_str().unwrap_or("me");
+    let mut assignment = None;
+    let target = if !is_dm_chat(chat)
+        && !matches!(
+            who.trim().to_lowercase().as_str(),
+            "this group" | "the group" | "group" | "everyone" | "us" | "all"
+        ) {
+        let Some(m) = ASSIGNMENT.with(|s| s.borrow().as_ref().map(|p| p.read::<signal::Message>()))
+        else {
+            return "No current tagged request.".into();
+        };
+        if m.group_id.as_deref() != Some(chat)
+            || m.sender_uuid.as_deref() != Some(&asker_id)
+            || !m.mentions_bot
+        {
+            return "No current tagged request.".into();
+        }
+        let Some(tag) = crate::relay::tagged(&m, &crate::bot_identity().0) else {
+            return "No call scheduled: use one real Signal tag for the person to call.".into();
+        };
+        if !tag
+            .name
+            .eq_ignore_ascii_case(who.trim().trim_start_matches('@'))
+        {
+            return "No call scheduled: the person must match the Signal tag.".into();
+        }
+        // Never forward a model's reconstruction from the group history.
+        purpose = crate::display_text(&m);
+        assignment = Some((
+            asker_id.clone(),
+            m.timestamp,
+            crate::retention::deadline(&m),
+        ));
+        Target::Person {
+            id: tag.uuid.clone(),
+            name: tag.name.clone(),
+        }
+    } else {
+        match resolve_who(chat, who) {
+            Ok(t) if t.id() == chat => t,
+            _ => return "No call scheduled: ask in a shared group with a Signal tag.".into(),
+        }
     };
     // A new call replaces the one planned for them; only the total is capped
     if crate::call::planned().len() >= 20 {
@@ -240,6 +292,8 @@ fn schedule_call(chat: &str, args: &Value) -> String {
         Target::Person { name, .. } | Target::Group { name, .. } => name.clone(),
     };
     crate::call::plan(Planned {
+        revoked: Default::default(),
+        assignment,
         due,
         target,
         purpose,
@@ -255,7 +309,7 @@ fn schedule_call(chat: &str, args: &Value) -> String {
     };
     format!(
         "Call scheduled: you'll call {} {}, and start with the purpose. If nobody answers you \
-         try {} times in all, then tell this chat. It replaces any call planned for them before. \
+         try {} times in all. One report returns to this chat. \
          It's not made yet: say when it will be, nothing more.",
         whom,
         when,
@@ -640,8 +694,9 @@ fn build() -> Registry {
             "schedule_call",
             &format!(
                 "Call someone on Signal later, with your voice: a wake-up call, a reminder, a \
-                 chat at a set time. You can call the person asking, this group (everyone gets \
-                 a ring), or a member of this group by name. When the time comes you call and \
+                 chat. Omit time to call now. You can call the person asking, this group (everyone gets \
+                 a ring), or one member explicitly Signal-tagged in the current group request. \
+                 Use their exact tagged name. When the time comes you call and \
                  start right away with the purpose, so write it fully: what to say or do and \
                  any details (e.g. \"wake them up with a warm, beautiful motivational speech for \
                  the morning\", \"remind Petr it's his duty to press the button\"). Local time \
@@ -649,7 +704,7 @@ fn build() -> Registry {
                 now
             ),
             json!({"type": "object", "properties": {
-                "who": {"type": "string", "description": "\"me\" (the person asking), \"this group\", or a group member's name as written in the chat"},
+                "who": {"type": "string", "description": "\"me\" in a DM, \"this group\", or the exact name from one real Signal tag in the current request"},
                 "at": {"type": "string", "description": "Local 24-hour time: \"HH:MM\" for its next occurrence (e.g. \"07:00\" is the nearest 7 am), or \"YYYY-MM-DD HH:MM\""},
                 "in_minutes": {"type": "number", "description": "Or: call in this many minutes; 0 when they want it now"},
                 "purpose": {"type": "string", "description": "What to do on the call, in detail"}},
@@ -686,13 +741,15 @@ fn build() -> Registry {
             "required": ["who"]}),
         Route::ViewProfile,
     );
-    reg.add(
-        "set_profile_picture",
-        "Make the last image in this chat (one you made or one they sent) your Signal profile \
+    if crate::portrait::directory().is_none() {
+        reg.add(
+            "set_profile_picture",
+            "Make the last image in this chat (one you made or one they sent) your Signal profile \
          picture, when someone wants that (to get a new one, generate it first).",
-        json!({"type": "object", "properties": {}}),
-        Route::SetProfilePicture,
-    );
+            json!({"type": "object", "properties": {}}),
+            Route::SetProfilePicture,
+        );
+    }
     if !reg.skills.is_empty() {
         let list: Vec<String> = reg
             .skills
@@ -1810,6 +1867,32 @@ fn capabilities(tools: &[Value]) -> String {
     )
 }
 
+/// No registry, media, chat session or tools from either side of a delegated call.
+pub fn isolated_call(
+    model: &str,
+    messages: &[ChatMessage],
+    speak: &dyn Fn(&str),
+) -> Result<String, String> {
+    let s = settings();
+    let convo: Vec<_> = messages
+        .iter()
+        .map(|m| json!({"role":m.role,"content":m.content}))
+        .collect();
+    webui::complete_message_streaming(
+        &s.webui_host,
+        s.webui_port,
+        &s.webui_api_key,
+        model,
+        &convo,
+        None,
+        None,
+        false,
+        None,
+        speak,
+    )
+    .map(|v| v["content"].as_str().unwrap_or_default().into())
+}
+
 /// A plain chat completion, no tools (for bookkeeping like compaction).
 pub fn complete_plain(
     model: &str,
@@ -2015,22 +2098,33 @@ mod tests {
     fn test_schedule_call_resolves_who_and_when() {
         use crate::call::Target;
         let group = "R3JvdXAtc2NoZWR1bGU=";
-        crate::call::note_people(
-            group,
-            &[("Petr Novák".to_string(), "uuid-petr".to_string())],
-        );
+        let recipient = "ffbe4231-e8e7-4e42-9cab-c8aa646c0fc3";
+        crate::call::note_people(group, &[("Petr".to_string(), recipient.to_string())]);
         set_requester("uuid-adam", "Adam");
+        let request = signal::Message {
+            group_id: Some(group.into()),
+            mentions_bot: true,
+            sender_uuid: Some("uuid-adam".into()),
+            text: "Call \u{fffc} about the button".into(),
+            mentions: vec![signal::Mention {
+                name: "Petr".into(),
+                uuid: recipient.into(),
+            }],
+            ..Default::default()
+        };
         let now = crate::scheduler::now_timestamp();
-        let out = schedule_call(
-            group,
-            &json!({"who": "@Petr", "in_minutes": 10, "purpose": "remind him to press the button"}),
-        );
+        let out = with_assignment(&request, || {
+            schedule_call(
+                group,
+                &json!({"who": "@Petr", "in_minutes": 10, "purpose": "unrelated group history"}),
+            )
+        });
         assert!(out.starts_with("Call scheduled"), "{}", out);
         let out = schedule_call(
             group,
             &json!({"who": "me", "at": "21:00", "purpose": "say hi"}),
         );
-        assert!(out.starts_with("Call scheduled"), "{}", out);
+        assert!(!out.starts_with("Call scheduled"));
         let out = schedule_call(
             "+15550009999",
             &json!({"who": "me", "in_minutes": 1, "purpose": "wake up"}),
@@ -2040,47 +2134,57 @@ mod tests {
             group,
             &json!({"who": "Zdeněk", "in_minutes": 1, "purpose": "x"})
         )
-        .contains("don't know who"));
+        .contains("No current tagged request"));
         assert!(schedule_call(
             "+15550009999",
             &json!({"who": "this group", "in_minutes": 1, "purpose": "x"})
         )
-        .contains("not a group"));
+        .contains("No call scheduled"));
         assert!(schedule_call(
             group,
             &json!({"who": "me", "at": "nonsense", "purpose": "x"})
         )
         .contains("couldn't read"));
-        assert!(schedule_call(group, &json!({"who": "me", "purpose": "x"})).contains("give a time"));
+        assert!(
+            schedule_call("+15550009999", &json!({"who": "me", "purpose": "x"}))
+                .contains("right now")
+        );
+        assert!(!schedule_call(group, &json!({"who":"Petr","purpose":"x"}))
+            .starts_with("Call scheduled"));
+        assert!(!with_assignment(&request, || schedule_call(
+            "another-group",
+            &json!({"who":"Petr","purpose":"x"})
+        ))
+        .starts_with("Call scheduled"));
         let planned = crate::call::planned();
         let petr = planned
             .iter()
-            .find(|p| matches!(&p.target, Target::Person { id, .. } if id == "uuid-petr"))
+            .find(|p| matches!(&p.target, Target::Person { id, .. } if id == recipient))
             .unwrap();
         assert!((petr.due as i64 - (now + 600) as i64).abs() <= 2);
         assert_eq!(petr.asked_by, "Adam");
-        assert!(planned
-            .iter()
-            .any(|p| matches!(&p.target, Target::Person { id, .. } if id == "uuid-adam")));
+        assert_eq!(petr.report_to, group);
+        assert_eq!(petr.purpose, "Call @Petr about the button");
         assert!(planned
             .iter()
             .any(|p| matches!(&p.target, Target::Person { id, .. } if id == "+15550009999")));
         // Asking again replaces Petr's call, and "stop calling" calls them all off
-        schedule_call(
-            group,
-            &json!({"who": "Petr", "in_minutes": 30, "purpose": "again"}),
-        );
+        with_assignment(&request, || {
+            schedule_call(
+                group,
+                &json!({"who": "Petr", "in_minutes": 30, "purpose": "again"}),
+            )
+        });
         let petr: Vec<_> = crate::call::planned()
             .into_iter()
-            .filter(|p| p.target.id() == "uuid-petr")
+            .filter(|p| p.target.id() == recipient)
             .collect();
         assert_eq!(petr.len(), 1);
-        assert_eq!(petr[0].purpose, "again");
+        assert!(petr[0].due >= now + 1800);
         assert!(cancel_call(group, &json!({"who": "Petr"})).contains("Petr"));
         assert!(!crate::call::planned()
             .iter()
-            .any(|p| p.target.id() == "uuid-petr"));
-        assert!(cancel_call(group, &json!({})).contains("Adam"));
+            .any(|p| p.target.id() == recipient));
         assert!(!crate::call::planned().iter().any(|p| p.report_to == group));
     }
 

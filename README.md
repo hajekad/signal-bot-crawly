@@ -75,6 +75,17 @@ through open standards:
   until the song is made. Can take the last picture in the chat as inspiration.
 - **Profile picture**: it can set its own last image as the bot's Signal avatar, on request from
   an owner (`BOT_ADMINS`) in a DM.
+- **Memory portrait**: set `MEMORY_MAP_DIR` to an existing private runtime directory to
+  have the live graph own the avatar instead. Each chat has a keyed colour. Larger lights
+  have stronger connections. Forgotten messages dim to grey until recalled; deleted and
+  expired messages disappear. Only the rendered JPEG goes to Signal. Even without labels,
+  changing colours, shapes and update times can reveal activity. Old pictures and exported
+  snapshots cannot be recalled.
+  - Copy `memory.html` from that directory and open it offline. Drag to rotate, scroll to
+    zoom, select a colour to isolate its cloud, hover a node to highlight neighbours, and
+    double-click to reset. No remote scripts, message bodies, names, chat IDs or timestamps.
+  - The renderer samples above 8,192 messages and groups colours into 96 density bins
+    above 96 active or dormant chats. These are display limits, not retention limits.
 
 ### Hearing and speaking
 
@@ -107,14 +118,31 @@ through open standards:
 - **Afterwards** the call's transcript joins the chat's conversation, so you can follow up in
   text.
 
+### Private questions and delegated messages
+
+- DM `group Exact group name | When are we meeting?` to ask about one shared group.
+  The daemon must verify both current memberships before retrieval and again before
+  sending. The later of the two join revisions is the starting point. Ambiguous names,
+  missing proof and messages without Signal revision metadata (including older archives
+  and local outgoing records) are excluded. The lookup uses no tools or other histories.
+- In a group: `@Clanker text @Petr: Are you coming?` Use actual Signal mentions.
+  Petr can swipe-reply to the delivered DM. Only text directly quoting that message
+  is relayed, in one report to the originating group after ten seconds of quiet.
+  Ordinary DMs, quoted bodies, attachments and subsequent replies aren't forwarded.
+  The recipient keeps their own side in DM memory. Pending relays don't survive a restart.
+- The recipient must be a current member. Typed names, address books, past tags and
+  mentions embedded in a quote cannot authorize a delegation. The live checks require
+  this repository's signal-cli fork and a V2 group.
+
 ### Calls on request
 
 "Call me in 10 minutes", "wake me up at 7 with a motivational speech", "call this group in an
-hour", "call Petr at 9 pm and remind him to press the button".
+hour", "@Clanker call @Petr at 9 pm and remind him to press the button".
 
-- It calls the person asking, the whole group (everyone's phone rings) or a group member by
-  name, and opens with the purpose.
-- One planned call per person: asking again replaces it, "stop calling" cancels
+- It calls the DM sender, the whole group or one Signal-tagged member in a group request.
+  Omit the time to call now. A delegated call uses the current request and the call itself,
+  without the recipient's earlier conversations or the group's history.
+- One planned call per target per originating chat: asking again replaces it, "stop calling" cancels
   it, even while it's ringing.
 - An unanswered call is tried once more, then the chat is told.
 - A call made for someone else ends with a short report in the chat that asked; the person
@@ -209,7 +237,7 @@ Built for small groups of friends who don't want their chats anywhere they didn'
   so:
   - pages open only from links in the conversation or in search results;
   - message lookups never cross chats;
-  - the profile picture changes only from an owner's DM;
+  - the profile picture tool is owner-only and disabled in memory portrait mode;
   - searches and images are capped per answer.
 
   MCP servers receive whatever the model writes, which can include message content, so only
@@ -315,6 +343,7 @@ Everything is set through environment variables. Only the first two are required
 | `CALL_MODEL` | the chat's | Models for calls instead, same format: e.g. without a slow thinking model, since calls need the first words fast |
 | `BOT_STATE_KEY` | the API key | Encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |
 | `SIGNAL_HISTORY` | `false` | Persist encrypted Signal messages across restarts. Requires a separate random `BOT_STATE_KEY` of at least 32 bytes. |
+| `MEMORY_MAP_DIR` | off | Auto-update the Signal avatar and write `avatar.jpg` and `memory.html` here (private tmpfs recommended, requires ffmpeg). |
 | `BOT_STORE_PATH` | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; cards go in `cards/` next to it |
 | `BOT_NAME` | its Signal profile name | Only for a profile without a name |
 | `DM_ALLOW` | `*` (anyone) | Numbers or UUIDs that get answers in DMs, comma separated |

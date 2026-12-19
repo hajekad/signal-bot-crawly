@@ -26,6 +26,8 @@ pub struct Quote {
 /// A message someone sent: text, files, or both.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Message {
+    #[serde(default)]
+    pub group_revision: Option<u32>,
     /// Signal timer on this message. None for our own sends (inherit chat timer).
     pub ttl: Option<u64>,
     /// Phone number when Signal shares it, otherwise the sender's UUID.
@@ -298,6 +300,9 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
             .or_else(|| env["timestamp"].as_i64())
             .unwrap_or(0),
         group_id: first_str(&dm["groupInfo"], &["groupId"]),
+        group_revision: dm["groupInfo"]["revision"]
+            .as_u64()
+            .and_then(|n| n.try_into().ok()),
         mentions_bot,
         // Match the same account key used by send_and_record_as.
         quote: parse_quote(&dm["quote"]).map(|mut q| {
@@ -655,6 +660,7 @@ fn send_and_record_as(
             .push(crate::crypto::Private::new(&(
                 to.to_string(),
                 Message {
+                    group_revision: None,
                     ttl: None,
                     sender: uuid.clone(),
                     sender_name: Some(name.clone()),
@@ -987,6 +993,40 @@ pub fn contact_names() -> std::collections::HashMap<String, String> {
 
 pub fn list_groups() -> Result<Vec<Group>, String> {
     call("listGroups", Value::Null).map(|r| parse_groups(&r))
+}
+
+/// One-off deliveries don't become ordinary assistant history in either chat.
+pub fn isolated_dm(uuid: &str, body: &str) -> Option<i64> {
+    if !is_aci(uuid) {
+        return None;
+    }
+    call("send", json!({"recipient":[uuid],"message":body})).ok()?["timestamp"].as_i64()
+}
+
+pub fn is_aci(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+pub fn membership(group: &str, requester: &str) -> Option<(u32, u32)> {
+    if !is_aci(requester) {
+        return None;
+    }
+    let r = call(
+        "listGroups",
+        json!({"groupId":[group],"memberUuid":requester}),
+    )
+    .ok()?;
+    let rev = |k: &str| u32::try_from(r[k].as_u64()?).ok();
+    let start = rev("memberJoined")?.max(rev("botJoined")?);
+    let end = rev("revision")?;
+    (start <= end).then_some((start, end))
 }
 
 /// Starts delivery when the daemon runs with `--receive-mode=manual`. Messages

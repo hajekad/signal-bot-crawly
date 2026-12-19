@@ -21,6 +21,7 @@ use std::hash::{BuildHasher, RandomState};
 pub struct Archive {
     pub chats: HashMap<String, Graph>,
     vault: Option<Vault>,
+    pub revision: u64,
 }
 
 #[derive(Default)]
@@ -73,6 +74,7 @@ impl Archive {
         Self {
             chats,
             vault: Some(vault),
+            revision: 0,
         }
     }
     pub fn graph(&mut self, chat: &str) -> &mut Graph {
@@ -97,6 +99,7 @@ impl Archive {
         g.links.clear();
         g.words.clear();
         g.concepts.clear();
+        self.revision += 1;
         self.save_policy(chat);
     }
     pub fn group_timers(&mut self, groups: &[crate::signal::Group]) {
@@ -137,6 +140,7 @@ impl Archive {
         m.attachments.clear();
         g.next += 1;
         g.save(g.next, m);
+        self.revision += 1;
     }
     pub fn change(&mut self, chat: &str, change: Change) -> bool {
         let (target, edit) = match change {
@@ -161,6 +165,7 @@ impl Archive {
         if let Some(m) = replacement {
             g.save(id, m);
         }
+        self.revision += 1;
         true
     }
     pub fn expire(&mut self, now: i64) -> Vec<String> {
@@ -177,6 +182,7 @@ impl Archive {
             }
             changed.push(chat.clone());
         }
+        self.revision += changed.len() as u64;
         changed
     }
     pub fn react(&mut self, r: &crate::signal::Reaction) {
@@ -612,6 +618,50 @@ impl Graph {
             }
         }
         nearby
+    }
+
+    /// Reindex for display, never exposing Signal IDs. Dormant records are
+    /// counted separately and cannot participate in any retrieved edge.
+    pub fn shape(&self, now: i64) -> (usize, usize) {
+        let mut active = 0;
+        let mut dormant = 0;
+        for (&id, m) in &self.nodes {
+            if retention::deadline(m) <= now {
+                continue;
+            }
+            if self.visible(id) {
+                active += 1
+            } else {
+                dormant += 1
+            }
+        }
+        (active, dormant)
+    }
+    pub fn topology(&self, now: i64, stride: usize) -> Vec<(usize, usize, f32)> {
+        let ids: BTreeMap<_, _> = self
+            .nodes
+            .iter()
+            .filter(|(id, m)| self.visible(**id) && retention::deadline(m) > now)
+            .enumerate()
+            .filter(|(i, _)| i % stride == 0)
+            .map(|(i, (&id, _))| (id, i / stride))
+            .collect();
+        let mut pairs = BTreeSet::new();
+        for &a in ids.keys() {
+            let links = self
+                .links
+                .range((a, 0)..=(a, usize::MAX))
+                .map(|(&(_, n), _)| n);
+            for b in self.parent(a).into_iter().chain(links) {
+                if a != b && ids.contains_key(&b) {
+                    pairs.insert((a.min(b), a.max(b)));
+                }
+            }
+        }
+        pairs
+            .into_iter()
+            .map(|(a, b)| (ids[&a], ids[&b], self.connection(a, b).1 as f32))
+            .collect()
     }
 
     fn connection(&self, a: usize, b: usize) -> (String, f64) {

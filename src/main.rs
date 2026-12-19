@@ -10,6 +10,8 @@ mod http;
 mod json;
 mod mcp;
 mod memory;
+mod portrait;
+mod relay;
 mod retention;
 mod rpc;
 mod scheduler;
@@ -220,6 +222,7 @@ fn main() {
     let mut next_scheduled = scheduler::next_run_timestamp(config.schedule);
     let mut groups = groups;
     archive.group_timers(&groups);
+    let mut portrait = portrait::Publisher::start(config.signal_cli.clone());
     let mut last_group_refresh: u64 = 0;
     // People seen per group as (display name, uuid), so the bot's "@Name" becomes a real tag
     let mut people: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -228,6 +231,7 @@ fn main() {
     let mut reply_budget = ReplyBudget::new(3, 60);
     let mut declined_logged = 0;
     let mut typing = Typing::default();
+    let mut relays = relay::Relays::default();
     let mut pending: HashMap<String, crypto::Private> = HashMap::new();
     // Handle events drained during generation in the next round.
     let mut deferred_messages: Vec<(String, crypto::Private)> = Vec::new();
@@ -290,6 +294,7 @@ fn main() {
 
         let mut invalidated = archive.expire(retention::now());
         for (chat, change) in changes.drain(..) {
+            relays.invalidate(&chat, &change);
             // A deletion can be in the same receive batch as its target.
             if let retention::Change::Delete(q) | retention::Change::Edit(q, _) = &change {
                 messages.retain_mut(|(c, body)| {
@@ -334,6 +339,7 @@ fn main() {
 
         // A call's transcript joins the DM conversation, so the chat remembers it
         for (chat, transcript) in call::take_finished() {
+            let chat = relay::dm_key(&archive, &chat);
             let record = format!(
                 "[Transcript of the voice call you just had with them]\n{}",
                 transcript
@@ -397,6 +403,7 @@ fn main() {
                 }
                 incoming.retain(|(c, _)| c != &chat);
                 archive.forget(&chat);
+                relays.forget(&chat, msg.sender_uuid.as_deref());
                 agent::clear_media(&chat);
                 store.remove(&chat);
             }
@@ -418,6 +425,9 @@ fn main() {
                 // Group message — require @mention for commands
                 if msg.mentions_bot {
                     acknowledge(&config, &msg);
+                    if relays.request(&msg, &bot_uuid, &config.dm_allow, &mut archive) {
+                        continue;
+                    }
                     let cmd = extract_command(&msg.text, &msg.quote);
                     let has_files = !images.is_empty();
                     // Cards are imported here, before commands, so "persona N" can follow
@@ -494,6 +504,16 @@ fn main() {
                 let sender = msg.sender.clone();
                 acknowledge(&config, &msg);
                 agent::note_dm_sender(&sender, msg.sender_uuid.as_deref());
+                if relays.accept(&msg, &bot_uuid, &mut archive, Instant::now()) {
+                    continue;
+                }
+                if let Some(query) = msg.text.trim().strip_prefix("group ") {
+                    if let Some((name, question)) = query.split_once('|') {
+                        let model = webui::chat_models(group_models.get(&sender), &config.model);
+                        relay::lookup(&msg, name.trim(), question.trim(), &archive, &model);
+                        continue;
+                    }
+                }
                 if !images.is_empty() {
                     let viewed = handle_files(&config, &mut cards, &sender, &images, false, &msg);
                     // The caption of a card upload only counts if it's a command
@@ -538,6 +558,7 @@ fn main() {
             }
         }
 
+        relays.flush(&archive, &mut typing, Instant::now());
         for id in &received_files {
             signal::delete_attachment(&config.attachments_dir, id);
         }
@@ -1084,6 +1105,9 @@ fn main() {
             let _ = signal::send_message(&id, "_Stay mode off (idle timeout)._");
         }
 
+        if let Some(p) = &mut portrait {
+            p.refresh(&archive, &config.state_key);
+        }
         // A held draft never occupies the event loop or enters delivered history.
         pending.retain(|chat, sealed| {
             let mut active: Pending = sealed.read();
@@ -1174,7 +1198,7 @@ fn main() {
                     let reply = persona.as_ref().map(|card| card.clean_reply(text));
                     conversation::outgoing(reply.as_deref().unwrap_or(text))
                 };
-                let answer = pages.complete(&model, &messages, chat, &archive.chats[chat]).and_then(|text| {
+                let answer = agent::with_assignment(msg,||pages.complete(&model, &messages, chat, &archive.chats[chat])).and_then(|text| {
                     if let Some(reply) = clean(&text) {
                         return Ok(reply);
                     }
@@ -1225,6 +1249,9 @@ fn main() {
             false
         });
 
+        if let Some(p) = &mut portrait {
+            p.refresh(&archive, &config.state_key);
+        }
         // Check if scheduled time has passed
         let now = scheduler::now_timestamp();
         if now >= next_scheduled {
@@ -2892,6 +2919,7 @@ mod tests {
 
     fn make_msg(sender: &str, text: &str, ts: i64) -> signal::Message {
         signal::Message {
+            group_revision: None,
             sender: sender.to_string(),
             sender_name: Some(sender.to_string()),
             text: text.to_string(),
@@ -2918,6 +2946,7 @@ mod tests {
         quote_text: &str,
     ) -> signal::Message {
         signal::Message {
+            group_revision: None,
             sender: sender.to_string(),
             sender_name: Some(sender.to_string()),
             text: text.to_string(),
@@ -3547,6 +3576,7 @@ mod tests {
     #[test]
     fn test_message_without_group_id_is_dm() {
         let msg = signal::Message {
+            group_revision: None,
             sender: "uuid-sender".to_string(),
             sender_name: Some("Alice".to_string()),
             text: "hello".to_string(),
