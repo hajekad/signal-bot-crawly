@@ -77,15 +77,15 @@ through open standards:
 - **Profile picture**: it can set its own last image as the bot's Signal avatar, on request from
   an owner (`BOT_ADMINS`) in a DM.
 - **Memory portrait**: set `MEMORY_MAP_DIR` to an existing private runtime directory to
-  have the live graph own the avatar instead. Each chat has a keyed colour. Larger lights
-  have more direct neighbours in the inspection view. The matte black, grey, white, yellow and purple palette
+  have the live graph own the avatar instead. Each chat has a keyed colour. Larger dots
+  have more direct neighbours. The matte black, grey, white, yellow and purple palette
   widens from 1,000 to 10 million messages. Forgotten messages dim to grey until recalled; deleted and
   expired messages disappear. Only the rendered JPEG goes to Signal. Even without labels,
   changing colours, shapes and update times can reveal activity. Old pictures and exported
   snapshots cannot be recalled.
-  - The portrait wraps each chat's force-directed cloud into its own band
-    of smooth contours, weighted by node size. The folds are a visual projection, not
-    additional links. Use **Inspect graph** in the HTML viewer to see individual nodes.
+  - The avatar and default viewer draw one node per retained message, with translucent
+    connections. The icon adjusts projected spacing to reduce overlap. The viewer also
+    offers a contour view that wraps each cloud into a band of smooth folds.
   - Copy `memory.html` from that directory and open it offline. Pause or drag to rotate, scroll to
     zoom, select a colour to isolate its cloud, hover a node to highlight neighbours, and
     double-click to reset. No remote scripts, message bodies, names, chat IDs or timestamps.
@@ -101,8 +101,8 @@ through open standards:
     and without `related_to` pull. Typed links and participant forces remain in both.
     In the inspector yellow marks the latest active message and up to 12 neighbours
     from the retrieval walk. This highlight does not move nodes.
-  - The renderer samples above 8,192 messages and groups colours into 96 density bins
-    above 96 active or dormant chats. These are display limits, not retention limits.
+  - Every chat keeps a separate cloud. At high densities marks can overlap at icon
+    resolution; isolate a chat and zoom in the viewer for detail.
 
 ### Hearing and speaking
 

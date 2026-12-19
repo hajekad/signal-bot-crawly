@@ -78,7 +78,7 @@ impl Publisher {
                             .replace("__RIBBONS__", &serde_json::to_string(&ribbons).unwrap())
                             .replace("__CLOUDS__", &serde_json::to_string(&clouds).unwrap());
                         save(&dir, "memory.html", html.as_bytes());
-                        retry = jpeg(&ribbons);
+                        retry = jpeg(&clouds);
                         if let Some(image) = &retry {
                             save(&dir, "avatar.jpg", image);
                         } else {
@@ -363,82 +363,14 @@ fn project_mesh(mesh: Mesh, total: usize) -> Cloud {
     }
 }
 
-// Downsample only after retrieval and semantic forces were evaluated within
-// each chat. A colour bin is a display layer; it never creates cross-chat links.
-fn layers(meshes: Vec<Mesh>) -> Vec<Cloud> {
-    let total = meshes.iter().map(|m| m.active + m.faded).sum::<usize>();
-    let stride = total.div_ceil(8192).max(1);
-    let density = meshes.len() > 96;
-    let mut layers = std::collections::BTreeMap::new();
-    let mut offset = 0;
-    for (index, mesh) in meshes.into_iter().enumerate() {
-        let id = if density {
-            (mesh.hue * 96.) as usize
-        } else {
-            index
-        };
-        let mut c = project_mesh(mesh, total);
-        let first = if density {
-            (stride - offset % stride) % stride
-        } else {
-            (c.total - 1) % stride
-        };
-        offset += c.total;
-        if stride > 1 {
-            // Sample across the measured geometry, not the arrival sequence.
-            let mut order: Vec<_> = (0..c.total).collect();
-            order.sort_by(|&a, &b| {
-                c.nodes[a]
-                    .partial_cmp(&c.nodes[b])
-                    .unwrap()
-                    .then_with(|| c.structural[a].partial_cmp(&c.structural[b]).unwrap())
-            });
-            let mut indices = vec![None; c.total];
-            let mut sampled = Vec::new();
-            for i in order.into_iter().skip(first).step_by(stride) {
-                indices[i] = Some(sampled.len());
-                sampled.push(i);
-            }
-            c.edges.retain_mut(|(i, j, _)| {
-                let (Some(a), Some(b)) = (indices[*i], indices[*j]) else {
-                    return false;
-                };
-                *i = a;
-                *j = b;
-                true
-            });
-            c.nodes = sampled.iter().map(|&i| c.nodes[i]).collect();
-            c.structural = sampled.iter().map(|&i| c.structural[i]).collect();
-            c.paint = sampled.iter().map(|&i| c.paint[i]).collect();
-        }
-        if density {
-            c.edges.clear();
-        }
-        match layers.entry(id) {
-            std::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(c);
-            }
-            std::collections::btree_map::Entry::Occupied(mut e) => {
-                let layer: &mut Cloud = e.get_mut();
-                layer.total += c.total;
-                layer.nodes.extend(c.nodes);
-                layer.structural.extend(c.structural);
-                layer.paint.extend(c.paint);
-            }
-        }
-    }
-    layers
-        .into_values()
-        .filter(|c| !c.nodes.is_empty())
-        .collect()
-}
 fn distance(a: Point, b: Point) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
 // Pack chat spheres without inventing edges between conversations.
 fn layout(meshes: Vec<Mesh>) -> Vec<Cloud> {
-    let mut layers = layers(meshes);
+    let total = meshes.iter().map(|m| m.active + m.faded).sum();
+    let mut layers: Vec<_> = meshes.into_iter().map(|m| project_mesh(m, total)).collect();
     layers.sort_by_key(|m| std::cmp::Reverse(m.total));
     let mut clouds: Vec<Cloud> = Vec::new();
     let mut lo = [0f32; 2];
@@ -490,7 +422,7 @@ fn mix(a: Point, b: Point, t: f32) -> Point {
 }
 
 // Expand two narrow hue bands into the full wheel over four orders of
-// magnitude. Count actual messages rather than the sampled display points.
+// magnitude. Each message contributes one point.
 fn palette(
     key: f32,
     total: usize,
@@ -618,46 +550,171 @@ fn contours(clouds: &[Cloud]) -> Vec<Ribbon> {
     result
 }
 
-// Supersample the linework before encoding to keep folds clean at icon size.
-fn jpeg(ribbons: &[Ribbon]) -> Option<Vec<u8>> {
-    const SIZE: usize = 1536;
-    let mid = SIZE as f32 / 2.;
-    let mut pixels = vec![[7u8, 7, 10]; SIZE * SIZE];
-    let points = ribbons.iter().flat_map(|r| &r.path);
-    let center = |axis: usize| {
-        let values = points.clone().map(|p| p[axis] as f32);
-        (values.clone().fold(0., f32::min) + values.fold(0., f32::max)) * 0.5
-    };
-    let (cx, cy) = (center(0), center(1));
-    let radius = points
-        .map(|p| (p[0] as f32 - cx).hypot(p[1] as f32 - cy))
-        .fold(1., f32::max);
-    let scale = 0.86 * mid / radius;
-    let project = |p: &[i16; 6]| {
-        [
-            mid + (p[0] as f32 - cx) * scale,
-            mid + (p[1] as f32 - cy) * scale,
-        ]
-    };
-    for ribbon in ribbons {
-        let ink = ribbon.ink.map(|c| c as u8);
-        let mut a = project(&ribbon.path[SAMPLES - 1]);
-        for p in &ribbon.path {
-            let b = project(p);
-            let steps = ((a[0] - b[0]).hypot(a[1] - b[1]) * 1.5).ceil().max(1.) as usize;
-            for k in 0..steps {
-                let t = k as f32 / steps as f32;
-                let [x, y] = std::array::from_fn(|i| a[i] + t * (b[i] - a[i]));
-                for j in y as usize - 2..=y as usize + 2 {
-                    for i in x as usize - 2..=x as usize + 2 {
-                        if (i as f32 - x).powi(2) + (j as f32 - y).powi(2) <= 3.6 {
-                            pixels[j * SIZE + i] = ink;
+// One projected mark per message. Resolve overlaps in screen space only;
+// neither the force simulation nor the viewer inherits the icon's spacing.
+struct Dot {
+    x: f32,
+    y: f32,
+    r: f32,
+    ink: Point,
+}
+fn dots(cloud: &Cloud) -> Vec<Dot> {
+    let [ox, oy, size] = cloud.center;
+    let size = size * (size * 1.6).clamp(0.58, 1.);
+    let extent = cloud
+        .nodes
+        .iter()
+        .map(|p| p[0].hypot(p[1]))
+        .fold(0.01f32, f32::max);
+    let unit = (size * 0.31 / (cloud.total as f32).sqrt()).min(0.062);
+    let mut dots: Vec<_> = cloud
+        .nodes
+        .iter()
+        .zip(&cloud.paint)
+        .map(|(&[x, y, z, m], &ink)| {
+            let r = unit * (0.62 + 0.23 * m.abs().min(5.)) * (1. + 0.26 * z);
+            let ink = if m > 0. && ink[2] > ink[0] {
+                mix(ink, [144., 107., 255.], 0.46 * (1. - ink[0] / 255.))
+            } else {
+                ink
+            };
+            Dot {
+                x: ox + size * x / extent,
+                y: oy + size * y / extent,
+                r,
+                ink: ink.map(|v| v * (0.99 + 0.12 * z)),
+            }
+        })
+        .collect();
+    // Only the icon needs a gutter. Use local buckets for dense graphs.
+    let cell = unit * 6.;
+    let mut grid = std::collections::HashMap::<(i32, i32), Vec<usize>>::new();
+    for _ in 0..12 {
+        grid.clear();
+        let mut moved = false;
+        for i in 0..dots.len() {
+            let (prev, rest) = dots.split_at_mut(i);
+            let a = &mut rest[0];
+            let (x, y) = ((a.x / cell).floor() as i32, (a.y / cell).floor() as i32);
+            for u in x - 1..=x + 1 {
+                for v in y - 1..=y + 1 {
+                    for &j in grid.get(&(u, v)).into_iter().flatten() {
+                        let b = &mut prev[j];
+                        let dx = a.x - b.x;
+                        let dy = a.y - b.y;
+                        let d = dx.hypot(dy);
+                        let gap = 1.38 * (a.r + b.r) - d;
+                        if gap > 0.00001 {
+                            let (sx, sy) = if d > 0. {
+                                (dx / d, dy / d)
+                            } else {
+                                (i as f32 * 2.4).sin_cos()
+                            };
+                            a.x += sx * gap * 0.5;
+                            a.y += sy * gap * 0.5;
+                            b.x -= sx * gap * 0.5;
+                            b.y -= sy * gap * 0.5;
+                            moved = true;
                         }
                     }
                 }
             }
-            a = b;
+            grid.entry((x, y)).or_default().push(i);
         }
+        if !moved {
+            break;
+        }
+    }
+    dots
+}
+
+fn jpeg(clouds: &[Cloud]) -> Option<Vec<u8>> {
+    const SIZE: usize = 1536;
+    let mid = SIZE as f32 / 2.;
+    let mut pixels = vec![[8u8, 7, 15]; SIZE * SIZE];
+    let mut layers: Vec<_> = clouds.iter().map(dots).collect();
+    // Fit the projected outlines together, rather than spending the icon's
+    // limited area on the empty corners of three-dimensional bounding boxes.
+    if layers.iter().map(Vec::len).sum::<usize>() < 2048 {
+        for (i, cloud) in clouds.iter().enumerate().skip(1) {
+            let (placed, rest) = layers.split_at_mut(i);
+            let [x, y, _] = cloud.center;
+            let (dx, dy) = (x / 64., y / 64.);
+            for _ in 0..64 {
+                if rest[0].iter().any(|a| {
+                    placed
+                        .iter()
+                        .flatten()
+                        .any(|b| (a.x - dx - b.x).hypot(a.y - dy - b.y) < a.r + b.r + 0.045)
+                }) {
+                    break;
+                }
+                for p in &mut rest[0] {
+                    p.x -= dx;
+                    p.y -= dy;
+                }
+            }
+        }
+    }
+    let points = layers.iter().flatten();
+    let center = |f: fn(&Dot) -> f32| {
+        (points.clone().map(f).fold(0., f32::min) + points.clone().map(f).fold(0., f32::max)) * 0.5
+    };
+    let (cx, cy) = (center(|p| p.x), center(|p| p.y));
+    for p in layers.iter_mut().flatten() {
+        p.x -= cx;
+        p.y -= cy;
+    }
+    let extent = layers
+        .iter()
+        .flatten()
+        .map(|p| p.x.hypot(p.y) + p.r)
+        .fold(0.25f32, f32::max);
+    let scale = mid * 0.93 / extent;
+    for p in layers.iter_mut().flatten() {
+        p.x = mid + p.x * scale;
+        p.y = mid + p.y * scale;
+        p.r = (p.r * scale).max(0.8);
+    }
+    let mut disk = |x: f32, y: f32, r: f32, ink: Point, alpha: f32| {
+        for j in (y - r - 1.) as usize..=((y + r + 1.) as usize).min(SIZE - 1) {
+            for i in (x - r - 1.) as usize..=((x + r + 1.) as usize).min(SIZE - 1) {
+                let a = alpha * (r + 0.5 - (x - i as f32).hypot(y - j as f32)).clamp(0., 1.);
+                if a > 0. {
+                    let pixel = &mut pixels[j * SIZE + i];
+                    *pixel = mix(pixel.map(f32::from), ink, a).map(|v| v as u8);
+                }
+            }
+        }
+    };
+    // Translucent violet filaments. Stronger relations get more pigment;
+    // crossings accumulate naturally, with clear space around each node.
+    for (cloud, points) in clouds.iter().zip(&layers) {
+        for &(i, j, w) in &cloud.edges {
+            let a = &points[i];
+            let b = &points[j];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let steps = dx.hypot(dy).ceil().max(1.) as usize;
+            let strength = (w / 3.).min(1.);
+            let width = (0.88 + strength * 0.68) * (cloud.center[2] * 2.).clamp(0.8, 1.);
+            for k in 0..steps {
+                let t = k as f32 / steps as f32;
+                let bend = t * (1. - t) * 0.20 / (1. + w);
+                let ink = mix([145., 109., 255.], mix(a.ink, b.ink, t), 0.38);
+                disk(
+                    a.x + dx * t - dy * bend,
+                    a.y + dy * t + dx * bend,
+                    width,
+                    ink,
+                    0.10 + 0.085 * strength,
+                );
+            }
+        }
+    }
+    for p in layers.iter().flatten() {
+        disk(p.x, p.y, p.r * 1.22, [8., 7., 15.], 0.94);
+        disk(p.x, p.y, p.r, p.ink, 1.);
     }
     let rgb = pixels.into_flattened();
     audio::ffmpeg(
@@ -688,6 +745,25 @@ fn jpeg(ribbons: &[Ribbon]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_message_and_chat_survives_the_old_display_limits() {
+        let meshes = (0..97)
+            .map(|i| Mesh {
+                hue: i as f32 / 97.,
+                active: 1,
+                faded: if i == 0 { 8192 } else { 0 },
+                topology: Topology {
+                    seeds: vec![1],
+                    edges: vec![],
+                    affinities: vec![],
+                },
+            })
+            .collect();
+        let clouds = layout(meshes);
+        assert_eq!(clouds.len(), 97);
+        assert_eq!(clouds.iter().map(|c| c.nodes.len()).sum::<usize>(), 8289);
+        assert_eq!(dots(&clouds[0]).len(), 8193);
+    }
     use super::*;
     use crate::{
         retention::Change,
