@@ -35,9 +35,13 @@ through open standards:
   someone says `reset`, or the bot restarts.
 - **In a group** it answers when tagged. With `stay` it reads along for context but only speaks
   when tagged, addressed by name, or answered in a reply to its own message. It leaves on `shut`
-  or after six quiet minutes. At most three replies a minute per group, so two bots can't talk
-  each other into a loop.
-- **Replies have context**: when you reply to a message, Crawly sees the thread it belongs to.
+  or after six quiet minutes. After three replies in a minute it holds the next group answer
+  and incorporates new messages while waiting.
+- **Replies follow Signal quotes** by chat, author and timestamp. Crawly looks up the original
+  branch in memory even after summarizing a long chat. If an original is unavailable (for
+  example after a restart), it uses the text Signal included in the quote.
+- **Chat replies wait for typing indicators** from everyone in the chat to clear, plus ten
+  seconds. Messages arriving before delivery update one private draft.
 - **It uses tools on its own.** Ask "what's on at the cinema tonight", "draw us as pirates" or
   "call me at 7", and it searches, draws or plans the call itself. No commands needed.
 - **Its name** is the bot account's Signal profile name. With a persona picked, it answers to

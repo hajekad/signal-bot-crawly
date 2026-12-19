@@ -295,10 +295,10 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
             .unwrap_or(0),
         group_id: first_str(&dm["groupInfo"], &["groupId"]),
         mentions_bot,
-        // A quote of the bot's own message names the bot, not its number
+        // Match the same account key used by send_and_record_as.
         quote: parse_quote(&dm["quote"]).map(|mut q| {
-            if is_own(&q.author) {
-                q.author = crate::bot_identity().1.clone();
+            if replies_to_bot {
+                q.author = crate::bot_identity().0.clone();
             }
             q
         }),
@@ -311,14 +311,17 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
 }
 
 fn parse_quote(q: &Value) -> Option<Quote> {
-    let text = q["text"].as_str()?.trim();
-    if text.is_empty() {
+    let text = q["text"].as_str().unwrap_or_default().trim();
+    if text.is_empty()
+        && (q["id"].as_i64().is_none()
+            || first_str(q, &["authorUuid", "authorNumber", "author"]).is_none())
+    {
         return None;
     }
     Some(Quote {
         id: q["id"].as_i64().unwrap_or(0),
         text: text.to_string(),
-        author: first_str(q, &["authorNumber", "author", "authorUuid"])
+        author: first_str(q, &["authorUuid", "authorNumber", "author"])
             .unwrap_or_else(|| "unknown".to_string()),
     })
 }

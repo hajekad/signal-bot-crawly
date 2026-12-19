@@ -3,6 +3,7 @@ mod audio;
 mod call;
 mod cards;
 mod config;
+mod conversation;
 mod crypto;
 mod http;
 mod json;
@@ -17,6 +18,7 @@ mod voice;
 mod web;
 mod webui;
 
+use conversation::{Archive, Pending, Typing};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -26,8 +28,6 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_secs(1);
 /// Most messages handled in one round; a busy burst is split over several.
 const MAX_BATCH: usize = 50;
-/// Stay mode answers a burst of messages once, after the group goes quiet this long.
-const STAY_DEBOUNCE: Duration = Duration::from_secs(4);
 /// Received files older than this are deleted even if no message referenced them.
 const ATTACHMENT_MAX_AGE: Duration = Duration::from_secs(600);
 /// Declined DMs logged per run, enough to debug a setup without filling the journal.
@@ -197,7 +197,7 @@ fn main() {
     for g in &groups {
         if group_models.get(&stay_key(&g.id)).is_some() {
             let model = &webui::chat_models(group_models.get(&g.id), &config.model);
-            sessions.start_stay(&g.id, model, 0);
+            sessions.start_stay(&g.id, model);
             println!("Stay mode restored");
         }
     }
@@ -211,25 +211,22 @@ fn main() {
     let mut next_scheduled = scheduler::next_run_timestamp(config.schedule);
     let mut groups = groups;
     let mut last_group_refresh: u64 = 0;
-    // Caps chat replies per group, so two bots tagging each other can't loop forever
-    let mut reply_budget = ReplyBudget::new(3, 60);
     // People seen per group as (display name, uuid), so the bot's "@Name" becomes a real tag
     let mut people: HashMap<String, Vec<(String, String)>> = HashMap::new();
     println!("Next scheduled run at UNIX {}", next_scheduled);
 
-    // When each group last got a message, for the stay-mode debounce
-    let mut last_message_at: HashMap<String, Instant> = HashMap::new();
-    let mut declined_logged: u32 = 0;
-    // Events drained while an answer was being made. They are handled in the next round, never
-    // dropped; a newer DM from the same sender supersedes the unsent answer instead of joining
-    // a queue of separate replies.
+    let mut reply_budget = ReplyBudget::new(3, 60);
+    let mut declined_logged = 0;
+    let mut typing = Typing::default();
+    let mut pending: HashMap<String, Pending> = HashMap::new();
+    // Handle events drained during generation in the next round.
     let mut deferred_messages: Vec<signal::Message> = Vec::new();
     let mut deferred_reactions: Vec<signal::Reaction> = Vec::new();
     let mut deferred_files: Vec<String> = Vec::new();
-    let mut dm_unsent: HashMap<String, bool> = HashMap::new();
 
     // Event loop: one round per batch of pushed messages, or per idle tick
     loop {
+        typing.expire(Instant::now());
         // Refresh group list periodically
         let now = scheduler::now_timestamp();
         if now - last_group_refresh > config.group_refresh_interval {
@@ -260,6 +257,7 @@ fn main() {
             match signal::next_event() {
                 Ok(rpc::Event::Notification(n)) => {
                     if let Some(env) = signal::envelope(&n) {
+                        typing.observe(env, &own_ids, Instant::now());
                         received_files.extend(signal::attachment_ids(env));
                         messages.extend(signal::parse_envelope(env, &own_ids));
                         reactions.extend(signal::parse_reaction(env, &own_ids));
@@ -279,10 +277,7 @@ fn main() {
 
         // Collect commands and store regular messages
         let mut commands: Vec<(String, Command, String)> = Vec::new();
-        // DM conversations: sender -> chat message
-        let mut dm_chats: Vec<(String, String, signal::Message)> = Vec::new();
-        // Group messages that tag the bot but aren't a command: they get a chat reply
-        let mut mention_chats: Vec<(String, signal::Message)> = Vec::new();
+        let mut incoming = Vec::new();
 
         // A call's transcript joins the DM conversation, so the chat remembers it
         for (chat, transcript) in call::take_finished() {
@@ -394,7 +389,6 @@ fn main() {
                 .collect();
 
             if let Some(group_id) = msg.group_id.clone() {
-                last_message_at.insert(group_id.clone(), Instant::now());
                 // Group message — require @mention for commands
                 if msg.mentions_bot {
                     acknowledge(&config, &msg);
@@ -415,15 +409,7 @@ fn main() {
                         // A card upload's caption isn't a chat message
                         Command::Unknown if has_files && viewed.is_empty() => {}
                         Command::Unknown => {
-                            if cards.persona(&group_id) != 0 {
-                                let line =
-                                    format!("{}: {}", user_name, text_with_quote(&msg, &archive));
-                                push_user_line(
-                                    roleplay.entry(group_id.clone()).or_default(),
-                                    &line,
-                                );
-                            }
-                            mention_chats.push((group_id, msg));
+                            incoming.push((group_id, msg));
                         }
                         cmd => commands.push((group_id, cmd, user_name)),
                     }
@@ -476,11 +462,7 @@ fn main() {
                 if msg.text.is_empty() {
                     continue;
                 }
-                if cards.persona(&group_id) != 0 {
-                    let line = format!("{}: {}", user_name, display_text(&msg));
-                    push_user_line(roleplay.entry(group_id.clone()).or_default(), &line);
-                }
-                store.entry(group_id).or_default().push(msg);
+                incoming.push((group_id, msg));
             } else {
                 // Direct message — no @mention needed
                 let sender = msg.sender.clone();
@@ -527,7 +509,7 @@ fn main() {
                 match cmd {
                     Command::Unknown => {
                         // Not a command — treat as LLM chat
-                        dm_chats.push((sender, text_with_quote(&msg, &archive), msg));
+                        incoming.push((sender, msg));
                     }
                     _ => {
                         // It's a command — route it, reply to sender
@@ -910,57 +892,19 @@ fn main() {
                         );
                     } else {
                         let model = &webui::chat_models(group_models.get(target_id), &config.model);
-                        let already_seen = store.get(target_id.as_str()).map_or(0, |m| m.len());
-                        sessions.start_stay(target_id, model, already_seen);
+                        sessions.start_stay(target_id, model);
                         group_models.set(&stay_key(target_id), "1");
-                        {
-                            // Seed with recent messages from archive
-                            let recent: String = archive
-                                .values()
-                                .filter(|m| m.group_id.as_deref() == Some(target_id))
-                                .collect::<Vec<_>>()
-                                .iter()
-                                .rev()
-                                .take(100)
-                                .rev()
-                                .map(|m| {
-                                    let name = sender_label(m);
-                                    format!("{}: {}", name, m.text)
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n");
-
-                            if let Some(session) = sessions.stay_sessions.get_mut(target_id) {
-                                if !recent.is_empty() {
-                                    session.messages.push(memory::ChatMessage {
-                                        role: "user".to_string(),
-                                        content: format!(
-                                            "Here is the recent conversation history for context:\n{}",
-                                            recent
-                                        ),
-                                    });
-                                    session.messages.push(memory::ChatMessage {
-                                        role: "assistant".to_string(),
-                                        content: "Got it.".to_string(),
-                                    });
-                                }
-                            }
-
-                            println!("Stay mode activated");
-                            let _ = signal::send_message(send_id,
+                        println!("Stay mode activated");
+                        let _ = signal::send_message(send_id,
                                 "Stay mode on: I'll respond to what happens here. *@bot shut* turns it off.",
                             );
-                        }
                     }
                 }
                 Command::Reset => {
                     roleplay.remove(target_id);
-                    dm_unsent.remove(target_id);
+                    pending.remove(target_id);
                     sessions.end_dm(target_id);
                     sessions.reset_stay_history(target_id);
-                    if let Some(s) = sessions.stay_sessions.get_mut(target_id) {
-                        s.processed = store.get(target_id).map_or(0, Vec::len);
-                    }
                     reset_at.insert(target_id.clone(), scheduler::now_timestamp() as i64 * 1000);
                     println!("Conversation reset");
                     let _ = signal::send_message(
@@ -970,6 +914,7 @@ fn main() {
                 }
                 Command::Shut => {
                     if sessions.is_stay_active(target_id) {
+                        pending.remove(target_id);
                         sessions.end_stay(target_id);
                         group_models.remove(&stay_key(target_id));
                         println!("Stay mode deactivated");
@@ -1006,7 +951,7 @@ fn main() {
                             Ok(n) => {
                                 // A new persona starts a fresh conversation
                                 roleplay.remove(target_id);
-                                dm_unsent.remove(target_id);
+                                pending.remove(target_id);
                                 sessions.reset_stay_history(target_id);
                                 sessions.end_dm(target_id);
                                 println!("Persona switched to {}", n);
@@ -1057,6 +1002,7 @@ fn main() {
                                         card.name, n
                                     );
                                     if before == n {
+                                        pending.remove(target_id);
                                         roleplay.remove(target_id);
                                         sessions.reset_stay_history(target_id);
                                         sessions.end_dm(target_id);
@@ -1082,367 +1028,161 @@ fn main() {
             }
         }
 
-        // Handle stay mode — check if bot should respond in active groups
-        {
-            // Auto-shutdown idle stay sessions (6 min timeout)
-            let expired = sessions.expire_idle_stays();
-            for id in &expired {
-                group_models.remove(&stay_key(id));
-                let group = find_group(&groups, id);
-                let send_id = group.map(|g| g.id.as_str()).unwrap_or(id.as_str());
-                println!("Stay mode auto-expired (idle timeout)");
-                let _ = signal::send_message(
-                    send_id,
-                    "_Session ended (idle timeout). All conversation memory wiped._",
+        // Route in arrival order. Passive conversation can update an outstanding
+        // answer without becoming the person it should be addressed to.
+        for (chat, msg) in incoming {
+            archive.insert(&chat, msg.clone());
+            let group = msg.group_id.is_some();
+            let stay = sessions.is_stay_active(&chat);
+            let persona = cards.persona(&chat) != 0;
+            if group {
+                store.entry(chat.clone()).or_default().push(msg.clone());
+            }
+            if stay {
+                sessions.touch_stay(&chat);
+            }
+            let addressed = !group
+                || msg.mentions_bot
+                || (stay
+                    && called_by_name(&msg.text, &config.bot_name, cards.active(&chat).as_ref()));
+            if addressed || pending.contains_key(&chat) {
+                pending.entry(chat).or_default().push(msg, addressed);
+            } else if persona || stay {
+                let log = if persona {
+                    roleplay.entry(chat.clone()).or_default()
+                } else {
+                    &mut sessions.stay_sessions.get_mut(&chat).unwrap().messages
+                };
+                push_user_line(log, &archive.line(&chat, &msg));
+                memory::compact(
+                    log,
+                    &webui::chat_models(group_models.get(&chat), &config.model),
                 );
             }
+        }
+        for chat in pending.keys() {
+            sessions.touch_stay(chat);
+        }
+        for id in sessions.expire_idle_stays() {
+            group_models.remove(&stay_key(&id));
+            let _ = signal::send_message(
+                &id,
+                "_Session ended (idle timeout). All conversation memory wiped._",
+            );
+        }
 
-            // Groups where someone tagged the bot this round. With stay active the tagged message
-            // joins the stay conversation (answered there); otherwise it gets a one-off reply.
-            let mut tagged_in: Vec<String> = Vec::new();
-            for (group_id, msg) in mention_chats.drain(..) {
-                if sessions.is_stay_active(&group_id) {
-                    tagged_in.push(group_id.clone());
-                    store.entry(group_id).or_default().push(msg);
-                    continue;
-                }
-                let group = find_group(&groups, &group_id);
-                let send_id = group
-                    .map(|g| g.id.clone())
-                    .unwrap_or_else(|| group_id.clone());
-                if !reply_budget.allow(&group_id, scheduler::now_timestamp()) {
-                    println!("Reply budget spent, not answering the tag");
-                    store.entry(group_id).or_default().push(msg);
-                    continue;
-                }
-                send_typing(&config, &send_id);
-                let model = &webui::chat_models(group_models.get(&group_id), &config.model);
-                let (candidates, context) = recent_context(
-                    store.get(&group_id),
-                    20,
-                    reset_at.get(&group_id).copied().unwrap_or(0),
-                );
-                let mut candidates = candidates.to_vec();
-                candidates.push(msg.clone());
-                let name = sender_label(&msg);
-                let user_message = format!(
-                    "Recent messages in the group:\n{}\n\n#{} {} says to you: {}\n\n{}",
-                    context,
-                    candidates.len(),
-                    name,
-                    text_with_quote(&msg, &archive),
-                    ANSWER_ACTIONS_HINT
-                );
-                let known = people.get(&group_id).map(|p| p.as_slice()).unwrap_or(&[]);
-                agent::set_requester(
-                    msg.sender_uuid.as_deref().unwrap_or(&msg.sender),
-                    sender_label(&msg),
-                );
-                let reply = match cards.active(&group_id) {
-                    // The tagged message is already in the persona conversation
-                    Some(card) => persona_reply(
-                        &config,
-                        &card,
-                        model,
-                        roleplay.entry(group_id.clone()).or_default(),
-                        name,
-                        true,
-                        &persona_notes(&card, true, known),
-                        &send_id,
-                    ),
-                    None => agent::complete(
-                        model,
-                        &[
-                            memory::ChatMessage::new(
-                                "system",
-                                &group_reply_prompt(&config.bot_name, known),
-                            ),
-                            memory::ChatMessage::new("user", &user_message),
-                        ],
-                        Some(0.3),
-                        &send_id,
-                    ),
-                };
-                match reply {
-                    Ok(reply) => {
-                        let persona = cards.active(&group_id);
-                        let speech =
-                            speech_for(&config, &group_models, &group_id, persona.as_ref());
-                        deliver(&send_id, &reply, known, &candidates, &msg, true, &speech);
-                    }
-                    Err(e) => {
-                        // Spoken to: never stay silent
-                        eprintln!("Tag reply failed: {}", e);
-                        let _ = signal::send_message(
-                            &send_id,
-                            &format!(
-                                "Sorry, I couldn't put an answer together just now. Try asking again?{}",
-                                failure_hint(group_models.get(&group_id))
-                            ),
-                        );
-                    }
-                }
-                store.entry(group_id).or_default().push(msg);
+        // A held draft never occupies the event loop or enters delivered history.
+        pending.retain(|chat, turn| {
+            if turn.target().group_id.is_some() && turn.draft.is_none() {
+                turn.include_recent(chat, reset_at.get(chat).copied().unwrap_or(0), &archive);
             }
-
-            let bot_name_lower = config.bot_name.to_lowercase();
-            let stay_group_ids: Vec<String> = sessions.stay_sessions.keys().cloned().collect();
-            for group_id in stay_group_ids {
-                // Only messages the stay session hasn't seen yet
-                let stored = store.get(&group_id).map(|m| m.as_slice()).unwrap_or(&[]);
-                let Some(session) = sessions.stay_sessions.get_mut(&group_id) else {
-                    continue;
-                };
-                if session.processed > stored.len() {
-                    // The store was drained (summarize) since the last look
-                    session.processed = 0;
+            let msg = turn.target();
+            let group = msg.group_id.is_some();
+            let mut ready = || {
+                if let Err(e) = drain_deferred_events(
+                    &own_ids,
+                    &mut deferred_messages,
+                    &mut deferred_reactions,
+                    &mut deferred_files,
+                    &mut typing,
+                ) {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
                 }
-                let fresh = &stored[session.processed..];
-                if fresh.is_empty() {
-                    continue;
-                }
-                // Answer a burst once it's over, unless someone spoke to the bot
-                let quiet = last_message_at
-                    .get(&group_id)
-                    .is_none_or(|t| t.elapsed() >= STAY_DEBOUNCE);
-                if !quiet && !tagged_in.contains(&group_id) {
-                    continue;
-                }
-                let fresh_msgs = fresh.to_vec();
-
-                // Called by name: the persona's first (that's who it is here), or its own
-                let persona_name = match cards.persona(&group_id) {
-                    0 => None,
-                    n => cards.card(&group_id, n).ok().and_then(|c| {
-                        c.name
-                            .split_whitespace()
-                            .next()
-                            .map(str::to_lowercase)
-                            .filter(|f| f.chars().count() >= 3)
-                    }),
-                };
-                let names: Vec<&str> = persona_name
-                    .as_deref()
-                    .into_iter()
-                    .chain(Some(bot_name_lower.as_str()).filter(|n| !n.is_empty()))
-                    .collect();
-                let addressed = tagged_in.contains(&group_id)
-                    || fresh.iter().any(|m| {
-                        let text = m.text.to_lowercase();
-                        names.iter().any(|n| text.contains(n))
-                    });
-                // Staying means listening, not jumping into other people's exchanges. Leave the
-                // messages unprocessed so they become context when someone does address the bot.
-                if !addressed {
-                    continue;
-                }
-                session.processed = stored.len();
-                let recent = numbered_lines(fresh);
-                let known = people.get(&group_id).map(|p| p.as_slice()).unwrap_or(&[]);
-                if let Some(last) = fresh.last() {
-                    agent::set_requester(
-                        last.sender_uuid.as_deref().unwrap_or(&last.sender),
-                        sender_label(last),
-                    );
-                }
-                let recent = format!(
-                    "{}\n\n{}\n{}",
-                    recent,
-                    tagging_hint(known),
-                    ANSWER_ACTIONS_HINT
-                );
-                let persona = cards.active(&group_id);
-                let system_prompt = match &persona {
-                    Some(card) => {
-                        let speaker = fresh
-                            .last()
-                            .map(|m| sender_label(m).to_string())
-                            .unwrap_or_else(|| "Someone".to_string());
-                        let lines: Vec<String> = fresh.iter().map(display_text).collect();
-                        let notes = persona_notes(card, true, known);
-                        let setting = tavern::Setting {
-                            user: &speaker,
-                            group: true,
+                !typing.blocked(chat, Instant::now())
+                    && !deferred_messages.iter().any(|m| chat_of(m) == *chat)
+            };
+            // Hold one turn instead of dropping direct questions at the group
+            // loop limit. Neither waiting nor an interrupted send spends a slot.
+            if group && !reply_budget.available(chat, scheduler::now_timestamp()) {
+                return true;
+            }
+            if turn.draft.is_some() && !ready() {
+                return true;
+            }
+            let user = sender_label(msg);
+            let known = people.get(chat).map(Vec::as_slice).unwrap_or_default();
+            let persona = cards.active(chat);
+            let model = webui::chat_models(group_models.get(chat), &config.model);
+            let mut one_off = Vec::new();
+            let log = if persona.is_some() {
+                roleplay.entry(chat.clone()).or_default()
+            } else if !group {
+                &mut sessions.get_or_create_dm(chat, &model).messages
+            } else if let Some(session) = sessions.stay_sessions.get_mut(chat) {
+                &mut session.messages
+            } else {
+                &mut one_off
+            };
+            if turn.dirty {
+                send_typing(&config, chat);
+                agent::set_requester(msg.sender_uuid.as_deref().unwrap_or(&msg.sender), user);
+                memory::compact(log, &model);
+                let mut history = log.clone();
+                push_user_line(&mut history, &turn.prompt(chat, &archive));
+                let messages = if let Some(card) = &persona {
+                    let notes = persona_notes(card, group, known);
+                    card.build_messages(
+                        &tavern::Setting {
+                            user,
+                            group,
                             notes: &notes,
-                        };
+                        },
+                        &history,
+                    )
+                } else {
+                    let system = if group {
                         format!(
-                            "{}\n\n{}",
-                            card.definition(&setting, &lines, 0),
-                            memory::STAY_PERSONA_RULES
+                            "{}\n{}",
+                            group_reply_prompt(&config.bot_name, known),
+                            ANSWER_ACTIONS_HINT
+                        )
+                    } else {
+                        format!("{}\n{}", config.dm_prompt, DM_REACT_HINT)
+                    };
+                    history.insert(0, memory::ChatMessage::new("system", &system));
+                    history
+                };
+                let answer = match agent::complete(&model, &messages, None, chat) {
+                    Ok(text) => persona
+                        .as_ref()
+                        .map_or_else(|| text.clone(), |card| card.clean_reply(&text)),
+                    Err(e) => {
+                        eprintln!("Chat reply failed: {}", e);
+                        format!(
+                            "Sorry, I couldn't answer that right now. Please try again.{}",
+                            failure_hint(group_models.get(chat))
                         )
                     }
-                    None => memory::STAY_SYSTEM_PROMPT.to_string(),
                 };
-
-                sessions.touch_stay(&group_id);
-                if !reply_budget.allow(&group_id, scheduler::now_timestamp()) {
-                    println!("Reply budget spent, staying quiet");
-                    continue;
-                }
-
-                if let Some(session) = sessions.stay_sessions.get_mut(&group_id) {
-                    match memory::should_respond(
-                        session,
-                        &recent,
-                        &system_prompt,
-                        &config.webui_host,
-                        config.webui_port,
-                        &config.webui_api_key,
-                        Some(&group_id),
-                    ) {
-                        Ok(Some(response)) => {
-                            let response = match &persona {
-                                Some(card) => {
-                                    let reply = card.clean_reply(&response);
-                                    let log = roleplay.entry(group_id.clone()).or_default();
-                                    log.push(memory::ChatMessage::new("assistant", &reply));
-                                    memory::trim_history(log);
-                                    reply
-                                }
-                                None => response,
-                            };
-                            let group = find_group(&groups, &group_id);
-                            let send_id = group.map(|g| g.id.as_str()).unwrap_or(group_id.as_str());
-                            match fresh_msgs.last() {
-                                Some(last) => deliver(
-                                    send_id,
-                                    &response,
-                                    known,
-                                    &fresh_msgs,
-                                    last,
-                                    true,
-                                    &speech_for(
-                                        &config,
-                                        &group_models,
-                                        &group_id,
-                                        persona.as_ref(),
-                                    ),
-                                ),
-                                None => {
-                                    let _ = signal::send_message_tagging(send_id, &response, known);
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            // Being spoken to always gets an answer, never a silent "thought".
-                            let _ = signal::send_message(
-                                send_id_for(&groups, &group_id),
-                                "I missed that—say it again?",
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("Stay mode error: {}", e);
-                            if addressed {
-                                let _ = signal::send_message(
-                                    send_id_for(&groups, &group_id),
-                                    &format!(
-                                        "Sorry, I couldn't put an answer together just now. Try asking again?{}",
-                                        failure_hint(group_models.get(&group_id))
-                                    ),
-                                );
-                            }
-                        }
-                    }
+                turn.draft = Some(answer);
+                turn.dirty = false;
+            }
+            if !ready() {
+                return true;
+            }
+            let speech = speech_for(&config, &group_models, chat, persona.as_ref());
+            if !deliver(chat, turn, known, &speech, &mut ready) {
+                return true;
+            }
+            if group {
+                reply_budget.record(chat, scheduler::now_timestamp());
+            }
+            for m in &turn.messages {
+                push_user_line(log, &archive.line(chat, m));
+            }
+            for (dest, sent) in signal::take_sent() {
+                archive.insert(&dest, sent.clone());
+                if dest == *chat {
+                    log.push(memory::ChatMessage::new(
+                        "assistant",
+                        &archive.line(chat, &sent),
+                    ));
                 }
             }
-        }
-
-        // Handle DM chats: one latest-context answer per sender, never one answer per message.
-        let mut dm_bursts: Vec<(String, String, Vec<signal::Message>)> = Vec::new();
-        for (sender, text, msg) in dm_chats {
-            push_dm_burst(&mut dm_bursts, sender, text, msg);
-        }
-        for (sender, text, burst) in &dm_bursts {
-            let Some(msg) = burst.last() else {
-                continue;
-            };
-            println!("DM received");
-            send_typing(&config, sender);
-            let model = &webui::chat_models(group_models.get(sender), &config.model);
-            let user_name = sender_label(msg);
-            agent::set_requester(sender, user_name);
-
-            let revise_unsent = dm_unsent.remove(sender).unwrap_or(false);
-            let prompt = dm_burst_prompt(text, revise_unsent);
-            let persona = cards.active(sender);
-            let reply = match persona.clone() {
-                Some(card) => {
-                    let log = roleplay.entry(sender.clone()).or_default();
-                    push_user_line(log, &prompt);
-                    persona_reply(
-                        &config,
-                        &card,
-                        model,
-                        log,
-                        user_name,
-                        false,
-                        &persona_notes(&card, false, &[]),
-                        sender,
-                    )
-                }
-                None => memory::chat_in_session(
-                    sessions.get_or_create_dm(sender, model),
-                    &prompt,
-                    &format!("{}\n\n{}", config.dm_prompt, DM_REACT_HINT),
-                    &config.webui_host,
-                    config.webui_port,
-                    &config.webui_api_key,
-                    Some(sender),
-                ),
-            };
-
-            // A call picks the conversation up from here
-            match &persona {
-                Some(_) => {
-                    if let Some(log) = roleplay.get(sender) {
-                        call::note_history(sender, user_name, log);
-                    }
-                }
-                None => {
-                    if let Some(session) = sessions.dm_sessions.get(sender) {
-                        call::note_history(sender, user_name, &session.messages);
-                    }
-                }
-            }
-            match reply {
-                Ok(response) => {
-                    if let Err(e) = drain_deferred_events(
-                        &own_ids,
-                        &mut deferred_messages,
-                        &mut deferred_reactions,
-                        &mut deferred_files,
-                    ) {
-                        eprintln!("{}", e);
-                        std::process::exit(1);
-                    }
-                    if newer_dm_for(&deferred_messages, sender) {
-                        // The completed answer remains in history, but is stale and must not go
-                        // out. The next burst revises it with every newer message.
-                        dm_unsent.insert(sender.clone(), true);
-                        continue;
-                    }
-                    deliver(
-                        sender,
-                        &response,
-                        &[],
-                        burst,
-                        msg,
-                        false,
-                        &speech_for(&config, &group_models, sender, persona.as_ref()),
-                    );
-                }
-                Err(e) => {
-                    eprintln!("DM chat failed: {}", e);
-                    let _ = signal::send_message(
-                        sender,
-                        &format!(
-                            "Sorry, I couldn't answer that right now. Please try again.{}",
-                            failure_hint(group_models.get(sender))
-                        ),
-                    );
-                }
-            }
-        }
+            call::note_history(chat, sender_label(turn.target()), log);
+            false
+        });
 
         // Check if scheduled time has passed
         let now = scheduler::now_timestamp();
@@ -1508,16 +1248,33 @@ impl ReplyBudget {
         }
     }
 
-    /// Records a reply and returns true if the group still has budget.
-    fn allow(&mut self, group_id: &str, now: u64) -> bool {
+    fn available(&mut self, group_id: &str, now: u64) -> bool {
         let times = self.sent.entry(group_id.to_string()).or_default();
         times.retain(|t| now.saturating_sub(*t) < self.window);
-        if times.len() >= self.max {
-            return false;
-        }
-        times.push(now);
-        true
+        times.len() < self.max
     }
+
+    fn record(&mut self, group_id: &str, now: u64) {
+        self.sent.entry(group_id.to_string()).or_default().push(now);
+    }
+}
+
+fn called_by_name(text: &str, bot: &str, card: Option<&tavern::Card>) -> bool {
+    let text = text.to_lowercase();
+    let first = card
+        .and_then(|c| c.name.split_whitespace().next())
+        .filter(|n| n.chars().count() >= 3);
+    first
+        .into_iter()
+        .chain([bot])
+        .filter(|n| !n.is_empty())
+        .any(|n| {
+            let name = n.to_lowercase();
+            text.match_indices(&name).any(|(i, _)| {
+                !text[..i].ends_with(char::is_alphanumeric)
+                    && !text[i + name.len()..].starts_with(char::is_alphanumeric)
+            })
+        })
 }
 
 static BOT_IDENTITY: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
@@ -1587,98 +1344,9 @@ fn display_text(msg: &signal::Message) -> String {
     out
 }
 
-/// Messages by chat and timestamp, in memory only. Every lookup stays inside one chat: a quote's
-/// timestamp comes from the sender's client, so a forged one must never reach another chat's
-/// or a DM's messages.
-#[derive(Default)]
-struct Archive {
-    messages: HashMap<(String, i64), signal::Message>,
-}
-
-impl Archive {
-    fn insert(&mut self, chat: &str, msg: signal::Message) {
-        self.messages.insert((chat.to_string(), msg.timestamp), msg);
-    }
-
-    fn get(&self, chat: &str, timestamp: i64) -> Option<&signal::Message> {
-        if timestamp == 0 {
-            return None;
-        }
-        self.messages.get(&(chat.to_string(), timestamp))
-    }
-
-    fn get_mut(&mut self, chat: &str, timestamp: i64) -> Option<&mut signal::Message> {
-        self.messages.get_mut(&(chat.to_string(), timestamp))
-    }
-
-    fn values(&self) -> impl Iterator<Item = &signal::Message> {
-        self.messages.values()
-    }
-
-    /// Keep the newest ~10k messages.
-    fn trim(&mut self) {
-        if self.messages.len() <= 12000 {
-            return;
-        }
-        let mut keys: Vec<(String, i64)> = self.messages.keys().cloned().collect();
-        keys.sort_by_key(|(_, ts)| *ts);
-        let excess = self.messages.len() - 10000;
-        for key in keys.into_iter().take(excess) {
-            self.messages.remove(&key);
-        }
-    }
-}
-
 /// The chat a received message belongs to: its group, or the DM with its sender.
 fn chat_of(msg: &signal::Message) -> String {
     msg.group_id.clone().unwrap_or_else(|| msg.sender.clone())
-}
-
-/// Longest reply chain shown to the model.
-const MAX_CHAIN: usize = 12;
-
-/// The message's text, plus the chain of messages it replies to (oldest first). Swipe-replies
-/// are how people point the bot at older messages; the direct quote travels with the message,
-/// so at least that works even for messages from before a restart.
-fn text_with_quote(msg: &signal::Message, archive: &Archive) -> String {
-    let text = display_text(msg);
-    let Some(q) = &msg.quote else {
-        return text;
-    };
-    let chat = chat_of(msg);
-    let clip = |t: &str| -> String { t.chars().take(4000).collect() };
-    let mut chain: Vec<String> = Vec::new(); // newest first
-    let mut next = match archive.get(&chat, q.id) {
-        Some(m) => {
-            chain.push(format!("{}: {}", sender_label(m), clip(&display_text(m))));
-            m.quote.as_ref().map(|q| q.id)
-        }
-        None => {
-            let text = q.text.replace('\u{FFFC}', "@someone");
-            chain.push(format!("{}: {}", person_name(Some(&q.author)), clip(&text)));
-            None
-        }
-    };
-    while let Some(id) = next.filter(|&id| id != 0) {
-        if chain.len() >= MAX_CHAIN {
-            break;
-        }
-        let Some(m) = archive.get(&chat, id) else {
-            break;
-        };
-        chain.push(format!("{}: {}", sender_label(m), clip(&display_text(m))));
-        next = m.quote.as_ref().map(|q| q.id);
-    }
-    chain.reverse();
-    let lead = if chain.len() == 1 {
-        "This is a reply to:".to_string()
-    } else {
-        format!(
-            "This is a reply in a thread of {} messages, oldest first:",
-            chain.len()
-        )
-    };
-    format!("{}\n({}\n{})", text, lead, chain.join("\n"))
 }
 
 /// Remembers the sender and everyone tagged in a group message (except the bot).
@@ -1784,31 +1452,6 @@ fn command_lines(text: &str, known: &[(String, String)]) -> Vec<String> {
     out
 }
 
-/// The last `n` stored group messages, as the slice and as numbered "#N name: text" lines
-/// the model can pick a message to reply to from.
-fn recent_context(
-    stored: Option<&Vec<signal::Message>>,
-    n: usize,
-    since: i64,
-) -> (&[signal::Message], String) {
-    let msgs = stored.map(|v| v.as_slice()).unwrap_or(&[]);
-    let after_reset = msgs.partition_point(|m| m.timestamp < since);
-    let window = &msgs[msgs.len().saturating_sub(n).max(after_reset)..];
-    if window.is_empty() {
-        (window, "(none)".to_string())
-    } else {
-        (window, numbered_lines(window))
-    }
-}
-
-fn numbered_lines(msgs: &[signal::Message]) -> String {
-    msgs.iter()
-        .enumerate()
-        .map(|(i, m)| format!("#{} {}: {}", i + 1, sender_label(m), display_text(m)))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 const ANSWER_ACTIONS_HINT: &str = "Your message goes out as a swipe-reply to the message you're \
      answering. To reply to a different one, start with [reply #N], N being the number shown \
      before it. You can also react to messages with any emoji, like people do, when it fits: \
@@ -1896,61 +1539,61 @@ fn speech_for<'a>(
 
 fn deliver(
     to: &str,
-    raw: &str,
+    turn: &Pending,
     known: &[(String, String)],
-    candidates: &[signal::Message],
-    default: &signal::Message,
-    swipe: bool,
     speech: &Speech,
-) {
+    ready: &mut impl FnMut() -> bool,
+) -> bool {
+    let default = turn.target();
+    let swipe = default.group_id.is_some();
+    let raw = turn.draft.as_deref().unwrap();
+    let candidates = &turn.candidates();
     let persona = speech.persona.is_some();
     let answer = parse_answer(raw, candidates);
     let commands = command_lines(&answer.text, known);
-    if !commands.is_empty() {
-        for (target, emoji) in &answer.reactions {
-            let _ = signal::send_reaction(to, emoji, target.unwrap_or(default));
-        }
-        for c in &commands {
-            let _ = signal::send_message_tagging(to, c, known);
-        }
-        return;
-    }
-    for (target, emoji) in &answer.reactions {
-        if let Err(e) = signal::send_reaction(to, emoji, target.unwrap_or(default)) {
-            eprintln!("Reaction failed: {}", e);
-        }
-    }
-    if answer.text.is_empty() {
-        if answer.reactions.is_empty() {
-            let _ = signal::send_message(to, "I missed that—say it again?");
-        }
-        return;
-    }
     let target = answer.reply_to.unwrap_or(default);
     let quote = swipe || answer.reply_to.is_some();
-    if target.voice_note && voice::enabled() {
+    let mut audio = None;
+    if commands.is_empty() && target.voice_note && voice::enabled() {
         let (spoken, links) = voice::speakable(&answer.text, persona);
         if !spoken.is_empty() {
             let voice = voice::choose(speech.chat, speech.chosen, speech.persona, &speech.model);
-            match voice::voice_note(&spoken, voice)
-                .and_then(|aac| signal::send_voice_note(to, &aac, &spoken, quote.then_some(target)))
-            {
-                Ok(()) => {
-                    // Links can't be heard
-                    if !links.is_empty() {
-                        let _ = signal::send_message(to, &links.join("\n"));
-                    }
-                    return;
-                }
+            match voice::voice_note(&spoken, voice) {
+                Ok(aac) => audio = Some((aac, spoken, links)),
                 Err(e) => eprintln!("Voice reply failed: {}", e),
             }
         }
     }
+    // Synthesis can take seconds. Recheck before any irreversible action.
+    if !ready() {
+        return false;
+    }
+    for (target, emoji) in &answer.reactions {
+        let _ = signal::send_reaction(to, emoji, target.unwrap_or(default));
+    }
+    if !commands.is_empty() {
+        for c in &commands {
+            let _ = signal::send_message_tagging(to, c, known);
+        }
+        return true;
+    }
+    if answer.text.is_empty() {
+        return true;
+    }
+    if let Some((aac, spoken, links)) = audio {
+        if signal::send_voice_note(to, &aac, &spoken, quote.then_some(target)).is_ok() {
+            if !links.is_empty() {
+                let _ = signal::send_message(to, &links.join("\n"));
+            }
+            return true;
+        }
+    }
     let _ = if quote {
-        signal::send_reply_tagging(to, &answer.text, known, answer.reply_to.unwrap_or(default))
+        signal::send_reply_tagging(to, &answer.text, known, target)
     } else {
         signal::send_message_tagging(to, &answer.text, known)
     };
+    true
 }
 
 fn group_reply_prompt(bot_name: &str, known: &[(String, String)]) -> String {
@@ -2282,44 +1925,6 @@ fn file_slug(name: &str) -> String {
     }
 }
 
-/// One DM burst per sender, in first-sender order. All texts and all reply candidates remain;
-/// only the model invocation and delivery are coalesced.
-fn push_dm_burst(
-    bursts: &mut Vec<(String, String, Vec<signal::Message>)>,
-    sender: String,
-    text: String,
-    msg: signal::Message,
-) {
-    if let Some((_, existing, messages)) = bursts.iter_mut().find(|(who, _, _)| *who == sender) {
-        existing.push_str(&format!("\n#{} {}", messages.len() + 1, text));
-        messages.push(msg);
-    } else {
-        bursts.push((sender, format!("#1 {}", text), vec![msg]));
-    }
-}
-
-/// Whether a newly drained event is a newer DM from the sender whose answer is about to go out.
-fn newer_dm_for(messages: &[signal::Message], sender: &str) -> bool {
-    messages
-        .iter()
-        .any(|m| m.group_id.is_none() && m.sender == sender)
-}
-
-/// The whole new burst joins the existing session. A superseded answer is still in that session
-/// as an unsent draft; revise it rather than sending it and then answering the new messages too.
-fn dm_burst_prompt(text: &str, revise_unsent: bool) -> String {
-    if revise_unsent {
-        format!(
-            "{}\n\n[More messages arrived before your last answer was sent. It remains above as \
-             an unsent draft. Revise it using the whole conversation and every new message; send \
-             only one answer to the latest context, not separate answers to individual messages.]",
-            text
-        )
-    } else {
-        text.to_string()
-    }
-}
-
 /// Drain notifications that arrived while a model answer was being made, without a polling wait.
 /// Nothing is interpreted here: the next round handles messages, reactions and files normally.
 fn drain_deferred_events(
@@ -2327,11 +1932,13 @@ fn drain_deferred_events(
     messages: &mut Vec<signal::Message>,
     reactions: &mut Vec<signal::Reaction>,
     files: &mut Vec<String>,
+    typing: &mut Typing,
 ) -> Result<(), String> {
     loop {
         match signal::next_event_now()? {
             rpc::Event::Notification(n) => {
                 if let Some(env) = signal::envelope(&n) {
+                    typing.observe(env, own_ids, Instant::now());
                     files.extend(signal::attachment_ids(env));
                     messages.extend(signal::parse_envelope(env, own_ids));
                     reactions.extend(signal::parse_reaction(env, own_ids));
@@ -2346,7 +1953,7 @@ fn drain_deferred_events(
 /// into one user turn, so turns keep alternating as chat models expect.
 fn push_user_line(log: &mut Vec<memory::ChatMessage>, line: &str) {
     match log.last_mut() {
-        Some(last) if last.role == "user" => {
+        Some(last) if last.role == "user" && last.content.len() < 4096 => {
             last.content.push('\n');
             last.content.push_str(line);
         }
@@ -2375,7 +1982,11 @@ fn persona_notes(card: &tavern::Card, group: bool, known: &[(String, String)]) -
         "{} {} {}",
         place,
         persona_tools_note(me, &bot_identity().1),
-        DM_REACT_HINT
+        if group {
+            ANSWER_ACTIONS_HINT
+        } else {
+            DM_REACT_HINT
+        }
     )
 }
 
@@ -2390,29 +2001,6 @@ fn persona_tools_note(me: &str, bot_name: &str) -> String {
         me = me,
         bot = bot_name
     )
-}
-
-/// The next persona reply for a conversation `log` (which already holds the latest message).
-/// The character can use the agent's tools; images go to the chat `to`.
-#[allow(clippy::too_many_arguments)]
-fn persona_reply(
-    _config: &config::Config,
-    card: &tavern::Card,
-    model: &str,
-    log: &mut Vec<memory::ChatMessage>,
-    user: &str,
-    group: bool,
-    notes: &str,
-    to: &str,
-) -> Result<String, String> {
-    memory::compact(log, model);
-    let setting = tavern::Setting { user, group, notes };
-    let messages = card.build_messages(&setting, log);
-    let reply = agent::complete(model, &messages, None, to)?;
-    let reply = card.clean_reply(&reply);
-    log.push(memory::ChatMessage::new("assistant", &reply));
-    memory::trim_history(log);
-    Ok(reply)
 }
 
 /// A task's system prompt; with a persona, prefixed by the character so it's done in their voice.
@@ -2564,39 +2152,19 @@ fn build_reply_chain(
 ) -> Vec<String> {
     let mut chain = Vec::new();
 
-    // Start: try to get the quoted message from archive (has full sender info)
-    // If not in archive, fall back to the quote's embedded text
-    let mut current_id = start_quote.id;
-    if current_id != 0 {
-        if let Some(msg) = archive.get(chat, current_id) {
-            let name = sender_label(msg);
-            chain.push(format!("{}: {}", name, msg.text));
-            current_id = msg.quote.as_ref().map(|q| q.id).unwrap_or(0);
-        } else {
-            // Not in archive — use quote's embedded data
-            let name = person_name(Some(&start_quote.author));
-            chain.push(format!("{}: {}", name, start_quote.text));
-            current_id = 0;
-        }
-    } else {
-        let name = person_name(Some(&start_quote.author));
-        chain.push(format!("{}: {}", name, start_quote.text));
-    }
-
-    // Follow the chain backwards through the archive
-    for _ in 0..max_depth {
-        if current_id == 0 {
+    let mut next = Some(start_quote);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(q) = next {
+        if chain.len() > max_depth || !seen.insert((q.id, &q.author)) {
             break;
         }
-        if let Some(parent_msg) = archive.get(chat, current_id) {
-            let name = sender_label(parent_msg);
-            chain.push(format!("{}: {}", name, parent_msg.text));
-            current_id = parent_msg.quote.as_ref().map(|q| q.id).unwrap_or(0);
-        } else {
+        let Some(m) = archive.resolve(chat, q) else {
+            chain.push(format!("{}: {}", person_name(Some(&q.author)), q.text));
             break;
-        }
+        };
+        chain.push(format!("{}: {}", sender_label(m), display_text(m)));
+        next = m.quote.as_ref();
     }
-
     // Reverse so oldest message is first
     chain.reverse();
     chain
@@ -2728,10 +2296,6 @@ fn strip_command_prefix(lower: &str, original: &str, prefix: &str) -> Option<Str
 /// Fire a typing indicator (fire-and-forget — failures are logged but never block).
 fn send_typing(_config: &config::Config, recipient: &str) {
     signal::typing(recipient, false);
-}
-
-fn send_id_for<'a>(groups: &'a [signal::Group], id: &'a str) -> &'a str {
-    find_group(groups, id).map(|g| g.id.as_str()).unwrap_or(id)
 }
 
 /// Settings key marking a group's stay mode, so a restart doesn't end it.
@@ -3006,7 +2570,7 @@ fn format_transcript(messages: &[signal::Message], archive: &Archive) -> String 
         if let Some(quote) = &msg.quote {
             // Try to get the quoted author's display name from archive
             let quoted_name = if quote.id != 0 {
-                match archive.get(&chat_of(msg), quote.id) {
+                match archive.resolve(&chat_of(msg), quote) {
                     Some(m) => sender_label(m),
                     None => person_name(Some(&quote.author)),
                 }
@@ -3171,57 +2735,6 @@ mod tests {
     }
 
     #[test]
-    fn test_dm_bursts_keep_all_context_and_quote_candidates() {
-        let message = |sender: &str, text: &str, timestamp: i64| crate::signal::Message {
-            sender: sender.to_string(),
-            text: text.to_string(),
-            timestamp,
-            ..Default::default()
-        };
-        let mut bursts = Vec::new();
-        super::push_dm_burst(
-            &mut bursts,
-            "a".into(),
-            "one".into(),
-            message("a", "one", 1),
-        );
-        super::push_dm_burst(
-            &mut bursts,
-            "b".into(),
-            "other".into(),
-            message("b", "other", 2),
-        );
-        super::push_dm_burst(
-            &mut bursts,
-            "a".into(),
-            "two".into(),
-            message("a", "two", 3),
-        );
-        super::push_dm_burst(
-            &mut bursts,
-            "a".into(),
-            "three".into(),
-            message("a", "three", 4),
-        );
-        assert_eq!(bursts.len(), 2);
-        assert_eq!(bursts[0].1, "#1 one\n#2 two\n#3 three");
-        assert_eq!(bursts[0].2.len(), 3);
-        assert_eq!(bursts[0].2.last().unwrap().timestamp, 4);
-        assert!(super::newer_dm_for(&bursts[0].2, "a"));
-        assert!(!super::newer_dm_for(&bursts[0].2, "b"));
-    }
-
-    #[test]
-    fn test_unsent_dm_answer_is_revised_with_the_whole_new_burst() {
-        let prompt = super::dm_burst_prompt("first correction\nfinal correction", true);
-        assert!(prompt.starts_with("first correction\nfinal correction"));
-        assert!(prompt.contains("unsent draft"));
-        assert!(prompt.contains("whole conversation"));
-        assert!(prompt.contains("only one answer"));
-        assert_eq!(super::dm_burst_prompt("unchanged", false), "unchanged");
-    }
-
-    #[test]
     fn test_push_user_line_merges_consecutive_lines() {
         let mut log = Vec::new();
         push_user_line(&mut log, "A: hi");
@@ -3242,12 +2755,13 @@ mod tests {
     #[test]
     fn test_reply_budget_caps_per_window() {
         let mut b = ReplyBudget::new(3, 60);
-        assert!(b.allow("g", 100));
-        assert!(b.allow("g", 101));
-        assert!(b.allow("g", 102));
-        assert!(!b.allow("g", 103));
-        assert!(b.allow("other", 103));
-        assert!(b.allow("g", 161));
+        for t in 100..103 {
+            assert!(b.available("g", t));
+            b.record("g", t);
+        }
+        assert!(!b.available("g", 103));
+        assert!(b.available("other", 103));
+        assert!(b.available("g", 161));
     }
 
     #[test]
@@ -3886,12 +3400,8 @@ mod tests {
             text: "\u{FFFC} porovnej https://auto.bazos.cz/x".into(),
             author: "+15550001111".into(),
         });
-        let t = text_with_quote(&msg, &Archive::default());
-        assert!(
-            t.contains("This is a reply to:\nSomeone: @someone porovnej https://auto.bazos.cz/x"),
-            "{}",
-            t
-        );
+        let t = Archive::default().line("group.test", &msg);
+        assert!(t.contains("Someone") && t.contains("@someone porovnej https://auto.bazos.cz/x"));
         assert!(!t.contains("1555"));
     }
 
@@ -3917,7 +3427,9 @@ mod tests {
                 text: "forged".into(),
                 author: "x".into(),
             });
-            let t = text_with_quote(&msg, &archive);
+            let mut turn = Pending::default();
+            turn.push(msg.clone(), true);
+            let t = turn.prompt("group.test", &archive);
             assert!(!t.contains("secret") && !t.contains("other group"), "{}", t);
             assert!(t.contains("forged"));
             let q = msg.quote.clone().unwrap();
@@ -3945,8 +3457,10 @@ mod tests {
             text: "The Saab".into(),
             author: "Crawly".into(),
         });
-        let t = text_with_quote(&msg, &archive);
-        assert!(t.contains("thread of 2 messages, oldest first:\nAlice: links: https://a.cz\nCrawly: The Saab is the better buy."), "{}", t);
+        let mut turn = Pending::default();
+        turn.push(msg.clone(), true);
+        let t = turn.prompt("group.test", &archive);
+        assert!(t.contains("links: https://a.cz") && t.contains("The Saab is the better buy."));
     }
 
     #[test]

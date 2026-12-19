@@ -36,17 +36,14 @@ pub struct Session {
     pub model: String,
     /// Last time new messages were seen (UNIX seconds)
     pub last_activity: u64,
-    /// Stay mode: how many of the group's stored messages have already been shown to the model
-    pub processed: usize,
 }
 
 impl Session {
-    fn new(model: &str, processed: usize) -> Self {
+    fn new(model: &str) -> Self {
         Session {
             messages: Vec::new(),
             model: model.to_string(),
             last_activity: now_secs(),
-            processed,
         }
     }
 }
@@ -79,7 +76,7 @@ impl SessionManager {
         let session = self
             .dm_sessions
             .entry(sender.to_string())
-            .or_insert_with(|| Session::new(model, 0));
+            .or_insert_with(|| Session::new(model));
         session.model = model.to_string();
         session
     }
@@ -89,10 +86,10 @@ impl SessionManager {
         self.dm_sessions.remove(sender);
     }
 
-    /// Create a stay session for a group. `already_seen` stored messages predate the session.
-    pub fn start_stay(&mut self, group_id: &str, model: &str, already_seen: usize) {
+    /// Create a stay session for a group.
+    pub fn start_stay(&mut self, group_id: &str, model: &str) {
         self.stay_sessions
-            .insert(group_id.to_string(), Session::new(model, already_seen));
+            .insert(group_id.to_string(), Session::new(model));
     }
 
     /// End a stay session and forget its history.
@@ -135,50 +132,14 @@ impl SessionManager {
     }
 }
 
-/// Send a message in a session and get the response. With `tools_for` (the chat id), the model
-/// may use the agent's tools first; their images go to that chat.
-pub fn chat_in_session(
-    session: &mut Session,
-    user_message: &str,
-    system_prompt: &str,
-    host: &str,
-    port: u16,
-    api_key: &str,
-    tools_for: Option<&str>,
-) -> Result<String, String> {
-    session
-        .messages
-        .push(ChatMessage::new("user", user_message));
-    compact(&mut session.messages, &session.model);
-
-    let mut messages = Vec::with_capacity(session.messages.len() + 1);
-    messages.push(ChatMessage::new("system", system_prompt));
-    messages.extend(session.messages.iter().cloned());
-
-    let result = match tools_for {
-        Some(to) => crate::agent::complete(&session.model, &messages, None, to),
-        None => crate::webui::complete(host, port, api_key, &session.model, &messages, None),
-    };
-    match &result {
-        Ok(content) => session
-            .messages
-            .push(ChatMessage::new("assistant", content)),
-        // Keep history consistent: drop the unanswered user turn
-        Err(_) => {
-            session.messages.pop();
-        }
-    }
-    trim_history(&mut session.messages);
-    result
-}
-
 /// History this long (about 12k tokens) gets its older part summarized.
 const COMPACT_AT_CHARS: usize = 48_000;
 /// The newest turns, kept word for word when compacting.
 const KEEP_RECENT: usize = 10;
 
 const COMPACT_PROMPT: &str = "Summarize this chat conversation so it can continue without the \
-     full transcript. Keep who said what, facts, decisions, open questions, promises, running \
+     full transcript. Keep distinct Signal reply branches separate, with ms IDs, senders, \
+     recipients and unresolved questions. Keep who said what, facts, decisions, promises, running \
      jokes and the tone; drop filler. Write in the conversation's language, as compact notes. \
      Output only the summary.";
 
@@ -209,7 +170,9 @@ pub fn compact(messages: &mut Vec<ChatMessage>, model: &str) {
 /// still alternate once the summary is folded into it.
 fn compact_split(messages: &[ChatMessage]) -> Option<usize> {
     let size: usize = messages.iter().map(|m| m.content.len()).sum();
-    if size <= COMPACT_AT_CHARS || messages.len() <= KEEP_RECENT {
+    if (size <= COMPACT_AT_CHARS && messages.len() < MAX_SESSION_MESSAGES - 2)
+        || messages.len() <= KEEP_RECENT
+    {
         return None;
     }
     let mut split = messages.len() - KEEP_RECENT;
@@ -237,39 +200,6 @@ pub fn trim_history(messages: &mut Vec<ChatMessage>) {
     }
 }
 
-pub const STAY_SYSTEM_PROMPT: &str =
-    "You are in a Signal group chat with stay mode on: you hear every message, but you are only \
-     asked to speak when someone addresses you. Answer that person directly and always reply.";
-
-/// Stay-mode rules appended to a character's definition when a persona is active.
-pub const STAY_PERSONA_RULES: &str =
-    "Stay mode is on: you hear the group's messages for context, but you are only asked to speak \
-     when someone addresses you. Answer that person directly and always reply.";
-
-/// Stay mode: the newest messages go to the model and its answer comes back.
-pub fn should_respond(
-    session: &mut Session,
-    recent_messages: &str,
-    system_prompt: &str,
-    host: &str,
-    port: u16,
-    api_key: &str,
-    tools_for: Option<&str>,
-) -> Result<Option<String>, String> {
-    let prompt = format!("New messages in the group:\n{}", recent_messages);
-    let response = chat_in_session(
-        session,
-        &prompt,
-        system_prompt,
-        host,
-        port,
-        api_key,
-        tools_for,
-    )?;
-    let reply = response.trim();
-    Ok((!reply.is_empty()).then(|| reply.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,9 +215,8 @@ mod tests {
     fn test_stay_lifecycle() {
         let mut mgr = SessionManager::new();
         assert!(!mgr.is_stay_active("group1"));
-        mgr.start_stay("group1", "m", 3);
+        mgr.start_stay("group1", "m");
         assert!(mgr.is_stay_active("group1"));
-        assert_eq!(mgr.stay_sessions["group1"].processed, 3);
         mgr.end_stay("group1");
         assert!(!mgr.is_stay_active("group1"));
     }
@@ -295,8 +224,8 @@ mod tests {
     #[test]
     fn test_expire_idle_stays() {
         let mut mgr = SessionManager::new();
-        mgr.start_stay("old", "m", 0);
-        mgr.start_stay("fresh", "m", 0);
+        mgr.start_stay("old", "m");
+        mgr.start_stay("fresh", "m");
         mgr.stay_sessions.get_mut("old").unwrap().last_activity = 0;
         assert_eq!(mgr.expire_idle_stays(), vec!["old".to_string()]);
         assert!(mgr.is_stay_active("fresh"));
@@ -329,6 +258,66 @@ mod tests {
 #[cfg(test)]
 mod compact_tests {
     use super::*;
+
+    #[test]
+    fn interleaved_signal_branches_survive_repeated_lossy_summaries() {
+        use crate::conversation::{Archive, Pending};
+        use crate::signal::{Message, Quote};
+        let mut archive = Archive::default();
+        let mut log = Vec::new();
+        for (ms, text) in [(1, "ghost town"), (2, "private machine")] {
+            let m = Message {
+                sender: crate::bot_identity().0.clone(),
+                timestamp: ms,
+                text: text.into(),
+                ..Default::default()
+            };
+            archive.insert("g", m.clone());
+            log.push(ChatMessage::new("assistant", &archive.line("g", &m)));
+        }
+        for _ in 0..2 {
+            for _ in 0..30 {
+                log.push(ChatMessage::new("user", "other conversation"));
+                log.push(ChatMessage::new("assistant", "unrelated challenge"));
+            }
+            let split = compact_split(&log).unwrap();
+            apply_summary(&mut log, split, "They discussed something.");
+        }
+        assert!(!log.iter().any(|m| m.content.contains("ghost town")));
+        let mut turn = Pending::default();
+        for id in [2, 1] {
+            let m = Message {
+                sender: "chaishire".into(),
+                sender_name: Some("Chaishire".into()),
+                timestamp: 10 - id,
+                text: "same answer".into(),
+                quote: Some(Quote {
+                    id,
+                    author: crate::bot_identity().0.clone(),
+                    text: "partial".into(),
+                }),
+                ..Default::default()
+            };
+            archive.insert("g", m.clone());
+            turn.push(m, true);
+        }
+        let prompt = turn.prompt("g", &archive);
+        for text in ["ghost town", "private machine"] {
+            assert_eq!(prompt.matches(text).count(), 1);
+        }
+        for (i, id) in [(1, 2), (2, 1)] {
+            let prefix = format!("#{i} ");
+            let row = prompt
+                .lines()
+                .find_map(|s| s.strip_prefix(&prefix))
+                .unwrap();
+            let row: serde_json::Value = serde_json::from_str(row).unwrap();
+            assert_eq!(row["reply_to"]["ms"], id);
+            assert_eq!(row["ms"], 10 - id);
+            assert!(row["from"].as_str().unwrap().starts_with("Chaishire"));
+            assert!(row["reply_to"]["from"].as_str().unwrap().starts_with("you"));
+        }
+    }
 
     #[test]
     fn test_compaction_keeps_recent_turns_alternating() {
