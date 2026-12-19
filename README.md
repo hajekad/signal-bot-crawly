@@ -74,8 +74,8 @@ through open standards:
 - **Songs**: it writes the lyrics and style and produces a full song, sent as an audio file. It
   runs in the background and keeps trying (rewording the request if the music model refuses)
   until the song is made. Can take the last picture in the chat as inspiration.
-- **Profile picture**: it can set its own last image as the bot's Signal avatar, on request from
-  an owner (`BOT_ADMINS`) in a DM.
+- **Profile picture**: anyone can ask it to set the chat's last image as the bot's Signal
+  avatar by default. Set `BOT_ADMINS` to restrict changes to listed owners' DMs.
 - **Memory portrait**: set `MEMORY_MAP_DIR` to an existing private runtime directory to
   have the live graph own the avatar instead. Each chat has a keyed colour.
   Forgotten messages dim to grey until recalled; deleted and
@@ -244,10 +244,11 @@ Built for small groups of friends who don't want their chats anywhere they didn'
     encrypted swap, or none.
   - Settings and character cards are encrypted (XChaCha20-Poly1305, key from `BOT_STATE_KEY`),
     with file names that reveal nothing.
-- **Personas from chat are off unless you turn them on** (`MIMIC`). With `self`, people can
-  only make a persona of themselves; with `admins`, `BOT_ADMINS` can also make one of anyone
-  in the chat. The model reads that chat's messages from that person, each with what it
-  answered, up to the last 300 still visible. For precision it also reads their own lines
+- **Personas from chat** (`MIMIC=everyone` by default): anyone can use `mimic me` or
+  `mimic @someone` with a Signal mention. Only this chat's visible messages are used,
+  with a minimum of 15 text messages and up to 300 messages from the person.
+  With `self`, people can only make a persona of themselves; with `admins`, explicitly
+  listed owners can also make one of anyone in the chat. These two modes additionally read their own lines
   (up to 300, no one else's words) from other chats, matched by their Signal UUID and any
   number seen with it: groups the asker is in now, only from while the asker has been a
   member, and their DM with the bot only when they ask for themselves. Those lines shape
@@ -372,12 +373,12 @@ Everything is set through environment variables. Only the first two are required
 | `CALL_MODEL` | the chat's | Models for calls instead, same format: e.g. without a slow thinking model, since calls need the first words fast |
 | `BOT_STATE_KEY` | the API key | Encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |
 | `SIGNAL_HISTORY` | `false` | Persist encrypted Signal messages across restarts. Requires a separate random `BOT_STATE_KEY` of at least 32 bytes. |
-| `MIMIC` | `off` | Personas from how someone writes (`mimic me`): `self` lets people make one of themselves, `admins` also lets `BOT_ADMINS` make one of anyone in the chat |
+| `MIMIC` | `everyone` | Anyone can make a persona of anyone in the current chat. Also accepts `self`, `admins` or `off`. |
 | `MEMORY_MAP_DIR` | off | Auto-update the Signal avatar and write `avatar.jpg` and `memory.html` here (private tmpfs recommended, requires ffmpeg). |
 | `BOT_STORE_PATH` | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; cards go in `cards/` next to it |
 | `BOT_NAME` | its Signal profile name | Only for a profile without a name |
 | `DM_ALLOW` | `*` (anyone) | Numbers or UUIDs that get answers in DMs, comma separated |
-| `BOT_ADMINS` | none | Owners: only their DMs may change the bot's profile picture |
+| `BOT_ADMINS` | `*` | Everyone may change the manual profile picture. Set a list of numbers or UUIDs for owner DMs only, or an empty value to disable manual changes. |
 | `REQUIRE_ZDR` | `true` | Send the zero-data-retention routing field; `false` for backends that reject it |
 
 **Signal**

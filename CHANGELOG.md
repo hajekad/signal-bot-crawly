@@ -6,9 +6,9 @@ settings keep their old names working.
 ## [Unreleased]
 
 ### Added
-- Personas from chat (`MIMIC`, off by default): `mimic me` (or an admin's `mimic @someone`)
+- Personas from chat (`MIMIC=everyone` by default): `mimic me` or `mimic @someone`
   has the chat model write a character card with lore from how that person writes in this
-  chat, read from the message graph with what each message answered. Their own lines from
+  chat, read from the message graph. Only in `self` and `admins` modes, their own lines from
   other chats (same UUID) sharpen the style: only groups the asker is in, from while they
   were a member, and their DM when they ask for themselves; lore stays from this chat. The
   card joins the chat's characters, so `persona <n>` makes the bot talk like them.
@@ -126,7 +126,7 @@ settings keep their old names working.
 - Reply chains, fact-checks and summaries only look up messages in the same chat.
 - `read_page` only opens links from the conversation or search results, and only public
   addresses, checked in the resolver it connects with.
-- Only `BOT_ADMINS` can change the profile picture.
+- Manual profile changes are open by default; `BOT_ADMINS` can restrict them.
 
 ### Dependencies
 - ureq and rustls (ring) for HTTPS. Together with the rest, the lockfile grew from 41 to

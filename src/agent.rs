@@ -56,7 +56,7 @@ pub struct Settings {
     pub attachments_dir: String,
     /// Keys the per-chat session ids, so they reveal nothing about the chat
     pub session_key: String,
-    /// Numbers or UUIDs whose DMs may use owner-only tools (the profile picture)
+    /// Everyone ("*") or specific DMs for manual profile changes.
     pub admins: Vec<String>,
 }
 
@@ -77,7 +77,9 @@ pub fn note_dm_sender(sender: &str, uuid: Option<&str>) {
 }
 
 fn is_admin_chat(s: &Settings, to: &str) -> bool {
-    s.admins.iter().any(|a| a.eq_ignore_ascii_case(to))
+    s.admins
+        .iter()
+        .any(|a| a == "*" || a.eq_ignore_ascii_case(to))
         || LEARNED_ADMINS
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -85,7 +87,7 @@ fn is_admin_chat(s: &Settings, to: &str) -> bool {
             .any(|a| a == to)
 }
 
-/// Tools only the owner may use, in a DM.
+/// Tools restricted when an owner list is configured.
 const ADMIN_TOOLS: [&str; 1] = ["set_profile_picture"];
 
 /// The http(s) links in `text`, without trailing punctuation.

@@ -16,7 +16,7 @@ pub struct Config {
     pub model: String,
     /// Models for calls instead of the chat's, e.g. without a slow thinking model (CALL_MODEL)
     pub call_model: String,
-    /// Who may make a persona from how someone writes in a chat (MIMIC, default off)
+    /// Who may make a persona from how someone writes in a chat (MIMIC, default everyone)
     pub mimic: crate::mimic::Mode,
     pub connections: String,
     pub signal_phone: String,
@@ -25,7 +25,7 @@ pub struct Config {
     pub summary_prompt: String,
     /// Who may DM the bot: numbers or UUIDs, or "*" for anyone (the default).
     pub dm_allow: Vec<String>,
-    /// The owner(s): numbers or UUIDs whose DMs may use owner-only tools
+    /// "*" for everyone by default, or explicit owner DMs.
     pub admins: Vec<String>,
     /// signal-cli's attachment directory, where received files are deleted after use.
     pub attachments_dir: String,
@@ -101,10 +101,10 @@ impl Config {
             dm_allow.push("*".to_string());
         }
         let admins: Vec<String> = env::var("BOT_ADMINS")
-            .unwrap_or_default()
+            .unwrap_or_else(|_| "*".into())
             .split(',')
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s != "*")
+            .filter(|s| !s.is_empty())
             .collect();
         let attachments_dir = env::var("SIGNAL_CLI_ATTACHMENTS")
             .ok()

@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 /// Who may make a persona of whom (`MIMIC`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
+    /// Anyone in the chat, using only this chat's visible messages.
+    Everyone,
     Off,
     /// Anyone, of themselves only
     Own,
@@ -19,10 +21,14 @@ pub enum Mode {
 impl Mode {
     pub fn parse(raw: &str) -> Result<Mode, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "off" | "false" | "no" | "0" => Ok(Mode::Off),
+            "" | "everyone" => Ok(Mode::Everyone),
+            "off" | "false" | "no" | "0" => Ok(Mode::Off),
             "self" | "own" => Ok(Mode::Own),
             "admins" => Ok(Mode::Admins),
-            other => Err(format!("Invalid MIMIC '{}': off, self or admins", other)),
+            other => Err(format!(
+                "Invalid MIMIC '{}': everyone, off, self or admins",
+                other
+            )),
         }
     }
 }
@@ -46,6 +52,8 @@ pub fn allowed(
     let is = |ids: &[&str], id: &str| ids.iter().any(|r| !r.is_empty() && *r == id);
     match mode {
         Mode::Off => Err("Personas from chat are turned off on this bot (MIMIC).".to_string()),
+        Mode::Everyone if subject.is_empty() || requester.iter().all(|id|id.is_empty()) => Err("Missing Signal identity.".into()),
+        Mode::Everyone => Ok(()),
         _ if is(requester, subject) => Ok(()),
         Mode::Admins if admins.iter().any(|a| is(requester, a)) => Ok(()),
         Mode::Admins => Err("Only the bot's admins can make a persona of someone else; you can make one of yourself.".to_string()),
@@ -409,12 +417,16 @@ mod tests {
 
     #[test]
     fn mode_parses_and_gates() {
-        assert_eq!(Mode::parse(""), Ok(Mode::Off));
+        assert_eq!(Mode::parse(""), Ok(Mode::Everyone));
+        assert_eq!(Mode::parse("off"), Ok(Mode::Off));
         assert_eq!(Mode::parse("Self"), Ok(Mode::Own));
         assert_eq!(Mode::parse("admins"), Ok(Mode::Admins));
-        assert!(Mode::parse("everyone").is_err());
+        assert_eq!(Mode::parse("everyone"), Ok(Mode::Everyone));
+        assert!(Mode::parse("unknown").is_err());
 
         let admins = vec!["uuid-admin".to_string()];
+        assert!(allowed(Mode::parse("").unwrap(), &["u1"], "u2", &admins).is_ok());
+        assert!(allowed(Mode::Everyone, &[""], "u2", &admins).is_err());
         assert!(allowed(Mode::Off, &["u1"], "u1", &admins).is_err());
         assert!(allowed(Mode::Own, &["+1", "u1"], "u1", &admins).is_ok());
         assert!(allowed(Mode::Own, &["uuid-admin"], "u2", &admins).is_err());

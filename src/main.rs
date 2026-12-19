@@ -1428,8 +1428,12 @@ fn make_persona(
     if let Err(e) = mimic::allowed(config.mimic, &asker, who, &config.admins) {
         return e;
     }
-    // The same person in every chat: their UUID and any number Signal gave with it
-    let aliases = archive.aliases(who);
+    let local = config.mimic == mimic::Mode::Everyone;
+    let aliases = if local {
+        vec![who.clone()]
+    } else {
+        archive.aliases(who)
+    };
     let ids: Vec<&str> = aliases.iter().map(String::as_str).collect();
     let now = retention::now();
     let said = archive
@@ -1439,9 +1443,13 @@ fn make_persona(
         .unwrap_or_default();
     let own = asker.iter().any(|a| ids.contains(a));
     let asker_aci = asker.iter().copied().find(|a| signal::is_aci(a));
-    let elsewhere = mimic::elsewhere(archive, chat, &ids, own, now, |group| {
-        asker_aci.and_then(|a| signal::membership(group, a))
-    });
+    let elsewhere = if local {
+        Vec::new()
+    } else {
+        mimic::elsewhere(archive, chat, &ids, own, now, |group| {
+            asker_aci.and_then(|a| signal::membership(group, a))
+        })
+    };
     let here = mimic::usable(&said);
     let count = here
         + elsewhere
@@ -1450,9 +1458,14 @@ fn make_persona(
             .count();
     if count < mimic::MIN_MESSAGES {
         return format!(
-            "I've seen {} message(s) from {} in the chats you share; I need at least {} to tell how they write.",
+            "I've seen {} message(s) from {} {}; I need at least {} to tell how they write.",
             count,
             name,
+            if local {
+                "in this chat"
+            } else {
+                "in the chats you share"
+            },
             mimic::MIN_MESSAGES
         );
     }
