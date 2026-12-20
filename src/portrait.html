@@ -48,7 +48,7 @@ clouds.forEach(({hue,total},i)=>{const b=document.createElement('button');b.titl
 function resize(){const d=Math.min(devicePixelRatio,2);canvas.width=canvas.clientWidth*d;canvas.height=canvas.clientHeight*d;ctx.setTransform(d,0,0,d,0,0);schedule()}
 function schedule(){if(!frame)frame=requestAnimationFrame(draw)}
 // Keep projected points stable across frames, including during the layout morph.
-const scenes=clouds.map(({nodes,hue,edges,structural,center})=>{
+const scenes=clouds.map(({nodes,hue,edges,structural})=>{
   const points=nodes.map(([x,y,z,m],i)=>{
     const [a,b,c]=structural[i];
     return {a,b,c,dx:x-a,dy:y-b,dz:z-c,size:Math.abs(m),dim:m<0,h:(hue+.105*z+.052*x)*360,
@@ -59,9 +59,9 @@ const scenes=clouds.map(({nodes,hue,edges,structural,center})=>{
     const strength=weight/(weight+2),link={a,b,strength,bend:.065-.03*strength,style:null,on:false};
     return link
   });
-  return {center,points,links,hue}
+  return {points,links,hue}
 });
-const fullFit=1/scenes.reduce((extent,{center:[x,y,r]})=>Math.max(extent,Math.max(Math.abs(x),Math.abs(y))+r),.7);
+const total=scenes.reduce((n,scene)=>n+scene.points.length,0);
 function thread(x,y,u,v,a,b){
   const g=ctx.createLinearGradient(x,y,u,v);
   g.addColorStop(0,`hsl(${a} 82% 55%)`);g.addColorStop(1,`hsl(${b} 82% 55%)`);
@@ -92,11 +92,9 @@ function draw(time){frame=0;const w=canvas.clientWidth,h=canvas.clientHeight,sca
   const c=Math.cos(yaw),s=Math.sin(yaw),u=Math.cos(pitch),v=Math.sin(pitch);
   const visible=selected<0?scenes:[scenes[selected]];
   let focus=null,best=Infinity,index=0;
-  const fit=selected<0?fullFit:1;
+  const span=scale,cx=w/2,cy=h/2;
+  const k=Math.max(.9,Math.min(10,span*.115/Math.sqrt(Math.max(1,total))));
   for(const scene of visible){
-    const [ox,oy,r]=selected<0?scene.center:[0,0,1];
-    const span=r*scale*fit,cx=w/2+scale*fit*ox,cy=h/2+scale*fit*oy;
-    const k=Math.max(.9,Math.min(10,span*.115/Math.sqrt(scene.points.length)));
     for(const p of scene.points){
       const x=p.a+p.dx*pull,y=p.b+p.dy*pull,z=p.c+p.dz*pull;
       const b=c*z-s*x;

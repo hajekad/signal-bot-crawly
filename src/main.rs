@@ -239,6 +239,7 @@ fn main() {
     let mut next_scheduled = scheduler::next_run_timestamp(config.schedule);
     let mut groups = groups;
     archive.group_timers(&groups);
+    let mut space = graph::space::Space::start();
     let mut portrait = portrait::Publisher::start(config.signal_cli.clone());
     let mut last_group_refresh: u64 = 0;
     // People seen per group as (display name, uuid), so the bot's "@Name" becomes a real tag
@@ -1246,8 +1247,9 @@ fn main() {
             let _ = signal::send_message(&id, "_Stay mode off (idle timeout)._");
         }
 
+        space.refresh(&archive, &config.state_key);
         if let Some(p) = &mut portrait {
-            p.refresh(&archive, &config.state_key);
+            p.refresh(&space);
         }
         // A held draft never occupies the event loop or enters delivered history.
         pending.retain(|chat, sealed| {
@@ -1445,8 +1447,9 @@ fn main() {
         });
 
         refresh_relinked(&mut archive, &mut cards, &mut pending);
+        space.refresh(&archive, &config.state_key);
         if let Some(p) = &mut portrait {
-            p.refresh(&archive, &config.state_key);
+            p.refresh(&space);
         }
         // Check if scheduled time has passed
         let now = scheduler::now_timestamp();

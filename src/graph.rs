@@ -21,6 +21,7 @@ mod knowledge;
 mod recall;
 #[cfg(test)]
 mod scenarios;
+pub mod space;
 
 #[derive(Default)]
 pub struct Archive {
@@ -228,7 +229,7 @@ impl Archive {
                             .observe(id, m.timestamp, &m.text, personal);
                     g.knowledge.dirty_page(id);
                 }
-                // Coalesce the cold rebuild into one extra portrait per chat.
+                // Coalesce the cold rebuild into one extra alignment per chat.
                 if !g.knowledge.semantic.busy() && g.dense_changed {
                     g.projection_revision += 1;
                     g.dense_changed = false;
@@ -1263,8 +1264,8 @@ impl Graph {
             .collect()
     }
 
-    /// Reindex for display, never exposing Signal IDs. Dormant records are
-    /// counted separately and cannot participate in any retrieved edge.
+    /// Reindex for the shared space, never exposing Signal IDs. Dormant
+    /// records are counted separately and cannot contribute forces.
     pub fn shape(&self, now: i64) -> (usize, usize) {
         let mut active = 0;
         let mut dormant = 0;
@@ -1329,7 +1330,7 @@ impl Graph {
         }
         let edges = pairs
             .into_iter()
-            .map(|(a, b)| PortraitEdge {
+            .map(|(a, b)| LocalEdge {
                 a: ids[&a],
                 b: ids[&b],
                 weight: self.connection(a, b).1,
@@ -1439,12 +1440,12 @@ impl Graph {
 }
 
 pub struct Topology {
-    pub edges: Vec<PortraitEdge>,
+    pub edges: Vec<LocalEdge>,
     pub affinities: Vec<(Vec<usize>, f32)>,
     pub seeds: Vec<u64>,
 }
 
-pub struct PortraitEdge {
+pub struct LocalEdge {
     pub a: usize,
     pub b: usize,
     pub weight: f64,

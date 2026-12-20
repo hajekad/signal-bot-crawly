@@ -1,9 +1,8 @@
-//! Text-free view of the live graph. The worker receives only coloured, densely
-//! renumbered meshes, never a Graph, a message, the state key or a chat ID.
+//! Text-free projection of the memory engine's shared coordinates.
 use crate::{
-    audio, crypto,
-    graph::{Archive, PortraitEdge, Topology},
-    retention, rpc,
+    audio,
+    graph::space::{distance, Frame, Point, Space},
+    rpc,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
@@ -14,7 +13,6 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
         mpsc::{self, SyncSender},
         Arc, Mutex,
     },
@@ -29,76 +27,25 @@ pub fn directory() -> Option<PathBuf> {
 }
 
 type Edge = (usize, usize, f32);
-type Point = [f32; 3];
-struct Mesh {
-    hue: f32,
-    active: usize,
-    faded: usize,
-    topology: Topology,
-}
 #[derive(Serialize)]
 struct Cloud {
     hue: f32,
     total: usize,
-    center: Point,
     structural: Vec<Point>,
     nodes: Vec<[f32; 4]>,
     edges: Vec<Edge>,
 }
 
-// A withdrawal may reach the event loop while a layout or a failed upload
-// is outstanding. Invalidate the worker immediately, before the next refresh.
-static EDITION: AtomicU64 = AtomicU64::new(0);
-
-pub fn invalidate() {
-    EDITION.fetch_add(1, Ordering::AcqRel);
-}
-
-#[derive(Clone, Copy)]
-struct Stamp {
-    edition: u64,
-    until: i64,
-}
-
-impl Stamp {
-    fn current(self) -> bool {
-        self.edition == EDITION.load(Ordering::Acquire) && self.until > retention::now()
-    }
-
-    fn retire(self) {
-        // Request a fresh snapshot without cancelling a newer one.
-        let _ = EDITION.compare_exchange(
-            self.edition,
-            self.edition.wrapping_add(1),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-
-    fn publishable(self) -> bool {
-        if !self.current() {
-            return false;
-        }
-        if crate::signal::any_pending_withdrawal() {
-            self.retire();
-            return false;
-        }
-        // The pending check may have waited for the chat RPC lock.
-        self.current()
-    }
-}
-
-type Snapshot = (Stamp, Vec<Mesh>);
 pub struct Publisher {
     tx: SyncSender<()>,
-    latest: Arc<Mutex<Option<Snapshot>>>,
-    sent: Option<(u64, u64)>,
+    latest: Arc<Mutex<Option<Arc<Frame>>>>,
+    sent: Option<u64>,
 }
 impl Publisher {
     pub fn start(endpoint: rpc::Endpoint) -> Option<Self> {
         let dir = directory()?;
         let (tx, rx) = mpsc::sync_channel(1);
-        let latest = Arc::new(Mutex::new(None::<Snapshot>));
+        let latest = Arc::new(Mutex::new(None::<Arc<Frame>>));
         let inbox = latest.clone();
         std::thread::spawn(move || {
             let mut retry = None;
@@ -111,14 +58,15 @@ impl Publisher {
                 };
                 match update {
                     Ok(()) => {
-                        let Some((stamp, meshes)) = inbox.lock().unwrap().take() else {
+                        let Some(frame) = inbox.lock().unwrap().take() else {
                             continue;
                         };
+                        let stamp = frame.stamp;
                         retry = None;
                         if !stamp.current() {
                             continue;
                         }
-                        let clouds = layout(meshes);
+                        let clouds = project(&frame);
                         if !stamp.current() {
                             continue;
                         }
@@ -186,35 +134,14 @@ impl Publisher {
             sent: None,
         })
     }
-    pub fn refresh(&mut self, archive: &Archive, key: &str) {
-        self.refresh_unless(archive, key, crate::signal::any_pending_withdrawal);
-    }
-
-    fn refresh_unless(&mut self, archive: &Archive, key: &str, pending: impl FnOnce() -> bool) {
-        let revision = archive.revision();
-        if self.sent == Some((revision, EDITION.load(Ordering::Acquire))) {
+    pub fn refresh(&mut self, space: &Space) {
+        let Some(frame) = space.current() else { return };
+        if self.sent == Some(frame.stamp.edition) {
             return;
         }
-        let stamp = Stamp {
-            edition: EDITION.fetch_add(1, Ordering::AcqRel) + 1,
-            until: archive
-                .chats
-                .values()
-                .map(|g| g.deadline())
-                .min()
-                .unwrap_or(i64::MAX),
-        };
-        // Deferred events can already have invalidated the previous edition
-        // while the archive still contains the withdrawn records.
-        if pending() || !stamp.current() {
-            return;
-        }
-        let meshes = snapshot(archive, key);
-        let mut latest = self.latest.lock().unwrap();
-        *latest = Some((stamp, meshes));
-        // One wake-up is enough. Never queue obsolete graphs behind an upload.
+        self.sent = Some(frame.stamp.edition);
+        *self.latest.lock().unwrap() = Some(frame);
         let _ = self.tx.try_send(());
-        self.sent = Some((revision, stamp.edition));
     }
 }
 
@@ -252,273 +179,56 @@ fn save(
     result
 }
 
-fn snapshot(archive: &Archive, key: &str) -> Vec<Mesh> {
-    let now = retention::now();
-    let salt = crypto::derive(key, b"memory portrait v1");
-    let mut meshes = Vec::new();
-    for (chat, g) in &archive.chats {
-        let (active, dormant) = g.shape(now);
-        if active + dormant == 0 {
-            continue;
-        }
-        let seed = crypto::derive(&salt, chat.as_bytes());
-        let hue = seed
-            .bytes()
-            .fold(0u32, |h, x| h.wrapping_mul(31).wrapping_add(x as u32)) as f64
-            / (u32::MAX as f64 + 1.);
-        meshes.push(Mesh {
-            hue: hue as f32,
-            active,
-            faded: dormant,
-            topology: g.topology(now),
-        });
-    }
-    meshes.sort_by(|a, b| a.hue.total_cmp(&b.hue));
-    meshes
-}
-
-// These are free particles, not independent measurements on three axes.
-// Both solves start from the same deterministic, isotropic scatter. All forces
-// use differences between positions, never the seed as a target or a tether.
-fn settle(topology: &Topology, topics: bool) -> Vec<Point> {
-    let mut p: Vec<Point> = topology
-        .seeds
+// One conversion of world units to camera units for the entire archive.
+fn project(frame: &Frame) -> Vec<Cloud> {
+    let extent = frame
+        .positions
         .iter()
-        .map(|seed| {
-            let z = (*seed as u32 as f32 / u32::MAX as f32) * 2. - 1.;
-            let (s, c) = ((*seed >> 32) as f32 / u32::MAX as f32 * TAU).sin_cos();
-            let r = (1. - z * z).max(0.).sqrt();
-            [r * c, r * s, z]
-        })
-        .collect();
-    let n = p.len();
-    if n < 2 {
-        return vec![[0.; 3]; n];
-    }
-    let mut load = vec![0f32; n];
-    let springs: Vec<_> = topology
-        .edges
-        .iter()
-        .filter_map(|e| {
-            let w = if topics {
-                e.weight
-            } else {
-                e.weight - e.semantic
-            } as f32;
-            if w <= 0. {
-                return None;
-            }
-            load[e.a] += w;
-            load[e.b] += w;
-            Some((e.a, e.b, w))
-        })
-        .collect();
-    for (members, w) in &topology.affinities {
-        for &i in members {
-            load[i] += w;
-        }
-    }
-    let mut force = vec![[0.; 3]; n];
-    // Sample in seed order so storage neighbours have no special relationship.
-    let mut order: Vec<_> = (0..n).collect();
-    order.sort_unstable_by_key(|&i| topology.seeds[i]);
-    let samples = (n - 1).min(128);
-    // Repulsion keeps unrelated points apart. Weak common confinement bounds
-    // disconnected components; neither force is a memory or a retrieved link.
-    let confinement = 1. / (n as f32).sqrt();
-    for pass in 0..120 {
-        force.fill([0.; 3]);
-        // Momentum-balanced link forces. Replies remain directed in Signal,
-        // but the quoted parent and its child attract each other equally.
-        for &(i, j, w) in &springs {
-            for k in 0..3 {
-                let f = w * (p[j][k] - p[i][k]);
-                force[i][k] += f;
-                force[j][k] -= f;
-            }
-        }
-        // One centroid per participant or exchange gives each member the
-        // average attraction to the others without a quadratic participant clique.
-        for (members, w) in &topology.affinities {
-            let mut center = [0.; 3];
-            for &i in members {
-                for (v, x) in center.iter_mut().zip(p[i]) {
-                    *v += x;
-                }
-            }
-            let count = members.len() as f32;
-            for &i in members {
-                for (k, sum) in center.iter().enumerate() {
-                    force[i][k] += w * (sum - count * p[i][k]) / (count - 1.);
-                }
-            }
-        }
-        // Exact for small chats. For larger clouds rotate through a bounded
-        // sample; update both ends even for sampled interactions.
-        for (index, &i) in order.iter().enumerate() {
-            for k in 0..samples {
-                let offset = 1 + (k * (n - 1) / samples + pass * 17) % (n - 1);
-                let j = order[(index + offset) % n];
-                let d = distance(p[i], p[j]).max(0.001);
-                let gain = 0.5 / (samples as f32 * d * d * d);
-                for axis in 0..3 {
-                    let f = (p[i][axis] - p[j][axis]) * gain;
-                    force[i][axis] += f;
-                    force[j][axis] -= f;
-                }
-            }
-        }
-        let mut center = [0.; 3];
-        let mut movement = 0f32;
-        for &i in &order {
-            let f: Point = std::array::from_fn(|k| force[i][k] - confinement * p[i][k]);
-            // High weighted degree increases inertia. Cap the *vector* step,
-            // not individual coordinates, so the solver has no preferred axis.
-            let length = distance(f, [0.; 3]);
-            let step =
-                (0.45 / (1. + load[i])).min((1. - pass as f32 / 120.) * 0.16 / length.max(1e-8));
-            movement = movement.max(step * length);
-            for k in 0..3 {
-                p[i][k] += step * f[k];
-                center[k] += p[i][k];
-            }
-        }
-        for v in &mut p {
-            for k in 0..3 {
-                v[k] -= center[k] / n as f32;
-            }
-        }
-        if movement < 0.0001 {
-            break;
-        }
-    }
-    p
-}
-
-fn project_mesh(mesh: Mesh) -> Cloud {
-    let n = mesh.active;
-    let mut mass = vec![0f32; n];
-    for &PortraitEdge { a, b, weight, .. } in &mesh.topology.edges {
-        mass[a] += weight as f32;
-        mass[b] += weight as f32;
-    }
-    let mut structural = settle(&mesh.topology, false);
-    let mut positions = if mesh.topology.edges.iter().any(|e| e.semantic > 0.) {
-        settle(&mesh.topology, true)
-    } else {
-        structural.clone()
-    };
-    let extent = positions
-        .iter()
-        .chain(&structural)
+        .chain(&frame.structural)
         .map(|p| distance(*p, [0.; 3]))
         .fold(0.01f32, f32::max);
-    for p in positions.iter_mut().chain(&mut structural) {
-        *p = p.map(|x| x / extent);
-    }
-    // Dormant counts sit outside the simulation. No hidden node can influence
-    // either solve, or disclose its old links through its position.
-    for i in 0..mesh.faded {
-        let a = 2.399_963 * i as f32 + TAU * mesh.hue;
-        let r = ((i as f32 + 0.5) / mesh.faded as f32).sqrt();
-        let p = [r * a.cos(), r * a.sin(), -0.5];
-        positions.push(p);
-        structural.push(p);
-    }
-    let nodes = positions
-        .into_iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let [x, y, z] = p;
-            let radius = if i < n {
-                1. + mass[i].ln_1p() * 0.43
-            } else {
-                -1.
-            };
-            [x, y, z, radius]
-        })
-        .collect();
-    Cloud {
-        hue: mesh.hue,
-        total: n + mesh.faded,
-        center: [0.; 3],
-        structural,
-        nodes,
-        edges: mesh
+    let mut base = 0;
+    let mut clouds = Vec::new();
+    for layer in &frame.layers {
+        let hue = (layer.token as u32 as f64 / (u32::MAX as f64 + 1.)) as f32;
+        let n = layer.topology.seeds.len();
+        let total = n + layer.dormant;
+        let mut mass = vec![0f32; n];
+        let edges = layer
             .topology
             .edges
-            .into_iter()
-            .map(|e| (e.a, e.b, e.weight as f32))
-            .collect(),
-    }
-}
-
-fn distance(a: Point, b: Point) -> f32 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-}
-
-// Pack chat spheres without inventing edges between conversations.
-fn layout(meshes: Vec<Mesh>) -> Vec<Cloud> {
-    let total: usize = meshes.iter().map(|m| m.active + m.faded).sum();
-    let mut layers: Vec<_> = meshes.into_iter().map(project_mesh).collect();
-    layers.sort_by_key(|m| std::cmp::Reverse(m.total));
-    let mut clouds: Vec<Cloud> = Vec::new();
-    let mut lo = [0f32; 2];
-    let mut hi = [0f32; 2];
-    for mut mesh in layers {
-        let r = (mesh.total as f32).powf(0.35);
-        let mut center = [0., 0., r];
-        if !clouds.is_empty() {
-            let mut best = f32::MAX;
-            for k in 0..48 {
-                let (s, c) = (TAU * k as f32 / 48. + mesh.hue * TAU).sin_cos();
-                let mut t = 0f32;
-                for cloud in &clouds {
-                    let [x, y, size] = cloud.center;
-                    let delta = (size + r + 0.12).powi(2) - (x * s - y * c).powi(2);
-                    if delta > 0. {
-                        t = t.max(x * c + y * s + delta.sqrt());
-                    }
-                }
-                if t < best {
-                    best = t;
-                    center = [c * t, s * t, r];
-                }
-            }
+            .iter()
+            .map(|e| {
+                mass[e.a] += e.weight as f32;
+                mass[e.b] += e.weight as f32;
+                (e.a, e.b, e.weight as f32)
+            })
+            .collect();
+        let mut nodes = Vec::with_capacity(total);
+        let mut structural = Vec::with_capacity(total);
+        for (i, m) in mass.into_iter().enumerate() {
+            let [x, y, z] = frame.positions[base + i].map(|v| v / extent);
+            nodes.push([x, y, z, 1. + m.ln_1p() * 0.43]);
+            structural.push(frame.structural[base + i].map(|v| v / extent));
         }
-        for k in 0..2 {
-            lo[k] = lo[k].min(center[k] - r);
-            hi[k] = hi[k].max(center[k] + r);
+        base += n;
+        // Hidden records contribute only a count, never their old positions.
+        for i in 0..layer.dormant {
+            let a = 2.399_963 * i as f32 + TAU * hue;
+            let r = ((i as f32 + 0.5) / layer.dormant as f32).sqrt();
+            let (x, y) = (r * a.cos(), r * a.sin());
+            nodes.push([x, y, -0.5, -1.]);
+            structural.push([x, y, -0.5]);
         }
-        mesh.center = center;
-        clouds.push(mesh);
+        clouds.push(Cloud {
+            hue,
+            total,
+            structural,
+            nodes,
+            edges,
+        });
     }
-    let mut extent = 0.01f32;
-    for cloud in &mut clouds {
-        for k in 0..2 {
-            cloud.center[k] -= (lo[k] + hi[k]) * 0.5;
-        }
-        let [x, y, r] = cloud.center;
-        extent = extent.max(x.hypot(y) + r);
-    }
-    let dominant = clouds.first().map_or(0., |c| c.total as f32 / total as f32);
-    let tuck = if clouds.len() > 1 {
-        ((dominant - 0.65) * 4.).clamp(0., 1.)
-    } else {
-        0.
-    };
-    for cloud in &mut clouds {
-        cloud.center = cloud.center.map(|v| v / extent);
-        // Bring small satellites nearer the main cloud in a dominant-chat view.
-        if tuck > 0. {
-            let [x, y, r] = cloud.center;
-            cloud.center = mix(
-                cloud.center,
-                [x * 0.73, y * 0.73, r * (r * 2.7).clamp(0.7, 1.22)],
-                tuck,
-            );
-        }
-    }
+    clouds.sort_by_key(|c| std::cmp::Reverse(c.total));
     clouds
 }
 
@@ -561,9 +271,10 @@ fn render(clouds: &[Cloud]) -> Vec<u8> {
     canvas.glow(mid, mid, mid, [0.06, 0.18, 0.6], 0.07, 0.);
     let mut layers = Vec::new();
     let mut queue = Vec::new();
+    let r = mid * 0.9;
+    let count = clouds.iter().map(|c| c.total).sum::<usize>().max(1);
+    let scale = (r / (count as f32).sqrt() * 0.13).clamp(1.7, 17.);
     for (layer, cloud) in clouds.iter().enumerate() {
-        let [cx, cy, r] = cloud.center.map(|v| v * mid * 0.9);
-        let scale = (r / (cloud.nodes.len() as f32).sqrt() * 0.13).clamp(1.7, 17.);
         let points: Vec<_> = cloud
             .nodes
             .iter()
@@ -579,8 +290,8 @@ fn render(clouds: &[Cloud]) -> Vec<u8> {
                     color(cloud.hue + 0.105 * z + 0.052 * x)
                 };
                 (
-                    mid + cx + r * (c * x + s * z) * q,
-                    mid + cy + r * (y * u - b * v) * q,
+                    mid + r * (c * x + s * z) * q,
+                    mid + r * (y * u - b * v) * q,
                     depth,
                     tint,
                     scale * m * (1. + depth * 0.28) * q,
@@ -677,86 +388,33 @@ fn jpeg(clouds: &[Cloud]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::{
+        graph::{space, Archive, Topology},
+        retention::{self, Change},
+        signal::{Message, Quote},
+    };
+
+    fn from_archive(archive: &Archive) -> Vec<Cloud> {
+        project(&space::fixture(space::snapshot(archive, "secret")))
+    }
+
     #[test]
     fn every_message_and_chat_survives_the_old_display_limits() {
-        let meshes = (0..97)
-            .map(|i| Mesh {
-                hue: i as f32 / 97.,
-                active: 1,
-                faded: if i == 0 { 8192 } else { 0 },
+        let layers = (0..97)
+            .map(|i| space::Layer {
+                token: i,
+                dormant: if i == 0 { 8192 } else { 0 },
                 topology: Topology {
-                    seeds: vec![1],
+                    seeds: vec![i.wrapping_mul(0x9e3779b97f4a7c15)],
                     edges: vec![],
                     affinities: vec![],
                 },
             })
             .collect();
-        let clouds = layout(meshes);
+        let clouds = project(&space::fixture(layers));
         assert_eq!(clouds.len(), 97);
         assert_eq!(clouds.iter().map(|c| c.nodes.len()).sum::<usize>(), 8289);
-    }
-    use super::*;
-    use crate::{
-        retention::Change,
-        signal::{Message, Quote},
-    };
-
-    fn sample_topology(weight: f64, semantic: f64) -> Topology {
-        Topology {
-            seeds: vec![0x1de5353433421, 0x923145679afc0dd1, 0x4987612401234567],
-            affinities: vec![],
-            edges: vec![PortraitEdge {
-                a: 0,
-                b: 2,
-                weight,
-                semantic,
-            }],
-        }
-    }
-
-    #[test]
-    fn obsolete_layout_and_retry_lose_publication_rights() {
-        let mut archive = Archive::default();
-        let (tx, _rx) = mpsc::sync_channel(1);
-        let mut publisher = Publisher {
-            tx,
-            latest: Arc::default(),
-            sent: None,
-        };
-        publisher.refresh(&archive, "synthetic");
-        let first = publisher.latest.lock().unwrap().take().unwrap().0;
-        archive.insert(
-            "room",
-            Message {
-                group_id: Some("room".into()),
-                timestamp: retention::now(),
-                ttl: Some(60),
-                ..Default::default()
-            },
-        );
-        publisher.refresh(&archive, "synthetic");
-        let second = publisher.latest.lock().unwrap().take().unwrap().0;
-        assert!(!first.current());
-        assert!(second.current() && second.until < i64::MAX);
-        assert!(!Stamp {
-            until: retention::now(),
-            ..second
-        }
-        .current());
-        invalidate();
-        assert!(!second.current());
-
-        // A deferred withdrawal blocks the second refresh of the same tick.
-        // Even a no-op withdrawal must allow another try at the same revision.
-        publisher.refresh_unless(&archive, "synthetic", || true);
-        assert!(publisher.latest.lock().unwrap().is_none());
-        publisher.refresh_unless(&archive, "synthetic", || false);
-        let third = publisher.latest.lock().unwrap().take().unwrap().0;
-        second.retire();
-        assert!(third.current());
-        third.retire();
-        publisher.refresh_unless(&archive, "synthetic", || false);
-        assert!(publisher.latest.lock().unwrap().take().unwrap().0.current());
     }
 
     #[test]
@@ -793,56 +451,6 @@ mod tests {
             assert!(!dir.join(".avatar.jpg.tmp").exists());
         }
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn independent_forces_and_stronger_links_reduce_separation() {
-        let gap = |t: &Topology, topics| {
-            let p = settle(t, topics);
-            distance(p[0], p[2])
-        };
-        let topic = sample_topology(1., 1.);
-        let quote = sample_topology(3., 0.);
-        let unrelated = gap(&topic, false);
-        assert!(gap(&topic, true) < unrelated);
-        assert!(gap(&quote, true) < gap(&topic, true));
-        assert_eq!(settle(&quote, true), settle(&quote, false));
-        let mut participant = sample_topology(0., 0.);
-        participant.affinities.push((vec![0, 2], 0.5));
-        assert!(gap(&participant, false) < unrelated);
-        let mut reversed = sample_topology(3., 0.);
-        reversed.edges[0].a = 2;
-        reversed.edges[0].b = 0;
-        assert_eq!(settle(&quote, false), settle(&reversed, false));
-    }
-
-    #[test]
-    fn graph_positions_are_independent_of_storage_order() {
-        let render = |swap| {
-            let mut topology = sample_topology(3., 0.);
-            topology.edges.push(PortraitEdge {
-                a: 1,
-                b: 2,
-                weight: 1.,
-                semantic: 1.,
-            });
-            if swap {
-                topology.seeds.swap(0, 1);
-                topology.edges[0].a = 1;
-                topology.edges[1].a = 0;
-            }
-            let mut c = project_mesh(Mesh {
-                active: 3,
-                faded: 0,
-                hue: 0.2,
-                topology,
-            });
-            if swap {
-                c.nodes.swap(0, 1);
-            }
-            c.nodes
-        };
-        assert_eq!(render(false), render(true));
     }
 
     #[test]
@@ -902,7 +510,7 @@ mod tests {
         archive.insert(chat, message(1));
         archive.insert(chat, message(2));
         archive.forget(chat);
-        let grey = layout(snapshot(&archive, "secret"));
+        let grey = from_archive(&archive);
         assert_eq!(grey[0].nodes.len(), 2);
         assert!(grey[0].nodes.iter().all(|n| n[3] < 0.));
         archive.insert(
@@ -919,7 +527,7 @@ mod tests {
                 ..message(4)
             },
         );
-        let clouds = layout(snapshot(&archive, "secret"));
+        let clouds = from_archive(&archive);
         assert_eq!(clouds[0].hue, grey[0].hue);
         assert_ne!(clouds[0].hue, clouds[1].hue);
         assert_eq!(clouds[0].nodes.iter().filter(|n| n[3] < 0.).count(), 1);
@@ -927,13 +535,13 @@ mod tests {
         let payload = serde_json::to_string(&clouds).unwrap();
         assert_eq!(
             payload,
-            serde_json::to_string(&layout(snapshot(&archive, "secret"))).unwrap()
+            serde_json::to_string(&from_archive(&archive)).unwrap()
         );
         for private in [chat, "secret", &quote.author, &quote.text] {
             assert!(!payload.contains(private));
         }
         archive.change(chat, Change::Delete(quote));
-        let after = layout(snapshot(&archive, "secret"));
+        let after = from_archive(&archive);
         assert_eq!(after[0].nodes.len(), 2);
         assert!(after[0].edges.is_empty());
     }

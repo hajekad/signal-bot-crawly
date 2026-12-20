@@ -100,7 +100,8 @@ boundary still includes the running host, Open WebUI and the selected provider.
 | DM shared-group read (natural question, `groups` or `group … \| …`) | Currently shared V2 groups, one isolated view at a time. Both accounts must still be members. Use only originals with a revision between the later current join and the verified group revision. |
 | Private assignment | Original group request, verified target, supplied card or plain mode, pinned model list and this exchange only. No ordinary group or DM history, tools or generated cards. |
 | Group report | Original assignment and first directly quoted text batch, or validated excerpts from this call. One report back to the original request. |
-| Portrait | Separate anonymous graphs; one node per retained message. No exported text, chat IDs, peer IDs, claim labels or absolute times. |
+| Spatial alignment | One coordinate space. Anonymous local relationship weights and participant groupings only. No cross-chat evidence edges, shared identities, embeddings or search. |
+| Portrait | Projection of the memory engine's current frame; one node per retained message. No exported text, chat IDs, peer IDs, claim labels or absolute times. |
 
 `src/relay.rs` reconstructs the DM lookup graph **before** feature extraction.
 It drops reactions, added media descriptions, inherited labels and inaccessible
@@ -127,6 +128,31 @@ the Signal and processing clocks. A delayed queue cannot combine separate bursts
 Calls use a tool-free selection pass, require exact ordered speech excerpts,
 then recheck access before a separate writer sees the selection. This checks
 source and scope, not the model's judgment of intent or fidelity of a paraphrase.
+
+## Spatial alignment without information links
+
+`src/graph/space.rs` maintains a volatile 3D state for the live archive whether
+or not `MEMORY_MAP_DIR` is set. Each graph supplies its own densely renumbered
+topology. Its springs use the actual retrieval weights; anonymous sets of
+local nodes describe authors, recipients and exchanges. A keyed seed breaks
+symmetry, never sets a target. All active nodes repel one another. Only the
+combined system is recentered at `(0,0,0)`.
+
+The shared factors are **how strongly** a node participates in topic links,
+non-topic relationships and participant interactions. For each factor the
+engine bounds local load `w` as `w/(1+w)`, accumulates the total weight and
+weighted position, and subtracts the current chat's contribution. Each node
+responds to that outside field in proportion to its own factor. For example,
+recurring topics in two chats can affect each other's equilibrium without
+the engine comparing *which* topics recur. Identical words in otherwise
+unconnected chats do not produce a match.
+
+Spatial proximity is not evidence. No position, factor or other chat's graph
+is used in recall, prompts, profiles, inference, assignments or access checks.
+Disposable scoped reads do not participate. On revocation, discard the whole
+solution and solve from surviving support, never from previous positions.
+Forgotten messages supply only a dormant count. The renderer reads the same
+coordinates with one global camera transform.
 
 ## Retain, recall and reflect
 

@@ -92,7 +92,12 @@ through open standards:
   - Copy `memory.html` from that directory and open it offline. Pause or drag to rotate, scroll to
     zoom, select a colour to isolate its cloud, hover a node to highlight neighbours, and
     double-click to reset. No remote scripts, message bodies, names, chat IDs or timestamps.
-  - Each chat settles independently in free space. No axis represents a metric or time.
+  - All live conversations settle together in the memory engine, even when the
+    portrait is off. There is one 3D origin and no per-chat anchor. Local topic
+    cohesion, relationship strength and participant activity contribute to a
+    common force field. Similar patterns pull together without matching words,
+    people or vectors across chats. Positions never influence what a chat can
+    recall. No axis represents a metric or time.
     Retrieval links pull both ways with their actual weights, including quote and mention
     bonuses and relationships between successive claims. Revising a claim changes the
     connection between the original messages; it adds no synthetic nodes. Summed pull and weighted degree
@@ -103,7 +108,7 @@ through open standards:
     not add retrieval edges. Dormant records exert no force.
   - The inward arrows compare two simulations from identical starting positions, with
     and without `related_to` pull. Typed links and participant forces remain in both.
-  - Every chat keeps a separate cloud. At high densities marks can overlap at icon
+  - Each colour filters the same coordinates. At high densities marks can overlap at icon
     resolution; isolate a chat and zoom in the viewer for detail.
 
 ### Hearing and speaking

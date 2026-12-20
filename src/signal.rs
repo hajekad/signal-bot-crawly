@@ -1497,7 +1497,7 @@ fn withdrawal(n: &Value) -> Option<String> {
 fn track_withdrawal(event: Event) -> Event {
     if let Event::Notification(n) = &event {
         if let Some(chat) = withdrawal(n) {
-            crate::portrait::invalidate();
+            crate::graph::space::invalidate();
             WITHDRAWALS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
