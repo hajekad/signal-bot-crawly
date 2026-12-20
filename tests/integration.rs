@@ -199,7 +199,7 @@ fn test_ollama_chat_summarization() {
                       [Charlie]: I'll set up the Docker container for it tomorrow.";
 
     let body = format!(
-        r#"{{"model":"{}","messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"{}"}}],"stream":false,"options":{{"temperature":0.3,"num_ctx":4096}}}}"#,
+        r#"{{"model":"{}","messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"{}"}}],"stream":false,"options":{{"temperature":0.3,"num_ctx":4096,"num_predict":128}}}}"#,
         json_escape(&model),
         json_escape("You are a concise summarizer of group chat messages. Produce a brief summary capturing key topics, decisions, and action items. Use bullet points."),
         json_escape(&format!("Summarize these messages:\n\n{}", transcript)),
@@ -236,7 +236,7 @@ fn test_ollama_chat_with_special_characters() {
 between these lines"#;
 
     let body = format!(
-        r#"{{"model":"{}","messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"{}"}}],"stream":false,"options":{{"temperature":0.3,"num_ctx":4096}}}}"#,
+        r#"{{"model":"{}","messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"{}"}}],"stream":false,"options":{{"temperature":0.3,"num_ctx":4096,"num_predict":96}}}}"#,
         json_escape(&model),
         json_escape("Summarize the chat messages in one sentence."),
         json_escape(transcript),
@@ -265,7 +265,7 @@ fn test_ollama_stream_false_returns_complete_json() {
     };
 
     let body = format!(
-        r#"{{"model":"{}","messages":[{{"role":"user","content":"Say hello"}}],"stream":false}}"#,
+        r#"{{"model":"{}","messages":[{{"role":"user","content":"Say hello"}}],"stream":false,"options":{{"num_ctx":4096,"num_predict":64}}}}"#,
         json_escape(&model),
     );
 

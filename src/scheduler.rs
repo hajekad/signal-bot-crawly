@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn summary_edges_are_calendar_aligned_even_on_restart() {
-        let edge = |date| iso_day_ms(date).unwrap() + 9 * 3600_000;
+        let edge = |date| iso_day_ms(date).unwrap() + 9 * 3_600_000;
         let due = edge("2024-03-01") as u64 / 1000;
         assert_eq!(seconds_until_next_monthly(due - 1), 1);
         assert_eq!(seconds_until_next_monthly(due), 31 * SECS_PER_DAY);

@@ -45,6 +45,9 @@ jobs:
       - name: Every setting is documented
         run: cargo test --test settings_documented
 
+      - name: Signal memory and disclosure checks
+        run: cargo test --test shared_groups
+
       - name: Build
         run: cargo build --release
 
@@ -59,7 +62,7 @@ jobs:
         run: cargo test --bin signal-bot-crawly
 
       - name: Integration tests
-        run: cargo test --test integration
+        run: cargo test --test integration -- --test-threads=1
 
   docker:
     runs-on: ubuntu-latest
