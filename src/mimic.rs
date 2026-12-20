@@ -2,8 +2,8 @@
 //! in one chat, with what each message answered, and writes a character card with lore in the
 //! Tavern V3 format. The card joins that chat's characters, and exports as JSON and PNG.
 
+use crate::channel::Message;
 use crate::memory::ChatMessage;
-use crate::signal::Message;
 use serde_json::{json, Value};
 
 /// Who may make a persona of whom (`MIMIC`).

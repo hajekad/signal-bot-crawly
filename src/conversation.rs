@@ -1,9 +1,9 @@
 //! Delivery state and the transient graph view. These never enter assistant history.
 use crate::{
     agent, bot_identity,
+    channel::Message,
     graph::{Archive, Graph},
     memory::ChatMessage,
-    signal::Message,
 };
 use serde_json::{json, Value};
 use std::{
@@ -586,8 +586,8 @@ impl Typing {
         let chat = match group {
             Some(id)
                 if matches!(
-                    crate::signal::Thread::of(id),
-                    crate::signal::Thread::Group(_)
+                    crate::channel::Thread::of(id),
+                    crate::channel::Thread::Group(_)
                 ) =>
             {
                 id.to_owned()
@@ -625,7 +625,7 @@ impl Typing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signal::Quote;
+    use crate::channel::Quote;
 
     fn node(timestamp: i64, parent: i64) -> Message {
         Message {

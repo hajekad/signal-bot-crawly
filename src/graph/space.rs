@@ -456,9 +456,9 @@ pub(crate) fn fixture(layers: Vec<Layer>) -> Frame {
 mod tests {
     use super::*;
     use crate::{
+        channel::{Message, Quote},
         graph::LocalEdge,
         retention::Change,
-        signal::{Message, Quote},
     };
     use std::time::{Duration, Instant};
 

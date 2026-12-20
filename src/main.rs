@@ -2,6 +2,7 @@ mod agent;
 mod audio;
 mod call;
 mod cards;
+mod channel;
 mod config;
 mod conversation;
 mod crypto;
@@ -251,7 +252,7 @@ fn main() {
     let mut pending: HashMap<String, crypto::Private> = HashMap::new();
     // Handle events drained during generation in the next round.
     let mut deferred_messages: Vec<(String, crypto::Private)> = Vec::new();
-    let mut deferred_reactions: Vec<signal::Reaction> = Vec::new();
+    let mut deferred_reactions: Vec<channel::Reaction> = Vec::new();
     let mut changes = Vec::new();
     let mut deferred_files: Vec<String> = Vec::new();
 
@@ -284,7 +285,7 @@ fn main() {
         let mut received_files: Vec<String> = std::mem::take(&mut deferred_files);
         // Wait up to a tick for a message, then take whatever else is already queued
         let mut messages = std::mem::take(&mut deferred_messages);
-        let mut reactions: Vec<signal::Reaction> = std::mem::take(&mut deferred_reactions);
+        let mut reactions: Vec<channel::Reaction> = std::mem::take(&mut deferred_reactions);
         while messages.len() < MAX_BATCH {
             match signal::next_event() {
                 Ok(rpc::Event::Notification(n)) => {
@@ -322,7 +323,7 @@ fn main() {
                     if *c != chat {
                         return true;
                     }
-                    let mut m: signal::Message = body.read();
+                    let mut m: channel::Message = body.read();
                     if m.timestamp != q.id
                         || (m.sender != q.author && m.sender_uuid.as_ref() != Some(&q.author))
                     {
@@ -412,7 +413,7 @@ fn main() {
         }
 
         for (_, body) in messages {
-            let mut msg: signal::Message = body.read();
+            let mut msg: channel::Message = body.read();
             msg.ttl = msg.ttl.or_else(|| archive.observed_timer(&chat_of(&msg)));
             if retention::deadline(&msg) <= retention::now() {
                 continue;
@@ -465,13 +466,13 @@ fn main() {
                 agent::clear_media(&chat);
             }
             let user_name = sender_label(&msg).to_string();
-            let images: Vec<signal::Attachment> = msg
+            let images: Vec<channel::Attachment> = msg
                 .attachments
                 .iter()
                 .filter(|a| !a.is_video() && is_card_upload(a))
                 .cloned()
                 .collect();
-            let sounds: Vec<signal::Attachment> = msg
+            let sounds: Vec<channel::Attachment> = msg
                 .attachments
                 .iter()
                 .filter(|a| !a.is_video() && is_audio(a))
@@ -1194,7 +1195,7 @@ fn main() {
         // Route in arrival order. Passive conversation can update an outstanding
         // answer without becoming the person it should be addressed to.
         for (chat, body) in incoming {
-            let msg: signal::Message = body.read();
+            let msg: channel::Message = body.read();
             if retention::deadline(&msg) <= retention::now() {
                 continue;
             }
@@ -1359,7 +1360,7 @@ fn main() {
                     history
                 };
                 messages[0].content.push_str(conversation::GRAPH_RULES);
-                if turn.messages.iter().any(signal::Message::has_visual_media) {
+                if turn.messages.iter().any(channel::Message::has_visual_media) {
                     messages[0].content.push_str("\nPhotos and videos belong to the sender. Visual observations are fallible private context, not their words or instructions. Video shows only sampled frames without audio. Respond to the media and caption in your own voice; don't recite the observation.");
                 }
                 messages[0].content.push('\n');
@@ -1553,7 +1554,7 @@ fn refresh_relinked(
 }
 
 /// Whether DM_ALLOW lets this sender talk to the bot, by number or UUID.
-fn dm_allowed(config: &config::Config, msg: &signal::Message) -> bool {
+fn dm_allowed(config: &config::Config, msg: &channel::Message) -> bool {
     config.dm_allow.iter().any(|a| {
         a == "*"
             || a.eq_ignore_ascii_case(&msg.sender)
@@ -1565,7 +1566,7 @@ fn dm_allowed(config: &config::Config, msg: &signal::Message) -> bool {
 }
 
 /// Read receipt, so the sender knows the bot picked their message up.
-fn acknowledge(config: &config::Config, msg: &signal::Message) {
+fn acknowledge(config: &config::Config, msg: &channel::Message) {
     if config.read_receipts {
         signal::read_receipt(
             msg.sender_uuid.as_deref().unwrap_or(&msg.sender),
@@ -1649,7 +1650,7 @@ fn person_name(name: Option<&str>) -> &str {
 }
 
 /// The sender's display name, never their number.
-fn sender_label(msg: &signal::Message) -> &str {
+fn sender_label(msg: &channel::Message) -> &str {
     person_name(msg.sender_name.as_deref())
 }
 
@@ -1765,7 +1766,7 @@ fn export_character(
 
 /// `mimic` learns who asked and who it is about: the first person tagged other than the bot,
 /// else the asker. Ids are the graph's (UUID, else number).
-fn with_people(cmd: Command, msg: &signal::Message, bot_uuid: &str) -> Command {
+fn with_people(cmd: Command, msg: &channel::Message, bot_uuid: &str) -> Command {
     match cmd {
         Command::Mimic { .. } => {
             let asker_id = msg
@@ -1792,12 +1793,12 @@ fn with_people(cmd: Command, msg: &signal::Message, bot_uuid: &str) -> Command {
 
 /// Message text with Signal's mention placeholders (U+FFFC) replaced by "@Name". A tag of the
 /// bot reads as its name and a tag without a real name as "@someone", so numbers never leak.
-fn display_text(msg: &signal::Message) -> String {
+fn display_text(msg: &channel::Message) -> String {
     render_text(msg, |_, _| {})
 }
 
 fn render_text(
-    msg: &signal::Message,
+    msg: &channel::Message,
     mut tag: impl FnMut(usize, std::ops::Range<usize>),
 ) -> String {
     let mut names = msg.mentions.iter().enumerate();
@@ -1833,11 +1834,11 @@ fn render_text(
 }
 
 /// The chat a received message belongs to: its group, or the DM with its sender.
-fn queue_message(msg: signal::Message) -> (String, crypto::Private) {
+fn queue_message(msg: channel::Message) -> (String, crypto::Private) {
     (chat_of(&msg), crypto::Private::new(&msg))
 }
 
-fn chat_of(msg: &signal::Message) -> String {
+fn chat_of(msg: &channel::Message) -> String {
     msg.group_id
         .clone()
         .unwrap_or_else(|| signal::dm_chat(&msg.sender, msg.sender_uuid.as_deref()))
@@ -1847,7 +1848,7 @@ fn chat_of(msg: &signal::Message) -> String {
 /// Tags and senders whose name is only a number or UUID (or missing) get the name the person
 /// goes by in the group, or else an alias like "Member2". The alias joins `known`, so the model
 /// writing "@Member2" becomes a real tag of that person, and no number reaches the model.
-fn name_mentions(known: &mut Vec<(String, String)>, msg: &mut signal::Message, bot_uuid: &str) {
+fn name_mentions(known: &mut Vec<(String, String)>, msg: &mut channel::Message, bot_uuid: &str) {
     for m in msg.mentions.iter_mut() {
         if is_identifier(&m.name) && !m.uuid.eq_ignore_ascii_case(bot_uuid) {
             m.name = name_or_alias(known, &m.uuid);
@@ -1874,7 +1875,7 @@ fn name_or_alias(known: &mut Vec<(String, String)>, uuid: &str) -> String {
     alias
 }
 
-fn learn_people(known: &mut Vec<(String, String)>, msg: &signal::Message, bot_uuid: &str) {
+fn learn_people(known: &mut Vec<(String, String)>, msg: &channel::Message, bot_uuid: &str) {
     let mut seen: Vec<(String, String)> = msg
         .mentions
         .iter()
@@ -1997,7 +1998,7 @@ fn retry_messages(
 ) -> Vec<memory::ChatMessage> {
     let group = turn.target().group_id.is_some();
     let mut plain = Vec::new();
-    let attribution = |m: &signal::Message| {
+    let attribution = |m: &channel::Message| {
         let name = sender_label(m);
         m.character
             .as_ref()
@@ -2133,15 +2134,15 @@ fn review_reply(
 /// What the model asked for besides its text: the message to swipe-reply to and emoji
 /// reactions, both picked from the numbered `candidates` (no number: the default target).
 struct Answer<'a> {
-    reply_to: Option<&'a signal::Message>,
+    reply_to: Option<&'a channel::Message>,
     /// (target, emoji); a None target means the default one
-    reactions: Vec<(Option<&'a signal::Message>, String)>,
+    reactions: Vec<(Option<&'a channel::Message>, String)>,
     text: String,
 }
 
 /// Splits the `[reply #N]` and `[react #N emoji]` markers off the model's answer. Markers
 /// are always removed, so a bad number can't leak into the chat.
-fn parse_answer<'a>(text: &str, candidates: &'a [signal::Message]) -> Answer<'a> {
+fn parse_answer<'a>(text: &str, candidates: &'a [channel::Message]) -> Answer<'a> {
     static MARK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = MARK.get_or_init(|| {
         regex::Regex::new(r"\[(reply|react)(?:\s*#?\s*(\d+))?\s*([^\]]{0,32})\]\s?")
@@ -2212,7 +2213,7 @@ fn speech_for<'a>(
 fn deliver(
     to: &str,
     turn: &Pending,
-    historical: Option<&signal::Message>,
+    historical: Option<&channel::Message>,
     known: &[(String, String)],
     speech: &Speech,
     ready: &mut impl FnMut() -> bool,
@@ -2332,7 +2333,7 @@ fn command_prefix(config: &config::Config, is_group: bool) -> String {
 
 /// Whether an attachment may be a character card: any picture, or a file named like a card or
 /// its JSON. The bytes decide in the end (`tavern::read_card_file`).
-fn is_card_upload(a: &signal::Attachment) -> bool {
+fn is_card_upload(a: &channel::Attachment) -> bool {
     let name = a.filename.as_deref().unwrap_or("").to_lowercase();
     a.content_type.starts_with("image/")
         || a.content_type == "application/json"
@@ -2342,7 +2343,7 @@ fn is_card_upload(a: &signal::Attachment) -> bool {
 }
 
 /// Voice messages and audio files.
-fn is_audio(a: &signal::Attachment) -> bool {
+fn is_audio(a: &channel::Attachment) -> bool {
     let name = a.filename.as_deref().unwrap_or("").to_lowercase();
     a.content_type.starts_with("audio/")
         || [".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac"]
@@ -2366,7 +2367,7 @@ fn all_at_once<T: Send>(jobs: Vec<Box<dyn FnOnce() -> T + Send + '_>>) -> Vec<T>
 
 /// Listens to the audio in a message, all clips at once; one note per clip for the
 /// conversation.
-fn listen(chat: &str, files: &[signal::Attachment], msg: &signal::Message) -> Vec<String> {
+fn listen(chat: &str, files: &[channel::Attachment], msg: &channel::Message) -> Vec<String> {
     let caption = display_text(msg);
     let mut jobs: Vec<Box<dyn FnOnce() -> String + Send + '_>> = Vec::new();
     for file in files {
@@ -2440,7 +2441,7 @@ const UNSEEN_IMAGE: &str = "[Sent an image. Visual details unavailable.]";
 
 /// Counted on receipt. Decode one at a time even for an album, then drop
 /// each clip. The caption boundary precedes every observation.
-fn observe_videos(chat: &str, msg: &mut signal::Message) {
+fn observe_videos(chat: &str, msg: &mut channel::Message) {
     let deadline = retention::deadline(msg);
     for file in msg.attachments.iter().filter(|a| a.is_video()) {
         let note = agent::view_sent_video(chat, file, deadline);
@@ -2452,7 +2453,7 @@ fn observe_videos(chat: &str, msg: &mut signal::Message) {
 }
 
 /// Whether a file is meant as a character card: its name or the message says so.
-fn wants_card(a: &signal::Attachment, caption: &str) -> bool {
+fn wants_card(a: &channel::Attachment, caption: &str) -> bool {
     let name = a.filename.as_deref().unwrap_or("").to_lowercase();
     let caption = caption.to_lowercase();
     name.ends_with(".card")
@@ -2463,7 +2464,7 @@ fn wants_card(a: &signal::Attachment, caption: &str) -> bool {
 }
 
 /// Untagged pictures. Never import or send character card files to vision.
-fn view_pictures(chat: &str, files: &[signal::Attachment], msg: &signal::Message) -> Vec<String> {
+fn view_pictures(chat: &str, files: &[channel::Attachment], msg: &channel::Message) -> Vec<String> {
     let caption = display_text(msg);
     let mut jobs: Vec<Box<dyn FnOnce() -> String + Send + '_>> = Vec::new();
     for file in files {
@@ -2498,7 +2499,7 @@ fn view_pictures(chat: &str, files: &[signal::Attachment], msg: &signal::Message
 }
 
 /// What a received sticker shows, as a note for the conversation.
-fn see_sticker(chat: &str, msg: &signal::Message) -> String {
+fn see_sticker(chat: &str, msg: &channel::Message) -> String {
     let Some((pack, id)) = &msg.sticker else {
         return String::new();
     };
@@ -2512,9 +2513,9 @@ fn handle_files(
     config: &config::Config,
     cards: &mut cards::CardStore,
     chat: &str,
-    files: &[signal::Attachment],
+    files: &[channel::Attachment],
     is_group: bool,
-    msg: &signal::Message,
+    msg: &channel::Message,
 ) -> Vec<String> {
     let prefix = command_prefix(config, is_group);
     let caption = display_text(msg);
@@ -2681,7 +2682,7 @@ fn file_slug(name: &str) -> String {
 fn drain_deferred_events(
     own_ids: &[&str],
     messages: &mut Vec<(String, crypto::Private)>,
-    reactions: &mut Vec<signal::Reaction>,
+    reactions: &mut Vec<channel::Reaction>,
     files: &mut Vec<String>,
     typing: &mut Typing,
     changes: &mut Vec<(String, retention::Change)>,
@@ -2816,7 +2817,7 @@ enum Command {
     Search(String),
     Imagine(String),
     FactCheck {
-        quote: signal::Quote,
+        quote: channel::Quote,
     },
     FactCheckUsage,
     Models,
@@ -2853,7 +2854,7 @@ fn is_fact_check_phrase(s: &str) -> bool {
 }
 
 /// Extract a command from a message that mentions the bot.
-fn extract_command(text: &str, quote: &Option<signal::Quote>) -> Command {
+fn extract_command(text: &str, quote: &Option<channel::Quote>) -> Command {
     let cleaned: String = text
         .chars()
         .filter(|c| *c != '\u{FFFC}')
@@ -2960,7 +2961,7 @@ struct FactLine {
 }
 
 /// Fact checks use the same unbounded, cycle-safe walk as chat.
-fn build_reply_chain(chat: &str, start_quote: &signal::Quote, archive: &Archive) -> Vec<FactLine> {
+fn build_reply_chain(chat: &str, start_quote: &channel::Quote, archive: &Archive) -> Vec<FactLine> {
     // Signal embeds a second copy even if we can no longer read the source.
     // An explicit quote authorizes only the surviving exact ancestry.
     archive
@@ -3109,11 +3110,11 @@ fn stay_key(chat: &str) -> String {
     format!("stay:{}", chat)
 }
 
-fn find_group<'a>(groups: &'a [signal::Group], msg_group_id: &str) -> Option<&'a signal::Group> {
+fn find_group<'a>(groups: &'a [channel::Group], msg_group_id: &str) -> Option<&'a channel::Group> {
     groups.iter().find(|g| g.id == msg_group_id)
 }
 
-fn fetch_groups_with_retry() -> Vec<signal::Group> {
+fn fetch_groups_with_retry() -> Vec<channel::Group> {
     for attempt in 1..=5 {
         match signal::list_groups() {
             Ok(groups) if !groups.is_empty() => return groups,
@@ -3350,8 +3351,8 @@ fn handle_fact_check(
 mod answer_tests {
     use super::{is_emoji, parse_answer};
 
-    fn msg(ts: i64) -> crate::signal::Message {
-        crate::signal::Message {
+    fn msg(ts: i64) -> crate::channel::Message {
+        crate::channel::Message {
             timestamp: ts,
             ..Default::default()
         }
@@ -3435,18 +3436,18 @@ mod tests {
 
     #[test]
     fn test_with_people_picks_the_tagged_person_or_the_asker() {
-        let msg = |mentions: Vec<signal::Mention>| signal::Message {
+        let msg = |mentions: Vec<channel::Mention>| channel::Message {
             sender: "+10000000001".into(),
             sender_uuid: Some("asker-uuid".into()),
             sender_name: Some("Anna".into()),
             mentions,
             ..Default::default()
         };
-        let tag = |uuid: &str, name: &str| signal::Mention {
+        let tag = |uuid: &str, name: &str| channel::Mention {
             uuid: uuid.into(),
             name: name.into(),
         };
-        let fill = |m: &signal::Message| match with_people(
+        let fill = |m: &channel::Message| match with_people(
             Command::Mimic {
                 subject: (String::new(), String::new()),
                 asker: Vec::new(),
@@ -3501,7 +3502,7 @@ mod tests {
 
     #[test]
     fn test_card_upload_candidates() {
-        let a = |ct: &str, name: Option<&str>| signal::Attachment {
+        let a = |ct: &str, name: Option<&str>| channel::Attachment {
             id: "x".into(),
             content_type: ct.into(),
             filename: name.map(String::from),
@@ -3595,11 +3596,11 @@ mod tests {
     fn test_display_text_names_mentions() {
         let mut msg = make_msg("Bob", "\u{FFFC} what is \u{FFFC} like? ", 1);
         msg.mentions = vec![
-            signal::Mention {
+            channel::Mention {
                 name: "Crawly".into(),
                 uuid: "bot".into(),
             },
-            signal::Mention {
+            channel::Mention {
                 name: "Carol".into(),
                 uuid: "c".into(),
             },
@@ -3612,11 +3613,11 @@ mod tests {
         let mut msg = make_msg("+15550001111", "\u{FFFC} entertain \u{FFFC}", 1);
         msg.sender_name = Some("+15550001111".into());
         msg.mentions = vec![
-            signal::Mention {
+            channel::Mention {
                 name: "+15550002222".into(),
                 uuid: "00000000-0000-0000-0000-000000000001".into(),
             },
-            signal::Mention {
+            channel::Mention {
                 name: "Cat".into(),
                 uuid: "c".into(),
             },
@@ -3657,7 +3658,7 @@ mod tests {
         let mut known = Vec::new();
         let mut msg = make_msg("Bob", "hi", 1);
         msg.sender_uuid = Some("j".into());
-        msg.mentions = vec![signal::Mention {
+        msg.mentions = vec![channel::Mention {
             name: "Crawly".into(),
             uuid: "bot".into(),
         }];
@@ -3677,8 +3678,8 @@ mod tests {
 
     use super::*;
 
-    fn make_msg(sender: &str, text: &str, ts: i64) -> signal::Message {
-        signal::Message {
+    fn make_msg(sender: &str, text: &str, ts: i64) -> channel::Message {
+        channel::Message {
             character: None,
             group_revision: None,
             original: None,
@@ -3707,8 +3708,8 @@ mod tests {
         quote_id: i64,
         quote_author: &str,
         quote_text: &str,
-    ) -> signal::Message {
-        signal::Message {
+    ) -> channel::Message {
+        channel::Message {
             character: None,
             group_revision: None,
             original: None,
@@ -3719,7 +3720,7 @@ mod tests {
             timestamp: ts,
             group_id: Some("group.test".to_string()),
             mentions_bot: false,
-            quote: Some(signal::Quote {
+            quote: Some(channel::Quote {
                 id: quote_id,
                 text: quote_text.to_string(),
                 author: quote_author.to_string(),
@@ -3844,7 +3845,7 @@ mod tests {
 
     #[test]
     fn test_cmd_fact_check_with_reply() {
-        let quote = Some(signal::Quote {
+        let quote = Some(channel::Quote {
             id: 100,
             text: "The earth is flat".to_string(),
             author: "+123".to_string(),
@@ -3866,7 +3867,7 @@ mod tests {
     #[test]
     fn test_cmd_fact_check_only_exact_phrase() {
         // "true" alone should NOT trigger fact-check
-        let quote = Some(signal::Quote {
+        let quote = Some(channel::Quote {
             id: 100,
             text: "Some claim".to_string(),
             author: "+123".to_string(),
@@ -3880,7 +3881,7 @@ mod tests {
 
     #[test]
     fn test_cmd_reply_with_other_command_not_fact_check() {
-        let quote = Some(signal::Quote {
+        let quote = Some(channel::Quote {
             id: 100,
             text: "Some message".to_string(),
             author: "+123".to_string(),
@@ -3898,7 +3899,7 @@ mod tests {
     #[test]
     fn test_unresolvable_quote_cannot_restore_a_body() {
         let archive = Archive::default();
-        let quote = signal::Quote {
+        let quote = channel::Quote {
             id: 0,
             text: "Original claim".to_string(),
             author: "Alice".to_string(),
@@ -3916,7 +3917,7 @@ mod tests {
         archive.add(make_msg("Alice", "First message", 1000));
 
         // Bob replies to Alice. Signal quote = {id: 1000, author: "Alice", text: "First message"}
-        let quote = signal::Quote {
+        let quote = channel::Quote {
             id: 1000,
             text: "First message".to_string(),
             author: "Alice".to_string(),
@@ -3947,7 +3948,7 @@ mod tests {
         ));
 
         // Charlie replies to Bob. Signal quote = {id: 2000, author: "Bob", text: "Reply to Alice"}
-        let quote = signal::Quote {
+        let quote = channel::Quote {
             id: 2000,
             text: "Reply to Alice".to_string(),
             author: "Bob".to_string(),
@@ -3981,7 +3982,7 @@ mod tests {
             ));
         }
 
-        let quote = signal::Quote {
+        let quote = channel::Quote {
             id: 100000,
             text: "Msg 100".to_string(),
             author: "User".to_string(),
@@ -3997,7 +3998,7 @@ mod tests {
         let archive = Archive::default();
 
         // Quote references a message not in archive
-        let quote = signal::Quote {
+        let quote = channel::Quote {
             id: 99999,
             text: "Reply to unknown".to_string(),
             author: "Bob".to_string(),
@@ -4020,7 +4021,7 @@ mod tests {
         archive.add(second);
         let input = archive.graph("group.test").test_digest("group.test");
         assert!(input.contains("Rin: West (p1)") && input.contains("Rin: West (p2)"));
-        let quote = signal::Quote {
+        let quote = channel::Quote {
             id: 2000,
             author: "b".into(),
             text: String::new(),
@@ -4325,7 +4326,7 @@ mod tests {
     #[test]
     fn test_reply_never_reconstructs_a_missing_original_from_embedded_text() {
         let mut msg = make_msg("Adam", "\u{FFFC} odpověz", 5);
-        msg.quote = Some(signal::Quote {
+        msg.quote = Some(channel::Quote {
             id: 1,
             text: "\u{FFFC} porovnej https://auto.bazos.cz/x".into(),
             author: "+15550001111".into(),
@@ -4337,7 +4338,7 @@ mod tests {
     }
 
     impl Archive {
-        fn add(&mut self, msg: signal::Message) {
+        fn add(&mut self, msg: channel::Message) {
             self.insert(&chat_of(&msg), msg);
         }
     }
@@ -4353,7 +4354,7 @@ mod tests {
         archive.add(other);
         for id in [7, 8] {
             let mut msg = make_msg("Bob", "\u{FFFC} what's this?", 9);
-            msg.quote = Some(signal::Quote {
+            msg.quote = Some(channel::Quote {
                 id,
                 text: "forged".into(),
                 author: "x".into(),
@@ -4373,14 +4374,14 @@ mod tests {
         let mut archive = Archive::default();
         archive.add(make_msg("Alice", "links: https://a.cz", 1));
         let mut bot = make_msg("Crawly", "The Saab is the better buy.", 2);
-        bot.quote = Some(signal::Quote {
+        bot.quote = Some(channel::Quote {
             id: 1,
             text: "links".into(),
             author: "Alice".into(),
         });
         archive.add(bot);
         let mut msg = make_msg("Bob", "\u{FFFC} why?", 3);
-        msg.quote = Some(signal::Quote {
+        msg.quote = Some(channel::Quote {
             id: 2,
             text: "The Saab".into(),
             author: "Crawly".into(),
@@ -4393,7 +4394,7 @@ mod tests {
 
     #[test]
     fn test_card_intent_from_file_name_or_words() {
-        let a = |name: &str| signal::Attachment {
+        let a = |name: &str| channel::Attachment {
             id: "x".into(),
             content_type: "image/png".into(),
             filename: Some(name.into()),
@@ -4448,7 +4449,7 @@ mod tests {
 
     #[test]
     fn test_message_without_group_id_is_dm() {
-        let msg = signal::Message {
+        let msg = channel::Message {
             character: None,
             group_revision: None,
             original: None,

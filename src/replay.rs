@@ -1,12 +1,11 @@
 //! Opt-in, synthetic prompt replay. No Signal, credentials, history or tools.
 use crate::{
+    channel::{Mention, Message, Quote},
     conversation::{ChainPages, Pending, GRAPH_RULES},
     graph::Archive,
     http,
     memory::ChatMessage,
-    novelty,
-    signal::{Mention, Message, Quote},
-    tavern,
+    novelty, tavern,
 };
 use serde_json::{json, Value};
 

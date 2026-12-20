@@ -593,9 +593,9 @@ fn read_group(
 mod tests {
     use super::*;
     use crate::{
+        channel::Quote,
         conversation::{ChainPages, Pending},
         retention::Change,
-        signal::Quote,
     };
     const WHO: &str = "00000000-0000-4000-8000-000000000001";
     const OTHER: &str = "00000000-0000-4000-8000-000000000002";

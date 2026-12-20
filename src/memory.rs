@@ -192,7 +192,7 @@ mod compact_tests {
 
     #[test]
     fn interleaved_signal_branches_survive_repeated_lossy_summaries() {
-        use crate::signal::{Message, Quote};
+        use crate::channel::{Message, Quote};
         use crate::{conversation::Pending, graph::Archive};
         let mut archive = Archive::default();
         let mut log = Vec::new();

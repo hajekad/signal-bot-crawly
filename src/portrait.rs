@@ -390,9 +390,9 @@ fn jpeg(clouds: &[Cloud]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::{
+        channel::{Message, Quote},
         graph::{space, Archive, Topology},
         retention::{self, Change},
-        signal::{Message, Quote},
     };
 
     fn from_archive(archive: &Archive) -> Vec<Cloud> {
@@ -475,7 +475,7 @@ mod tests {
                     mentions: if recipient.is_empty() {
                         vec![]
                     } else {
-                        vec![crate::signal::Mention {
+                        vec![crate::channel::Mention {
                             name: recipient.into(),
                             uuid: recipient.into(),
                         }]

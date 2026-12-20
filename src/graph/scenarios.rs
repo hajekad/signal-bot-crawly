@@ -1,7 +1,7 @@
 //! Synthetic Signal sources only. Exercise the same archive, selectors,
 //! compaction and provider serialization used by the event loop.
 use super::*;
-use crate::{scheduler::iso_day_ms, signal::Mention};
+use crate::{channel::Mention, scheduler::iso_day_ms};
 use serde_json::{json, Value};
 
 fn say(t: i64, author: &str, text: &str) -> Message {
@@ -575,7 +575,7 @@ fn delegated_followup_cannot_seed_a_durable_dm_copy_even_on_reaction() {
         &json!({"claims":[claim(2,"self","call excerpt")]}).to_string(),
         &rows,
     );
-    a.react(&crate::signal::Reaction {
+    a.react(&crate::channel::Reaction {
         chat: chat.into(),
         target_timestamp: 2,
         emoji: "+".into(),

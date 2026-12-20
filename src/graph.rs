@@ -1,10 +1,11 @@
 //! Chat-local Signal graph. Only Signal can set quote edges. Salience and
 //! model-derived links are advisory and cannot affect delivery or authorship.
 use crate::{
-    bot_identity, display_text,
+    bot_identity,
+    channel::{Message, Quote},
+    display_text,
     memory::ChatMessage,
     person_name, sender_label,
-    signal::{Message, Quote},
 };
 use std::{
     cmp::Reverse,
@@ -79,8 +80,8 @@ fn belongs(chat: &str, m: &Message) -> bool {
             Some(group) => {
                 group == chat
                     && matches!(
-                        crate::signal::Thread::of(chat),
-                        crate::signal::Thread::Group(_)
+                        crate::channel::Thread::of(chat),
+                        crate::channel::Thread::Group(_)
                     )
             }
             None => crate::signal::dm_owns(chat, identity(m)),
@@ -253,7 +254,7 @@ impl Archive {
             }
         }
     }
-    pub fn group_timers(&mut self, groups: &[crate::signal::Group]) {
+    pub fn group_timers(&mut self, groups: &[crate::channel::Group]) {
         let now = retention::now();
         for group in groups {
             if let Some(ttl) = group.timer {
@@ -407,7 +408,7 @@ impl Archive {
         self.revision += changed.len() as u64;
         changed
     }
-    pub fn react(&mut self, r: &crate::signal::Reaction) {
+    pub fn react(&mut self, r: &crate::channel::Reaction) {
         let Some(g) = self.chats.get_mut(&r.chat) else {
             return;
         };
@@ -415,7 +416,7 @@ impl Archive {
             return;
         };
         let mut m = g.message(id);
-        crate::signal::apply_reaction(&mut m, r);
+        crate::channel::apply_reaction(&mut m, r);
         g.write(id, &m);
         if g.knowledge.claims.contains_key(&id) {
             g.checkpoint_claims(id);

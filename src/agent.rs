@@ -8,7 +8,7 @@
 
 use crate::mcp;
 use crate::memory::ChatMessage;
-use crate::{audio, http, signal, webui};
+use crate::{audio, channel, http, signal, webui};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -246,7 +246,7 @@ thread_local! {
 }
 
 pub fn with_assignment<T>(
-    msg: &signal::Message,
+    msg: &channel::Message,
     card_id: Option<String>,
     f: impl FnOnce() -> T,
 ) -> T {
@@ -265,7 +265,7 @@ pub fn set_requester(id: &str, name: &str) {
 
 /// Whether a chat id is a DM (a number or a UUID) rather than a group.
 fn is_dm_chat(chat: &str) -> bool {
-    matches!(signal::Thread::of(chat), signal::Thread::Dm(_))
+    matches!(channel::Thread::of(chat), channel::Thread::Dm(_))
 }
 
 /// The schedule_call tool: who, when, why.
@@ -309,7 +309,7 @@ fn schedule_call_before(chat: &str, args: &Value, deadline: i64) -> String {
         let Some((mut m, card_id)) = ASSIGNMENT.with(|s| {
             s.borrow()
                 .as_ref()
-                .map(|p| p.read::<(signal::Message, Option<String>)>())
+                .map(|p| p.read::<(channel::Message, Option<String>)>())
         }) else {
             return "No current tagged request.".into();
         };
@@ -1521,7 +1521,7 @@ pub fn view_sent_image(
 
 /// Sample locally; no raw video, soundtrack, filename or reusable image is
 /// given to tools. The same source lifetime guards every vision attempt.
-pub fn view_sent_video(chat: &str, file: &signal::Attachment, deadline: i64) -> String {
+pub fn view_sent_video(chat: &str, file: &channel::Attachment, deadline: i64) -> String {
     let unavailable = "[Sent a video. Visual details unavailable.]";
     let job = Job::new(chat, deadline);
     let s = settings();
@@ -2407,12 +2407,12 @@ mod tests {
         let group = "c2VsZi1jYWxs";
         let id = "c349d799-84e8-422a-81cd-156c95df93e2";
         let other = "526abf0d-e8bf-441f-8aa1-274cd30f2ec6";
-        let mut m = signal::Message {
+        let mut m = channel::Message {
             sender_uuid: Some(id.into()),
             group_id: Some(group.into()),
             text: "tak zkus zavolat mne".into(),
             group_revision: Some(1),
-            original: Some(signal::Original {
+            original: Some(channel::Original {
                 bytes: "tak zkus zavolat mne".len(),
                 named: false,
                 images: 0,
@@ -2423,7 +2423,7 @@ mod tests {
             timestamp: 123,
             ..Default::default()
         };
-        let schedule = |msg: &signal::Message, who: &str| {
+        let schedule = |msg: &channel::Message, who: &str| {
             with_assignment(msg, None, || {
                 schedule_call(group, &json!({"who":who,"purpose":"old assignment"}))
             })
@@ -2441,7 +2441,7 @@ mod tests {
         assert_eq!(call.purpose, m.text);
         assert_eq!(call.assignment.as_ref().unwrap().source, 123);
         crate::call::cancel(group, None);
-        m.mentions.push(signal::Mention {
+        m.mentions.push(channel::Mention {
             uuid: other.into(),
             name: "Another".into(),
         });
@@ -2458,13 +2458,13 @@ mod tests {
         let recipient = "ffbe4231-e8e7-4e42-9cab-c8aa646c0fc3";
         crate::call::note_people(group, &[("Petr".to_string(), recipient.to_string())]);
         set_requester("uuid-adam", "Adam");
-        let request = signal::Message {
+        let request = channel::Message {
             group_id: Some(group.into()),
             mentions_bot: true,
             sender_uuid: Some("uuid-adam".into()),
             text: "Call \u{fffc} about the button".into(),
             sender_name: Some("Adam".into()),
-            original: Some(signal::Original {
+            original: Some(channel::Original {
                 bytes: "Call \u{fffc} about the button".len(),
                 named: true,
                 images: 0,
@@ -2473,7 +2473,7 @@ mod tests {
             }),
             reactions: vec![("other".into(), Some("Private".into()), "👍".into())],
             group_revision: Some(12),
-            mentions: vec![signal::Mention {
+            mentions: vec![channel::Mention {
                 name: "Petr".into(),
                 uuid: recipient.into(),
             }],

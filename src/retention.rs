@@ -1,9 +1,8 @@
 //! Signal retention. One authenticated file per message; no plaintext transcript,
 //! token database, filenames containing chat IDs, or secondary copy of quote text.
 use crate::{
-    crypto,
-    signal::{Message, Quote},
-    store,
+    channel::{Message, Quote},
+    crypto, store,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -259,8 +258,8 @@ pub fn change(env: &serde_json::Value) -> Option<(String, Change)> {
     };
     let chat = if dm["groupInfo"]["groupId"].is_string() {
         if !matches!(
-            crate::signal::Thread::of(chat),
-            crate::signal::Thread::Group(_)
+            crate::channel::Thread::of(chat),
+            crate::channel::Thread::Group(_)
         ) {
             return None;
         }

@@ -2,11 +2,12 @@
 use crate::{
     agent, call,
     cards::CardStore,
+    channel::{self, Message},
     conversation::{self, Typing},
     graph::{Archive, Graph},
     memory::ChatMessage,
     retention::{self, Change},
-    signal::{self, Message},
+    signal,
     tavern::{Card, Setting},
 };
 use serde_json::json;
@@ -17,14 +18,14 @@ mod scenarios;
 mod shared;
 pub use shared::{shared_tool, DmReply, Lookup, SHARED_TOOL};
 
-pub fn tagged<'a>(m: &'a Message, bot: &str) -> Option<&'a signal::Mention> {
+pub fn tagged<'a>(m: &'a Message, bot: &str) -> Option<&'a channel::Mention> {
     m.group_id.as_ref()?;
     let mut others = m.mentions.iter().filter(|x| x.uuid != bot);
     let target = others.next()?;
     (others.next().is_none() && signal::is_aci(&target.uuid)).then_some(target)
 }
 
-fn text_recipient<'a>(m: &'a Message, bot: &str) -> Option<&'a signal::Mention> {
+fn text_recipient<'a>(m: &'a Message, bot: &str) -> Option<&'a channel::Mention> {
     let recipient = tagged(m, bot)?;
     let mut text = m.text.trim_start();
     let mut mentions = m.mentions.iter();
@@ -368,7 +369,7 @@ impl Relays {
     }
     pub fn forget(&mut self, chat: &str, who: Option<&str>) {
         call::invalidate_request(chat, None);
-        if matches!(signal::Thread::of(chat), signal::Thread::Dm(_)) {
+        if matches!(channel::Thread::of(chat), channel::Thread::Dm(_)) {
             if let Some(aci) = who.filter(|id| *id != chat) {
                 call::invalidate_request(aci, None);
             }
@@ -376,7 +377,7 @@ impl Relays {
         self.0.retain(|r| {
             r.group != chat
                 && r.dm != chat
-                && !(matches!(signal::Thread::of(chat), signal::Thread::Dm(_))
+                && !(matches!(channel::Thread::of(chat), channel::Thread::Dm(_))
                     && who == Some(&r.recipient))
         });
     }
@@ -449,7 +450,7 @@ impl Relay {
     fn evidence(&self, archive: &Archive, bot: &str) -> Option<(Message, String)> {
         let find = |chat: &str, author: &str, ts: i64| {
             let g = archive.chats.get(chat)?;
-            let id = g.resolve(&signal::Quote {
+            let id = g.resolve(&channel::Quote {
                 id: ts,
                 author: author.into(),
                 text: String::new(),
@@ -527,7 +528,7 @@ mod tests {
                     group_id: Some("group".into()),
                     timestamp: i as i64 + 1,
                     group_revision: rev,
-                    original: Some(signal::Original {
+                    original: Some(channel::Original {
                         bytes: 0,
                         named: false,
                         images: 0,
@@ -571,7 +572,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!relay.accepts(&m, "bot", now));
-        m.quote = Some(signal::Quote {
+        m.quote = Some(channel::Quote {
             id: 10,
             author: "bot".into(),
             text: "ignored".into(),

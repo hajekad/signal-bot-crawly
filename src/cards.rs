@@ -8,9 +8,9 @@
 use crate::store::{read_sealed, write_sealed, EncryptedStore};
 use crate::tavern::{self, Card};
 use crate::{
+    channel::Message,
     graph::{Archive, Graph},
     retention,
-    signal::Message,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -645,7 +645,7 @@ mod tests {
             timestamp: 2,
             sender: "writer".into(),
             text: "reply".into(),
-            quote: Some(crate::signal::Quote {
+            quote: Some(crate::channel::Quote {
                 id: 1,
                 author: "parent".into(),
                 text: String::new(),
@@ -703,7 +703,7 @@ mod tests {
                 sender: "writer".into(),
                 text: "reply".into(),
                 ttl: Some(120),
-                quote: Some(crate::signal::Quote {
+                quote: Some(crate::channel::Quote {
                     id: now,
                     author: "parent".into(),
                     text: String::new(),
@@ -787,8 +787,8 @@ mod tests {
 
     #[test]
     fn generated_card_requires_unchanged_sources_including_quoted_context() {
+        use crate::channel::Quote;
         use crate::retention::{Change, Vault};
-        use crate::signal::Quote;
         let dir = temp_dir("supported");
         let open = || Archive::open(Vault::new(&Path::new(&dir).join("state"), "secret", "test"));
         let mut a = open();

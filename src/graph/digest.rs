@@ -212,7 +212,10 @@ impl Archive {
         task: &TaskPrompt<'_>,
         until: i64,
     ) {
-        if !matches!(signal::Thread::of(group), signal::Thread::Group(_)) {
+        if !matches!(
+            crate::channel::Thread::of(group),
+            crate::channel::Thread::Group(_)
+        ) {
             return;
         }
         let g = self.graph(group);
@@ -268,8 +271,8 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::{Message, Quote};
     use crate::retention::{Change, Vault};
-    use crate::signal::{Message, Quote};
 
     fn source(ts: i64, text: &str, parent: i64) -> Message {
         Message {
