@@ -273,7 +273,7 @@ pub fn change(env: &serde_json::Value) -> Option<(String, Change)> {
         if !dm["groupInfo"].is_null() || !crate::signal::is_aci(aci.unwrap_or(chat)) {
             return None;
         }
-        crate::signal::dm_chat(chat, aci)
+        crate::channel::active().dm_chat(chat, aci)
     };
     Some((chat, change))
 }

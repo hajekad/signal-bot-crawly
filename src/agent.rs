@@ -74,7 +74,7 @@ pub fn note_dm_sender(chat: &str, sender: &str, uuid: Option<&str>) {
 fn is_admin_chat(s: &Settings, to: &str) -> bool {
     s.admins
         .iter()
-        .any(|a| a == "*" || a.eq_ignore_ascii_case(signal::recipient(to)))
+        .any(|a| a == "*" || a.eq_ignore_ascii_case(crate::channel::active().recipient(to)))
         || LEARNED_ADMINS
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -143,7 +143,7 @@ impl Job {
         &self.chat
     }
     pub fn valid(&self) -> bool {
-        self.live() && !signal::pending_withdrawal(&[&self.chat]) && self.live()
+        self.live() && !crate::channel::active().pending_withdrawal(&[&self.chat]) && self.live()
     }
 }
 
@@ -516,7 +516,8 @@ fn resolve_who(chat: &str, who: &str) -> Result<crate::call::Target, String> {
         if is_dm_chat(chat) {
             return Err("this is a direct chat, not a group; ask in the group.".to_string());
         }
-        let name = signal::list_groups()
+        let name = crate::channel::active()
+            .list_groups()
             .ok()
             .and_then(|g| g.into_iter().find(|g| g.id == chat).map(|g| g.name))
             .unwrap_or_else(|| "the group".to_string());
@@ -598,7 +599,7 @@ pub fn send_song(job: &Job, caption: &str, title: &str, song: Vec<u8>) -> Result
     let title = title.trim();
     let name = format!("{}.{}", if title.is_empty() { "song" } else { title }, ext);
     let result = send_with_retries(job, || {
-        signal::send_files(job, caption, &[(name.clone(), mime, bytes.clone())])
+        crate::channel::active().send_files(job, caption, &[(name.clone(), mime, bytes.clone())])
     });
     match &result {
         Ok(()) => println!("Song sent"),
@@ -609,7 +610,9 @@ pub fn send_song(job: &Job, caption: &str, title: &str, song: Vec<u8>) -> Result
 
 /// An image sent to `chat` unchanged, after retries.
 pub fn send_image(job: &Job, caption: &str, png: &[u8]) -> Result<(), String> {
-    send_with_retries(job, || signal::send_image(job, caption, png))
+    send_with_retries(job, || {
+        crate::channel::active().send_image(job, caption, png)
+    })
 }
 
 fn remember_image(job: &Job, png: &[u8], request: &str) {
@@ -1099,7 +1102,7 @@ fn execute(name: &str, arguments: &str, job: &Job) -> String {
     if !matches!(route, Route::ScheduleCall | Route::CancelCall) {
         println!("Tool call: {}", name);
     }
-    signal::typing(to, false);
+    crate::channel::active().typing(to, false);
     if !job.valid() {
         return "Context expired.".into();
     }
@@ -1246,7 +1249,9 @@ fn execute(name: &str, arguments: &str, job: &Job) -> String {
                 let delivery = if images.is_empty() {
                     String::new()
                 } else {
-                    match send_with_retries(job, || signal::send_images(job, "", &images)) {
+                    match send_with_retries(job, || {
+                        crate::channel::active().send_images(job, "", &images)
+                    }) {
                         Ok(()) => format!(
                             "\n\n[{} image(s) from the tool were sent to the chat.]",
                             images.len()
@@ -1332,10 +1337,10 @@ fn song_to_chat(job: &Job, args: &Value, image: Option<&[u8]>, model: &str) {
             Ok(()) => format!("(You sent {} you made to the chat.)", named),
             Err(_) if !job.valid() => return,
             Err(_) => {
-                let _ = signal::send_message_when(
+                let _ = crate::channel::active().send_message_when(
                     chat,
                     "The song is made, but Signal didn't accept the file, so it isn't here.",
-                    || job.live(),
+                    &|| job.live(),
                 );
                 format!(
                     "({} was made, but sending the file failed: it is not in the chat.)",
@@ -1345,7 +1350,11 @@ fn song_to_chat(job: &Job, args: &Value, image: Option<&[u8]>, model: &str) {
         },
         Err(_) => {
             eprintln!("Song generation failed");
-            let _ = signal::send_message_when(chat, "I couldn't make the song.", || job.live());
+            let _ = crate::channel::active().send_message_when(
+                chat,
+                "I couldn't make the song.",
+                &|| job.live(),
+            );
             format!("(Making {} failed: it is not in the chat.)", named)
         }
     };
@@ -1533,7 +1542,8 @@ pub fn view_sent_video(chat: &str, file: &channel::Attachment, deadline: i64) ->
     {
         return unavailable.into();
     }
-    let sheet = signal::download_attachment(&file.id, chat)
+    let sheet = crate::channel::active()
+        .download_attachment(&file.id, chat)
         .ok()
         .filter(|b| b.len() as u64 <= LIMIT && job.valid())
         .and_then(|b| audio::video_preview(&b));
@@ -1824,13 +1834,17 @@ fn view_profile(s: &Settings, job: &Job, args: &Value) -> String {
     // The picture first: fetching it refreshes a stale profile
     let (whose, picture, details) = match resolve_who(chat, args["who"].as_str().unwrap_or("me")) {
         Ok(Target::Person { id, name }) => {
-            let person = signal::recipient(&id);
-            let picture = signal::avatar(Some(person), None);
-            (name, picture, signal::profile_details(person))
+            let person = crate::channel::active().recipient(&id);
+            let picture = crate::channel::active().avatar(Some(person), None);
+            (
+                name,
+                picture,
+                crate::channel::active().profile_details(person),
+            )
         }
         Ok(Target::Group { id, name }) => {
-            let picture = signal::avatar(None, Some(&id));
-            (name, picture, signal::group_details(&id))
+            let picture = crate::channel::active().avatar(None, Some(&id));
+            (name, picture, crate::channel::active().group_details(&id))
         }
         Err(e) => return e,
     };
@@ -1885,7 +1899,7 @@ fn set_profile_picture(job: &Job, source: &Job, png: &[u8]) -> String {
         "data:{mime};filename=avatar.{ext};base64,{}",
         BASE64_STANDARD.encode(png)
     );
-    match signal::set_avatar(job, source, &data) {
+    match crate::channel::active().set_avatar(job, source, &data) {
         Ok(()) => {
             println!("Profile picture changed");
             "Done: that image is now your Signal profile picture.".to_string()
@@ -2270,7 +2284,7 @@ pub fn complete_with(
     let mut call_scheduled = false;
     let mut rejected_call = None;
     for round in 0..=MAX_ROUNDS {
-        if (!streaming && signal::pending_withdrawal(&[to]))
+        if (!streaming && crate::channel::active().pending_withdrawal(&[to]))
             || crate::retention::now() >= hooks.deadline
         {
             return Err("Chat context expired".into());
@@ -2301,7 +2315,10 @@ pub fn complete_with(
                 Some(tools.as_slice()),
                 offer,
                 Some(&session),
-                || !signal::pending_withdrawal(&[to]) && crate::retention::now() < hooks.deadline,
+                || {
+                    !crate::channel::active().pending_withdrawal(&[to])
+                        && crate::retention::now() < hooks.deadline
+                },
             )?,
         };
         let calls = message["tool_calls"]
@@ -2349,7 +2366,9 @@ pub fn complete_with(
                           "tool_calls": calls}),
         );
         for call in &calls {
-            if signal::pending_withdrawal(&[to]) || crate::retention::now() >= hooks.deadline {
+            if crate::channel::active().pending_withdrawal(&[to])
+                || crate::retention::now() >= hooks.deadline
+            {
                 return Err("Chat context expired".into());
             }
             let name = call["function"]["name"].as_str().unwrap_or("");

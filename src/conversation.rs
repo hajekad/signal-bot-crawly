@@ -592,7 +592,9 @@ impl Typing {
             {
                 id.to_owned()
             }
-            None if crate::signal::is_aci(who) => crate::signal::dm_chat(sender, Some(who)),
+            None if crate::signal::is_aci(who) => {
+                crate::channel::active().dm_chat(sender, Some(who))
+            }
             _ => return,
         };
         let key = (chat, who.into());

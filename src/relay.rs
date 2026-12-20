@@ -211,11 +211,17 @@ impl Relay {
     }
     fn authorized(&self) -> bool {
         self.deadline > retention::now()
-            && signal::membership(&self.group, &self.recipient)
+            && crate::channel::active()
+                .membership(&self.group, &self.recipient)
                 .is_some_and(|w| w.0 == self.joined && w.1 >= self.revision)
-            && signal::membership(&self.group, &self.requester)
+            && crate::channel::active()
+                .membership(&self.group, &self.requester)
                 .is_some_and(|w| w.0 == self.requester_joined && w.1 >= self.revision)
-            && !signal::pending_withdrawal(&[&self.group, &self.dm, &self.recipient])
+            && !crate::channel::active().pending_withdrawal(&[
+                &self.group,
+                &self.dm,
+                &self.recipient,
+            ])
             && self.deadline > retention::now()
     }
 }
@@ -251,7 +257,7 @@ impl Relays {
             .as_deref()
             .is_some_and(crate::cards::generated)
         {
-            let _=signal::send_message(group,"This persona was learned from group history. Choose a supplied card or plain mode for a private assignment.");
+            let _=crate::channel::active().send_message(group,"This persona was learned from group history. Choose a supplied card or plain mode for a private assignment.");
             return true;
         }
         let mut send = || {
@@ -270,7 +276,7 @@ impl Relays {
             }
             let revision = m.group_revision?;
             let window = |who: &str| {
-                let (start, end) = signal::membership(group, who)?;
+                let (start, end) = crate::channel::active().membership(group, who)?;
                 (start..=end).contains(&revision).then_some(start)
             };
             let joined = window(&to.uuid)?;
@@ -307,7 +313,7 @@ impl Relays {
                 return None;
             }
             let sent = signal::isolated_dm(&to.uuid, &text, Some(group), retention::deadline(m))?;
-            let dm = signal::dm_chat(&to.uuid, None);
+            let dm = crate::channel::active().dm_chat(&to.uuid, None);
             let outgoing = Message {
                 sender: bot.into(),
                 sender_uuid: Some(bot.into()),
@@ -343,7 +349,7 @@ impl Relays {
             Some(())
         };
         if send().is_none() {
-            let _=signal::send_message(group,"I couldn't send that. Use text @person: message with one Signal tag for a current member.");
+            let _=crate::channel::active().send_message(group,"I couldn't send that. Use text @person: message with one Signal tag for a current member.");
         }
         true
     }
@@ -430,13 +436,13 @@ impl Relays {
                     .as_ref()
                     .is_none_or(|id| cards.selected_card(&r.group, id).is_some())
             {
-                let _ = signal::send_report(
+                let _ = crate::channel::active().send_report(
                     &r.group,
                     &result,
                     &source,
                     card.as_ref().map(Card::display_name),
                     &r.dm,
-                    || r.deadline > retention::now(),
+                    &|| r.deadline > retention::now(),
                 );
             }
             false

@@ -220,7 +220,9 @@ impl Archive {
         }
         let g = self.graph(group);
         let deadline = until.min(g.deadline());
-        let valid = || retention::now() < deadline && !signal::pending_withdrawal(&[group]);
+        let valid = || {
+            retention::now() < deadline && !crate::channel::active().pending_withdrawal(&[group])
+        };
         let ids = g.digest_ids(group, &period);
         if ids.is_empty() {
             if matches!(period, Period::Manual) {

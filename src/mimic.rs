@@ -73,7 +73,7 @@ fn clip(text: &str, max: usize) -> String {
 
 fn label(name: Option<&str>) -> String {
     let name = crate::person_name(name);
-    crate::signal::redact_ids(&crate::webui::redact_phone_numbers(name))
+    crate::channel::active().redact_ids(&crate::webui::redact_phone_numbers(name))
 }
 
 /// How many of `said` carry text.

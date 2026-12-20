@@ -1453,6 +1453,178 @@ pub fn account_uuid(phone: &str) -> Option<String> {
         .find_map(|s| first_str(s, &["uuid"]))
 }
 
+/// Signal as a `Channel`, over the signal-cli daemon this module talks to.
+pub struct Signal;
+pub static SIGNAL: Signal = Signal;
+
+impl crate::channel::Channel for Signal {
+    fn name(&self) -> &'static str {
+        "signal"
+    }
+    fn capabilities(&self) -> crate::channel::Capabilities {
+        crate::channel::Capabilities {
+            reactions: true,
+            presence: true,
+            voice_notes: true,
+            stickers: true,
+            timers: true,
+            membership_history: true,
+            calls: true,
+        }
+    }
+    fn own_id(&self, account: &str) -> Option<String> {
+        account_uuid(account)
+    }
+    fn recipient<'a>(&self, chat: &'a str) -> &'a str {
+        recipient(chat)
+    }
+    fn dm_chat(&self, sender: &str, account: Option<&str>) -> String {
+        dm_chat(sender, account)
+    }
+    fn dm_owns(&self, chat: &str, author: &str) -> bool {
+        dm_owns(chat, author)
+    }
+    fn list_groups(&self) -> Result<Vec<Group>, String> {
+        list_groups()
+    }
+    fn membership(&self, group: &str, who: &str) -> Option<(u32, u32)> {
+        membership(group, who)
+    }
+    fn contact_names(&self) -> std::collections::HashMap<String, String> {
+        contact_names()
+    }
+    fn profile_details(&self, person: &str) -> Vec<(&'static str, String)> {
+        profile_details(person)
+    }
+    fn own_profile_name(&self, me: &str) -> Option<String> {
+        own_profile_name(me)
+    }
+    fn group_details(&self, group: &str) -> Vec<(&'static str, String)> {
+        group_details(group)
+    }
+    fn send_message(&self, to: &str, markdown: &str) -> Result<(), String> {
+        send_message(to, markdown)
+    }
+    fn send_message_when(
+        &self,
+        to: &str,
+        markdown: &str,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        send_message_when(to, markdown, live)
+    }
+    fn send_message_tagging(
+        &self,
+        to: &str,
+        markdown: &str,
+        people: &[(String, String)],
+        until: i64,
+    ) -> Result<(), String> {
+        send_message_tagging(to, markdown, people, until)
+    }
+    fn send_draft(
+        &self,
+        to: &str,
+        markdown: &str,
+        people: &[(String, String)],
+        reply_to: Option<&Message>,
+        until: i64,
+    ) -> Result<(), String> {
+        send_draft(to, markdown, people, reply_to, until)
+    }
+    fn send_report(
+        &self,
+        group: &str,
+        text: &str,
+        source: &Message,
+        character: Option<&str>,
+        recipient: &str,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        send_report(group, text, source, character, recipient, live)
+    }
+    fn send_image(&self, job: &crate::agent::Job, caption: &str, png: &[u8]) -> Result<(), String> {
+        send_image(job, caption, png)
+    }
+    fn send_images(
+        &self,
+        job: &crate::agent::Job,
+        caption: &str,
+        images: &[(String, Vec<u8>)],
+    ) -> Result<(), String> {
+        send_images(job, caption, images)
+    }
+    fn send_files(
+        &self,
+        job: &crate::agent::Job,
+        caption: &str,
+        files: &[(String, &str, Vec<u8>)],
+    ) -> Result<(), String> {
+        send_files(job, caption, files)
+    }
+    fn send_voice_note(
+        &self,
+        to: &str,
+        aac: &[u8],
+        spoken: &str,
+        reply_to: Option<&Message>,
+        until: i64,
+        draft: bool,
+    ) -> Result<(), String> {
+        send_voice_note(to, aac, spoken, reply_to, until, draft)
+    }
+    fn send_reaction(
+        &self,
+        to: &str,
+        emoji: &str,
+        target: &Message,
+        until: i64,
+    ) -> Result<(), String> {
+        send_reaction(to, emoji, target, until)
+    }
+    fn typing(&self, to: &str, stop: bool) {
+        typing(to, stop)
+    }
+    fn read_receipt(&self, sender: &str, timestamp: i64) {
+        read_receipt(sender, timestamp)
+    }
+    fn set_avatar(
+        &self,
+        job: &crate::agent::Job,
+        source: &crate::agent::Job,
+        data: &str,
+    ) -> Result<(), String> {
+        set_avatar(job, source, data)
+    }
+    fn download_attachment(&self, id: &str, from: &str) -> Result<Vec<u8>, String> {
+        download_attachment(id, from)
+    }
+    fn delete_attachment(&self, dir: &str, id: &str) {
+        delete_attachment(dir, id)
+    }
+    fn purge_attachments(&self, dir: &str, max_age: Duration) -> usize {
+        purge_attachments(dir, max_age)
+    }
+    fn sticker(&self, pack: &str, id: i64) -> Result<Vec<u8>, String> {
+        sticker(pack, id)
+    }
+    fn avatar(&self, person: Option<&str>, group: Option<&str>) -> Result<Vec<u8>, String> {
+        avatar(person, group)
+    }
+    fn pending_withdrawal(&self, chats: &[&str]) -> bool {
+        pending_withdrawal(chats)
+    }
+    fn applied_withdrawals(&self) {
+        applied_withdrawals()
+    }
+    fn take_sent(&self) -> Vec<(String, Message)> {
+        take_sent().collect()
+    }
+    fn redact_ids(&self, text: &str) -> String {
+        redact_ids(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

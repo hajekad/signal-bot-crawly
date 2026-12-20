@@ -112,7 +112,9 @@ pub fn compact(
     let Some(split) = compact_split(messages) else {
         return;
     };
-    if crate::signal::pending_withdrawal(&[chat]) || graph.deadline() <= crate::retention::now() {
+    if crate::channel::active().pending_withdrawal(&[chat])
+        || graph.deadline() <= crate::retention::now()
+    {
         return;
     }
     let transcript = graph.compaction_input(&messages[..split]);
@@ -124,7 +126,9 @@ pub fn compact(
         ChatMessage::new("user", &transcript),
     ];
     let raw = crate::agent::complete_plain(model, &prompt, Some(0.2)).unwrap_or_default();
-    if !crate::signal::pending_withdrawal(&[chat]) && graph.deadline() > crate::retention::now() {
+    if !crate::channel::active().pending_withdrawal(&[chat])
+        && graph.deadline() > crate::retention::now()
+    {
         let notes = graph.absorb(&raw, &messages[..split]);
         apply_summary(messages, split, notes);
     }

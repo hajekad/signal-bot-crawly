@@ -222,7 +222,9 @@ impl CardStore {
         ids.sort_unstable();
         ids.dedup();
         let support = Support::read(graph, ids).ok_or("Source no longer available.")?;
-        if retention::now() >= graph.deadline() || crate::signal::pending_withdrawal(&[chat]) {
+        if retention::now() >= graph.deadline()
+            || crate::channel::active().pending_withdrawal(&[chat])
+        {
             return Err("The conversation changed while I was making the card.".into());
         }
         self.store(chat, bytes, Some(support))

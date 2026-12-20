@@ -247,3 +247,314 @@ impl Message {
         Some(())
     }
 }
+
+/// What a service can do. Features that need a missing ability stay off for its chats.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Capabilities {
+    /// Emoji reactions, sent and received
+    pub reactions: bool,
+    /// Typing indicators and read receipts
+    pub presence: bool,
+    /// Voice messages, sent and received
+    pub voice_notes: bool,
+    pub stickers: bool,
+    /// Disappearing-message timers that saved history must follow
+    pub timers: bool,
+    /// Proof of when someone was in a group: the relay and cross-chat mimic need it
+    pub membership_history: bool,
+    /// Voice and video calls
+    pub calls: bool,
+}
+
+/// One messaging service. Chat ids are the service's own; message identity is a millisecond
+/// timestamp plus the author, which each service maps its message ids onto.
+pub trait Channel: Send + Sync {
+    /// Short name for logs and prefixed ids ("signal", "tg", ...)
+    fn name(&self) -> &'static str;
+    fn capabilities(&self) -> Capabilities;
+
+    // ── Chats and people ──
+    /// The bot's own id on this service, when the service can tell it
+    fn own_id(&self, account: &str) -> Option<String>;
+    /// Who a DM chat goes to (the chat id itself on most services)
+    fn recipient<'a>(&self, chat: &'a str) -> &'a str {
+        chat
+    }
+    /// The chat id a DM from this sender is kept under
+    fn dm_chat(&self, sender: &str, account: Option<&str>) -> String {
+        account.unwrap_or(sender).to_string()
+    }
+    /// Whether `author` is the other person of DM `chat`
+    fn dm_owns(&self, chat: &str, author: &str) -> bool {
+        chat == author
+    }
+    fn list_groups(&self) -> Result<Vec<Group>, String>;
+    /// Membership revisions `(joined, now)` of `who` in `group`, when the service proves them
+    fn membership(&self, _group: &str, _who: &str) -> Option<(u32, u32)> {
+        None
+    }
+    /// Profile names by person id, from the service's profiles only (no address books)
+    fn contact_names(&self) -> std::collections::HashMap<String, String> {
+        Default::default()
+    }
+    fn profile_details(&self, _person: &str) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    fn own_profile_name(&self, _me: &str) -> Option<String> {
+        None
+    }
+    fn group_details(&self, _group: &str) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+
+    // ── Sending ──
+    fn send_message(&self, to: &str, markdown: &str) -> Result<(), String>;
+    /// Sent only while `live` holds when the send happens
+    fn send_message_when(
+        &self,
+        to: &str,
+        markdown: &str,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), String>;
+    /// Sent with `people` (name, id) turned into real mentions
+    fn send_message_tagging(
+        &self,
+        to: &str,
+        markdown: &str,
+        people: &[(String, String)],
+        until: i64,
+    ) -> Result<(), String>;
+    fn send_draft(
+        &self,
+        to: &str,
+        markdown: &str,
+        people: &[(String, String)],
+        reply_to: Option<&Message>,
+        until: i64,
+    ) -> Result<(), String>;
+    #[allow(clippy::too_many_arguments)]
+    fn send_report(
+        &self,
+        group: &str,
+        text: &str,
+        source: &Message,
+        character: Option<&str>,
+        recipient: &str,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), String>;
+    fn send_image(&self, job: &crate::agent::Job, caption: &str, png: &[u8]) -> Result<(), String>;
+    fn send_images(
+        &self,
+        job: &crate::agent::Job,
+        caption: &str,
+        images: &[(String, Vec<u8>)],
+    ) -> Result<(), String>;
+    fn send_files(
+        &self,
+        job: &crate::agent::Job,
+        caption: &str,
+        files: &[(String, &str, Vec<u8>)],
+    ) -> Result<(), String>;
+    fn send_voice_note(
+        &self,
+        to: &str,
+        aac: &[u8],
+        spoken: &str,
+        reply_to: Option<&Message>,
+        until: i64,
+        draft: bool,
+    ) -> Result<(), String>;
+    fn send_reaction(
+        &self,
+        to: &str,
+        emoji: &str,
+        target: &Message,
+        until: i64,
+    ) -> Result<(), String>;
+    fn typing(&self, _to: &str, _stop: bool) {}
+    fn read_receipt(&self, _sender: &str, _timestamp: i64) {}
+    fn set_avatar(
+        &self,
+        job: &crate::agent::Job,
+        source: &crate::agent::Job,
+        data: &str,
+    ) -> Result<(), String>;
+
+    // ── Media ──
+    fn download_attachment(&self, id: &str, from: &str) -> Result<Vec<u8>, String>;
+    /// Forget a received file wherever the service keeps it
+    fn delete_attachment(&self, _dir: &str, _id: &str) {}
+    /// Delete received files older than `max_age`; how many were removed
+    fn purge_attachments(&self, _dir: &str, _max_age: std::time::Duration) -> usize {
+        0
+    }
+    fn sticker(&self, _pack: &str, _id: i64) -> Result<Vec<u8>, String> {
+        Err("stickers aren't supported here".to_string())
+    }
+    fn avatar(&self, _person: Option<&str>, _group: Option<&str>) -> Result<Vec<u8>, String> {
+        Err("profile pictures aren't supported here".to_string())
+    }
+
+    // ── Delivery state ──
+    /// A deletion for one of `chats` arrived but isn't applied yet: hold sends until it is
+    fn pending_withdrawal(&self, _chats: &[&str]) -> bool {
+        false
+    }
+    fn applied_withdrawals(&self) {}
+    /// Messages the account sent from another device, to add to the archive
+    fn take_sent(&self) -> Vec<(String, Message)> {
+        Vec::new()
+    }
+    /// `text` with the service's ids replaced, safe for logs
+    fn redact_ids(&self, text: &str) -> String {
+        text.to_string()
+    }
+}
+
+static ACTIVE: std::sync::OnceLock<Box<dyn Channel>> = std::sync::OnceLock::new();
+
+/// Pick the service this process runs on, once, at startup.
+pub fn install(channel: Box<dyn Channel>) {
+    if ACTIVE.set(channel).is_err() {
+        eprintln!("A channel is already installed");
+    }
+}
+
+/// The service this process runs on: Signal unless another was installed.
+pub fn active() -> &'static dyn Channel {
+    ACTIVE
+        .get()
+        .map(|c| c.as_ref())
+        .unwrap_or(&crate::signal::SIGNAL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The least a service must implement: everything optional keeps its default.
+    struct Minimal;
+    impl Channel for Minimal {
+        fn name(&self) -> &'static str {
+            "minimal"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn own_id(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn list_groups(&self) -> Result<Vec<Group>, String> {
+            Ok(Vec::new())
+        }
+        fn send_message(&self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_message_when(
+            &self,
+            _: &str,
+            _: &str,
+            live: &dyn Fn() -> bool,
+        ) -> Result<(), String> {
+            live().then_some(()).ok_or_else(|| "stale".to_string())
+        }
+        fn send_message_tagging(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[(String, String)],
+            _: i64,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_draft(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[(String, String)],
+            _: Option<&Message>,
+            _: i64,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_report(
+            &self,
+            _: &str,
+            _: &str,
+            _: &Message,
+            _: Option<&str>,
+            _: &str,
+            _: &dyn Fn() -> bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_image(&self, _: &crate::agent::Job, _: &str, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_images(
+            &self,
+            _: &crate::agent::Job,
+            _: &str,
+            _: &[(String, Vec<u8>)],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_files(
+            &self,
+            _: &crate::agent::Job,
+            _: &str,
+            _: &[(String, &str, Vec<u8>)],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_voice_note(
+            &self,
+            _: &str,
+            _: &[u8],
+            _: &str,
+            _: Option<&Message>,
+            _: i64,
+            _: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_reaction(&self, _: &str, _: &str, _: &Message, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_avatar(
+            &self,
+            _: &crate::agent::Job,
+            _: &crate::agent::Job,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn download_attachment(&self, _: &str, _: &str) -> Result<Vec<u8>, String> {
+            Err("none".to_string())
+        }
+    }
+
+    #[test]
+    fn defaults_keep_privacy_features_off() {
+        let c = Minimal;
+        // No proof of membership: the relay and cross-chat mimic stay off for its chats
+        assert_eq!(c.membership("group", "someone"), None);
+        assert!(c.contact_names().is_empty());
+        assert!(c.profile_details("someone").is_empty());
+        assert!(!c.pending_withdrawal(&["chat"]));
+        assert!(c.take_sent().is_empty());
+        assert_eq!(c.recipient("chat-1"), "chat-1");
+        assert_eq!(c.dm_chat("sender", None), "sender");
+        assert!(c.dm_owns("sender", "sender") && !c.dm_owns("sender", "other"));
+        assert!(c.sticker("pack", 1).is_err() && c.avatar(Some("p"), None).is_err());
+        assert_eq!(c.capabilities(), Capabilities::default());
+        assert!(c.send_message_when("chat", "hi", &|| false).is_err());
+    }
+
+    #[test]
+    fn signal_is_the_default_service_with_every_capability() {
+        assert_eq!(active().name(), "signal");
+        let caps = active().capabilities();
+        assert!(caps.calls && caps.membership_history && caps.timers && caps.reactions);
+    }
+}

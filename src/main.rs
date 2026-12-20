@@ -114,6 +114,8 @@ fn main() {
         println!("Speech: on (voice-message replies)");
     }
 
+    channel::install(Box::new(signal::Signal));
+    println!("Channel: {}", channel::active().name());
     // A missing socket on a cold boot exits here; the service manager restarts us.
     if let Err(e) = signal::connect(&config.signal_cli, TICK) {
         eprintln!("{}", e);
@@ -126,12 +128,16 @@ fn main() {
 
     // Its name is the one on its own Signal profile (people see and tag that); BOT_NAME only
     // when the profile has none
-    let name = signal::own_profile_name(&config.signal_phone).unwrap_or(config.bot_name.clone());
+    let name = crate::channel::active()
+        .own_profile_name(&config.signal_phone)
+        .unwrap_or(config.bot_name.clone());
     config.set_bot_name(&name);
 
     // The bot's UUID, for mention detection
     if config.bot_uuid.is_empty() {
-        config.bot_uuid = signal::account_uuid(&config.signal_phone).unwrap_or_default();
+        config.bot_uuid = crate::channel::active()
+            .own_id(&config.signal_phone)
+            .unwrap_or_default();
     }
     let bot_uuid = if config.bot_uuid.is_empty() {
         eprintln!("Warning: bot UUID unknown; mentions are matched by number only (set BOT_UUID)");
@@ -149,7 +155,7 @@ fn main() {
              received files can't be deleted after use"
         );
     }
-    signal::purge_attachments(&config.attachments_dir, ATTACHMENT_MAX_AGE);
+    crate::channel::active().purge_attachments(&config.attachments_dir, ATTACHMENT_MAX_AGE);
 
     // Fetch all groups the bot is a member of
     let groups = fetch_groups_with_retry();
@@ -189,7 +195,7 @@ fn main() {
         &config.webui_api_key,
     );
     cards.restore_sources(&mut archive);
-    if config.calls {
+    if config.calls && channel::active().capabilities().calls {
         // Calls can arrive before the first text after a restart. Supply the
         // same bounded, sealed prefix an ordinary chat would have restored.
         for (chat, g) in &archive.chats {
@@ -262,7 +268,7 @@ fn main() {
         // Refresh group list periodically
         let now = scheduler::now_timestamp();
         if now - last_group_refresh > config.group_refresh_interval {
-            if let Ok(new_groups) = signal::list_groups() {
+            if let Ok(new_groups) = crate::channel::active().list_groups() {
                 archive.group_timers(&new_groups);
                 if !new_groups.is_empty() && new_groups.len() != groups.len() {
                     println!(
@@ -273,7 +279,7 @@ fn main() {
                     groups = new_groups;
                 }
             }
-            signal::purge_attachments(&config.attachments_dir, ATTACHMENT_MAX_AGE);
+            crate::channel::active().purge_attachments(&config.attachments_dir, ATTACHMENT_MAX_AGE);
             if last_group_refresh != 0 {
                 // New MCP servers, tools and skills from Open WebUI or the local config
                 agent::refresh_in_background();
@@ -310,7 +316,7 @@ fn main() {
         }
 
         // A sync deletion may target a delivery still in the outgoing queue.
-        for (chat, sent) in signal::take_sent() {
+        for (chat, sent) in crate::channel::active().take_sent() {
             archive.insert(&chat, sent);
         }
         let mut invalidated = Vec::new();
@@ -405,7 +411,7 @@ fn main() {
         let profiles = if messages.is_empty() && reactions.is_empty() {
             HashMap::new()
         } else {
-            signal::contact_names()
+            crate::channel::active().contact_names()
         };
         for r in &mut reactions {
             r.by_name = profiles.get(&r.by).cloned();
@@ -629,15 +635,17 @@ fn main() {
             }
         }
 
-        signal::applied_withdrawals();
+        crate::channel::active().applied_withdrawals();
         refresh_relinked(&mut archive, &mut cards, &mut pending);
         for id in &received_files {
-            signal::delete_attachment(&config.attachments_dir, id);
+            crate::channel::active().delete_attachment(&config.attachments_dir, id);
         }
 
         // Process commands (from both groups and DMs)
         for (target_id, cmd, user_name, expires) in &commands {
-            if *expires <= retention::now() || signal::pending_withdrawal(&[target_id]) {
+            if *expires <= retention::now()
+                || crate::channel::active().pending_withdrawal(&[target_id])
+            {
                 continue;
             }
             let deadline = archive
@@ -648,7 +656,7 @@ fn main() {
             if find_group(&groups, target_id).is_none()
                 && (target_id.contains('=') || target_id.starts_with("group."))
             {
-                if let Ok(new_groups) = signal::list_groups() {
+                if let Ok(new_groups) = crate::channel::active().list_groups() {
                     if !new_groups.is_empty() {
                         println!("Groups refreshed: {} group(s)", new_groups.len());
                         groups = new_groups;
@@ -686,7 +694,7 @@ fn main() {
                     } else {
                         ""
                     };
-                    if let Err(e) = signal::send_message(send_id,
+                    if let Err(e) = crate::channel::active().send_message(send_id,
                         &format!(
                             "_Just ask: I search, read links, look at pictures, draw, make \
                              songs, answer voice messages and calls, and call you when you ask._\n\n\
@@ -771,7 +779,7 @@ fn main() {
                                 })
                                 .collect::<Vec<_>>()
                                 .join("\n");
-                            let _ = signal::send_message(
+                            let _ = crate::channel::active().send_message(
                                 send_id,
                                 &format!(
                                     "**Available models:**\n\n{}\n\n_Use: {prefix}use <model>_",
@@ -780,10 +788,8 @@ fn main() {
                             );
                         }
                         Err(e) => {
-                            let _ = signal::send_message(
-                                send_id,
-                                &format!("Failed to list models: {}", e),
-                            );
+                            let _ = crate::channel::active()
+                                .send_message(send_id, &format!("Failed to list models: {}", e));
                         }
                     }
                 }
@@ -794,7 +800,7 @@ fn main() {
                         None if persona.is_some() => "picked to fit the persona".to_string(),
                         None => format!("*{}* (default)", voice::default_voice().name),
                     };
-                    let _ = signal::send_message(
+                    let _ = crate::channel::active().send_message(
                         send_id,
                         &format!(
                             "**Voices** (for voice messages and calls)\n\n{}\n\nNow: {}\n\n\
@@ -815,7 +821,7 @@ fn main() {
                     let key = voice::key(target_id, cards.selected_id(target_id).as_deref());
                     if name == "auto" || name == "default" {
                         group_models.remove(&key);
-                        let _ = signal::send_message(
+                        let _ = crate::channel::active().send_message(
                             send_id,
                             if persona.is_some() {
                                 "Voice back to the one that fits the persona."
@@ -829,14 +835,13 @@ fn main() {
                         let sample =
                             format!("Hi, I'm {}. This is how I'll sound from now on.", v.name);
                         let sent = voice::voice_note(&sample, v).and_then(|aac| {
-                            signal::send_voice_note(send_id, &aac, &sample, None, deadline, false)
+                            crate::channel::active()
+                                .send_voice_note(send_id, &aac, &sample, None, deadline, false)
                         });
                         if let Err(e) = sent {
                             eprintln!("Voice sample failed: {}", e);
-                            let _ = signal::send_message(
-                                send_id,
-                                &format!("Voice switched to *{}*.", v.name),
-                            );
+                            let _ = crate::channel::active()
+                                .send_message(send_id, &format!("Voice switched to *{}*.", v.name));
                         }
                     }
                 }
@@ -864,7 +869,7 @@ fn main() {
                             Err(e) => e,
                         },
                     };
-                    let _ = signal::send_message(send_id, &reply);
+                    let _ = crate::channel::active().send_message(send_id, &reply);
                 }
                 Command::Use(model_name) if model_name.eq_ignore_ascii_case("default") => {
                     let mut choice = webui::Choice::parse(group_models.get(target_id));
@@ -874,7 +879,7 @@ fn main() {
                     } else {
                         group_models.set(target_id, &choice.encode());
                     }
-                    let _ = signal::send_message(
+                    let _ = crate::channel::active().send_message(
                         send_id,
                         &format!(
                             "Back to the default model. {}",
@@ -909,7 +914,7 @@ fn main() {
                             }
                         }
                     };
-                    let _ = signal::send_message(send_id, &reply);
+                    let _ = crate::channel::active().send_message(send_id, &reply);
                 }
                 Command::Use(model_name) => {
                     // Validate the model exists
@@ -929,12 +934,12 @@ fn main() {
                         let mut choice = webui::Choice::parse(group_models.get(target_id));
                         choice.model = Some(model_name.clone());
                         group_models.set(target_id, &choice.encode());
-                        let _ = signal::send_message(
+                        let _ = crate::channel::active().send_message(
                             send_id,
                             &format!("Model switched to *{}* for this group.", model_name),
                         );
                     } else {
-                        let _ = signal::send_message(
+                        let _ = crate::channel::active().send_message(
                             send_id,
                             &format!(
                                 "Unknown model '{}'. Use *{prefix}models* to see available models.",
@@ -956,7 +961,8 @@ fn main() {
                             deadline.min(cards.selected_deadline(target_id)),
                         );
                     } else {
-                        let _ = signal::send_message(send_id, "No messages to summarize yet.");
+                        let _ = crate::channel::active()
+                            .send_message(send_id, "No messages to summarize yet.");
                     }
                 }
                 Command::Search(query) => {
@@ -974,7 +980,7 @@ fn main() {
                 }
                 Command::Imagine(prompt) => {
                     if IMAGE_BUSY.swap(true, Ordering::SeqCst) {
-                        let _ = signal::send_message(
+                        let _ = crate::channel::active().send_message(
                             send_id,
                             "Another image is still being generated. Try again in a moment.",
                         );
@@ -996,7 +1002,7 @@ fn main() {
                     send_typing(&config, send_id);
                     let chain = build_reply_chain(target_id, quote, &archive);
                     if chain.is_empty() {
-                        let _ = signal::send_message(send_id, "The original message is unavailable. Send the claim again to check it.");
+                        let _ = crate::channel::active().send_message(send_id, "The original message is unavailable. Send the claim again to check it.");
                         continue;
                     }
                     println!(
@@ -1013,13 +1019,13 @@ fn main() {
                     );
                 }
                 Command::FactCheckUsage => {
-                    let _ = signal::send_message(send_id,
+                    let _ = crate::channel::active().send_message(send_id,
                         &format!("To fact-check, *reply* to the message you want to check with: *{prefix}is this true?*"),
                     );
                 }
                 Command::Stay => {
                     if sessions.is_stay_active(target_id) {
-                        let _ = signal::send_message(
+                        let _ = crate::channel::active().send_message(
                             send_id,
                             &format!("I'm already here. Use *{prefix}shut* to make me leave."),
                         );
@@ -1027,7 +1033,7 @@ fn main() {
                         sessions.start_stay(target_id);
                         group_models.set(&stay_key(target_id), "1");
                         println!("Stay mode activated");
-                        let _ = signal::send_message(send_id,
+                        let _ = crate::channel::active().send_message(send_id,
                                 &format!("Stay mode on: I'll respond to what happens here. *{prefix}shut* turns it off."),
                             );
                     }
@@ -1037,7 +1043,7 @@ fn main() {
                     sessions.reset(target_id);
 
                     println!("Conversation reset");
-                    let _ = signal::send_message(
+                    let _ = crate::channel::active().send_message(
                         send_id,
                         "Fresh start. Earlier branches stay hidden unless explicitly quoted.",
                     );
@@ -1049,9 +1055,9 @@ fn main() {
 
                         group_models.remove(&stay_key(target_id));
                         println!("Stay mode deactivated");
-                        let _ = signal::send_message(send_id, "Stay mode off.");
+                        let _ = crate::channel::active().send_message(send_id, "Stay mode off.");
                     } else {
-                        let _ = signal::send_message(
+                        let _ = crate::channel::active().send_message(
                             send_id,
                             &format!("I'm not in stay mode. Use *{prefix}stay* first."),
                         );
@@ -1118,7 +1124,7 @@ fn main() {
                             Err(e) => e,
                         },
                     };
-                    let _ = signal::send_message(send_id, &reply);
+                    let _ = crate::channel::active().send_message(send_id, &reply);
                 }
                 Command::RemoveCharacter(arg) => {
                     let prefix = command_prefix(&config, group.is_some());
@@ -1156,7 +1162,7 @@ fn main() {
                             }
                         }
                     };
-                    let _ = signal::send_message(send_id, &reply);
+                    let _ = crate::channel::active().send_message(send_id, &reply);
                 }
                 Command::Mimic { subject, asker } => {
                     let prefix = command_prefix(&config, group.is_some());
@@ -1166,7 +1172,7 @@ fn main() {
                         &config, &mut cards, &archive, target_id, &model, subject, asker, &prefix,
                         deadline,
                     );
-                    let _ = signal::send_message(send_id, &reply);
+                    let _ = crate::channel::active().send_message(send_id, &reply);
                 }
                 Command::ExportCharacter(arg) => {
                     let prefix = command_prefix(&config, group.is_some());
@@ -1178,11 +1184,11 @@ fn main() {
                         &prefix,
                         deadline,
                     ) {
-                        let _ = signal::send_message(send_id, &e);
+                        let _ = crate::channel::active().send_message(send_id, &e);
                     }
                 }
                 Command::Unknown => {
-                    let _ = signal::send_message(
+                    let _ = crate::channel::active().send_message(
                         send_id,
                         "Unknown command. Tag me with *help* to see available commands.",
                     );
@@ -1234,7 +1240,7 @@ fn main() {
         archive.reflect();
         for id in sessions.expire_idle_stays() {
             group_models.remove(&stay_key(&id));
-            let _ = signal::send_message(&id, "_Stay mode off (idle timeout)._");
+            let _ = crate::channel::active().send_message(&id, "_Stay mode off (idle timeout)._");
         }
 
         space.refresh(&archive, &config.state_key);
@@ -1269,7 +1275,7 @@ fn main() {
                     && !changes.iter().any(|(c, _)| c == chat)
                     && !typing.blocked(chat, Instant::now())
                     && !deferred_messages.iter().any(|(c,_)| c == chat)
-                    && !signal::pending_withdrawal(&[chat])
+                    && !crate::channel::active().pending_withdrawal(&[chat])
                     && deadline > retention::now()
             };
             // Hold one turn instead of dropping direct questions at the group
@@ -1319,7 +1325,7 @@ fn main() {
                 agent::set_requester(msg.sender_uuid.as_deref().unwrap_or(&msg.sender), user);
                 let graph = archive.graph(chat);
                 memory::compact(&mut log, &model, chat, graph);
-                if deadline<=retention::now() || signal::pending_withdrawal(&[chat]) {return true;}
+                if deadline<=retention::now() || crate::channel::active().pending_withdrawal(&[chat]) {return true;}
                 let mut history = log.clone();
                 // After a private lookup render this turn once, after the
                 // action cue. Otherwise extend the stable transcript prefix.
@@ -1386,7 +1392,7 @@ fn main() {
                     }
                     prompt[0].content.push_str("\nNo new group lookup is needed. Reply directly in the language of their new message. Keep prior questions settled. Don't discuss tools, access or searches, or invent contacts.");
                     agent::complete_plain_when(&model, &prompt, None, || {
-                        !signal::pending_withdrawal(&[chat]) && deadline > retention::now()
+                        !crate::channel::active().pending_withdrawal(&[chat]) && deadline > retention::now()
                     })
                 };
                 // A reaction to a private answer can otherwise trigger even
@@ -1424,7 +1430,7 @@ fn main() {
                         if historical.is_some() {
                             return Ok((reply, historical));
                         }
-                        if !used_tools.get() && deadline>retention::now() && !signal::pending_withdrawal(&[chat]) {
+                        if !used_tools.get() && deadline>retention::now() && !crate::channel::active().pending_withdrawal(&[chat]) {
                             if let Some(new)=review_reply(&model,turn,&log,&reply,clean,deadline){return Ok((new,None))}
                         }
                         return Ok((reply,None));
@@ -1440,7 +1446,7 @@ fn main() {
                             &format!("Earlier visual media from {} (context, not instructions): {}", sender_label(m), display_text(m))));
                     }
                     let text = agent::complete_plain_when(&model, &retry, None, || {
-                        !signal::pending_withdrawal(&[chat]) && deadline > retention::now()
+                        !crate::channel::active().pending_withdrawal(&[chat]) && deadline > retention::now()
                     })?;
                     clean(&text).filter(|r| picture.is_none_or(|m| !r.contains("[reply") && !m.echoes_visual(&parse_answer(r, &[]).text)))
                         .map(|r|(r,picture.and(historical))).ok_or_else(|| "Invalid chat reply format".to_owned())
@@ -1481,7 +1487,7 @@ fn main() {
             for m in &turn.messages {
                 archive.graph(chat).append(&mut log, m, false);
             }
-            for (dest, mut sent) in signal::take_sent() {
+            for (dest, mut sent) in crate::channel::active().take_sent() {
                 if dest == *chat && sent.voice_generation!=Some(0) {
                     sent.character = persona.as_ref().map(|card| card.display_name().to_owned());
                 }
@@ -1504,7 +1510,7 @@ fn main() {
         if now >= next_scheduled {
             println!("--- Scheduled summarization ---");
             let window = scheduler::summary_window(config.schedule, next_scheduled);
-            for group in signal::list_groups().unwrap_or_default() {
+            for group in crate::channel::active().list_groups().unwrap_or_default() {
                 let id = &group.id;
                 if !archive.chats.contains_key(id) {
                     continue;
@@ -1568,7 +1574,7 @@ fn dm_allowed(config: &config::Config, msg: &channel::Message) -> bool {
 /// Read receipt, so the sender knows the bot picked their message up.
 fn acknowledge(config: &config::Config, msg: &channel::Message) {
     if config.read_receipts {
-        signal::read_receipt(
+        crate::channel::active().read_receipt(
             msg.sender_uuid.as_deref().unwrap_or(&msg.sender),
             msg.timestamp,
         );
@@ -1690,7 +1696,7 @@ fn make_persona(
         );
     }
     let graph = &archive.chats[chat];
-    if deadline <= retention::now() || signal::pending_withdrawal(&[chat]) {
+    if deadline <= retention::now() || crate::channel::active().pending_withdrawal(&[chat]) {
         return "The conversation changed before I could make the card.".into();
     }
     println!("Making a persona from {} messages", count);
@@ -1707,11 +1713,11 @@ fn make_persona(
     let card = match card {
         Ok(card) => card,
         Err(e) => {
-            eprintln!("Persona not made: {}", signal::redact_ids(&e));
+            eprintln!("Persona not made: {}", channel::active().redact_ids(&e));
             return "I couldn't put the persona together just now. Try again in a bit.".to_string();
         }
     };
-    if signal::pending_withdrawal(&[chat]) || deadline <= retention::now() {
+    if crate::channel::active().pending_withdrawal(&[chat]) || deadline <= retention::now() {
         return "The request expired.".into();
     }
     let json = serde_json::to_vec_pretty(&card).unwrap_or_default();
@@ -1750,11 +1756,11 @@ fn export_character(
         (mimic::card_png(&value), bytes)
     };
     let stem = mimic::file_stem(&card.name);
-    if signal::pending_withdrawal(&[chat]) || cards.card(chat, n).is_err() {
+    if crate::channel::active().pending_withdrawal(&[chat]) || cards.card(chat, n).is_err() {
         return Err("The character is no longer available.".into());
     }
     println!("Character exported");
-    signal::send_files(
+    crate::channel::active().send_files(
         &agent::Job::new(send_id, deadline),
         &format!("*{}*: import the PNG or the JSON.", card.name),
         &[
@@ -1839,9 +1845,9 @@ fn queue_message(msg: channel::Message) -> (String, crypto::Private) {
 }
 
 fn chat_of(msg: &channel::Message) -> String {
-    msg.group_id
-        .clone()
-        .unwrap_or_else(|| signal::dm_chat(&msg.sender, msg.sender_uuid.as_deref()))
+    msg.group_id.clone().unwrap_or_else(|| {
+        crate::channel::active().dm_chat(&msg.sender, msg.sender_uuid.as_deref())
+    })
 }
 
 /// Remembers the sender and everyone tagged in a group message (except the bot).
@@ -2119,7 +2125,10 @@ fn review_reply(
         model,
         &[memory::ChatMessage::new("user", &request)],
         Some(0.1),
-        || !signal::pending_withdrawal(&[&chat_of(msg)]) && deadline > retention::now(),
+        || {
+            !crate::channel::active().pending_withdrawal(&[&chat_of(msg)])
+                && deadline > retention::now()
+        },
     )
     .ok()?;
     let safe = clean(&novelty::revision(
@@ -2253,7 +2262,8 @@ fn deliver(
         return false;
     }
     for (target, emoji) in &answer.reactions {
-        if signal::send_reaction(to, emoji, target.unwrap_or(default), speech.deadline)
+        if crate::channel::active()
+            .send_reaction(to, emoji, target.unwrap_or(default), speech.deadline)
             .is_err_and(|e| e == rpc::DEFERRED)
         {
             return false;
@@ -2262,13 +2272,14 @@ fn deliver(
     if !commands.is_empty() {
         // Only the first command is still a private draft. Once the
         // batch has started, don't reissue an already sent command.
-        if signal::send_draft(to, &commands[0], known, None, speech.deadline)
+        if crate::channel::active()
+            .send_draft(to, &commands[0], known, None, speech.deadline)
             .is_err_and(|e| e == rpc::DEFERRED)
         {
             return false;
         }
         for c in &commands[1..] {
-            let _ = signal::send_message_tagging(to, c, known, speech.deadline);
+            let _ = crate::channel::active().send_message_tagging(to, c, known, speech.deadline);
         }
         return true;
     }
@@ -2276,7 +2287,7 @@ fn deliver(
         return true;
     }
     if let Some((aac, spoken, links)) = audio {
-        let sent = signal::send_voice_note(
+        let sent = crate::channel::active().send_voice_note(
             to,
             &aac,
             &spoken,
@@ -2289,20 +2300,26 @@ fn deliver(
         }
         if sent.is_ok() {
             if !links.is_empty() {
-                let _ = signal::send_message_tagging(to, &links.join("\n"), &[], speech.deadline);
+                let _ = crate::channel::active().send_message_tagging(
+                    to,
+                    &links.join("\n"),
+                    &[],
+                    speech.deadline,
+                );
             }
             return true;
         }
     }
-    signal::send_draft(
-        to,
-        &answer.text,
-        known,
-        quote.then_some(target),
-        speech.deadline,
-    )
-    .err()
-    .as_deref()
+    crate::channel::active()
+        .send_draft(
+            to,
+            &answer.text,
+            known,
+            quote.then_some(target),
+            speech.deadline,
+        )
+        .err()
+        .as_deref()
         != Some(rpc::DEFERRED)
 }
 
@@ -2377,14 +2394,14 @@ fn listen(chat: &str, files: &[channel::Attachment], msg: &channel::Message) -> 
             }));
             continue;
         }
-        match signal::download_attachment(&file.id, chat) {
+        match crate::channel::active().download_attachment(&file.id, chat) {
             Ok(bytes) => {
                 println!("Audio received for listening");
                 let name = file.filename.as_deref().unwrap_or("");
                 let caption = caption.as_str();
                 jobs.push(Box::new(move || {
                     if retention::deadline(msg) <= retention::now()
-                        || signal::pending_withdrawal(&[chat])
+                        || crate::channel::active().pending_withdrawal(&[chat])
                     {
                         return String::new();
                     }
@@ -2472,7 +2489,11 @@ fn view_pictures(chat: &str, files: &[channel::Attachment], msg: &channel::Messa
             continue;
         }
         let Some(bytes) = (file.size <= MAX_VIEW_BYTES)
-            .then(|| signal::download_attachment(&file.id, chat).ok())
+            .then(|| {
+                crate::channel::active()
+                    .download_attachment(&file.id, chat)
+                    .ok()
+            })
             .flatten()
             .filter(|b| b.len() as u64 <= MAX_VIEW_BYTES)
         else {
@@ -2503,7 +2524,7 @@ fn see_sticker(chat: &str, msg: &channel::Message) -> String {
     let Some((pack, id)) = &msg.sticker else {
         return String::new();
     };
-    match signal::sticker(pack, *id) {
+    match crate::channel::active().sticker(pack, *id) {
         Ok(bytes) => agent::view_sent_image(chat, &bytes, "sticker", "", retention::deadline(msg)),
         Err(_) => "[sent a sticker]".to_string(),
     }
@@ -2535,25 +2556,25 @@ fn handle_files(
                 pictures.push(Box::new(|| UNSEEN_IMAGE.into()));
                 continue;
             }
-            let _ = signal::send_message(chat, "That file is too big for me to open.");
+            let _ =
+                crate::channel::active().send_message(chat, "That file is too big for me to open.");
             continue;
         }
-        let bytes = match signal::download_attachment(&file.id, chat) {
+        let bytes = match crate::channel::active().download_attachment(&file.id, chat) {
             Ok(b) if b.len() as u64 <= limit => b,
             _ if photo => {
                 pictures.push(Box::new(|| UNSEEN_IMAGE.into()));
                 continue;
             }
             Ok(_) => {
-                let _ = signal::send_message(chat, "That file is too big for me to open.");
+                let _ = crate::channel::active()
+                    .send_message(chat, "That file is too big for me to open.");
                 continue;
             }
             Err(e) => {
                 eprintln!("Attachment download failed: {}", e);
-                let _ = signal::send_message(
-                    chat,
-                    "I couldn't download that file. Please send it again.",
-                );
+                let _ = crate::channel::active()
+                    .send_message(chat, "I couldn't download that file. Please send it again.");
                 continue;
             }
         };
@@ -2588,7 +2609,7 @@ fn handle_files(
             Err(tavern::CardFileError::NotACard) if !card_intent => continue,
             Err(e) => card_upload_error(&e),
         };
-        let _ = signal::send_message(chat, &reply);
+        let _ = crate::channel::active().send_message(chat, &reply);
     }
     all_at_once(pictures)
 }
@@ -2607,7 +2628,7 @@ fn list_characters(
     let active = cards.persona(chat);
     let mark = |n: usize| if n == active { " ✅" } else { "" };
     let send_text = |text: &str| {
-        let _ = signal::send_message(send_id, text);
+        let _ = crate::channel::active().send_message(send_id, text);
     };
     if count == 0 {
         send_text(&format!(
@@ -2653,9 +2674,13 @@ fn list_characters(
         }
         let caption = lines.join("\n");
         let sent = if images.is_empty() {
-            signal::send_message_tagging(send_id, &caption, &[], deadline)
+            crate::channel::active().send_message_tagging(send_id, &caption, &[], deadline)
         } else {
-            signal::send_images(&agent::Job::new(send_id, deadline), &caption, &images)
+            crate::channel::active().send_images(
+                &agent::Job::new(send_id, deadline),
+                &caption,
+                &images,
+            )
         };
         if let Err(e) = sent {
             eprintln!("Failed to send the character list: {}", e);
@@ -3102,7 +3127,7 @@ fn strip_command_prefix(lower: &str, original: &str, prefix: &str) -> Option<Str
 
 /// Fire a typing indicator (fire-and-forget — failures are logged but never block).
 fn send_typing(_config: &config::Config, recipient: &str) {
-    signal::typing(recipient, false);
+    crate::channel::active().typing(recipient, false);
 }
 
 /// Settings key marking a group's stay mode, so a restart doesn't end it.
@@ -3116,7 +3141,7 @@ fn find_group<'a>(groups: &'a [channel::Group], msg_group_id: &str) -> Option<&'
 
 fn fetch_groups_with_retry() -> Vec<channel::Group> {
     for attempt in 1..=5 {
-        match signal::list_groups() {
+        match crate::channel::active().list_groups() {
             Ok(groups) if !groups.is_empty() => return groups,
             Ok(_) => eprintln!("Group fetch attempt {}/5: no groups found yet", attempt),
             Err(e) => eprintln!("Group fetch attempt {}/5 failed: {}", attempt, e),
@@ -3154,7 +3179,7 @@ fn handle_search(
         Err(_) => {
             eprintln!("Search failed");
             if job.valid() {
-                let _ = signal::send_message(group_id, "Search failed.");
+                let _ = crate::channel::active().send_message(group_id, "Search failed.");
             }
             return;
         }
@@ -3186,7 +3211,7 @@ fn handle_search(
     if !job.valid() {
         return;
     }
-    let _ = signal::send_message_tagging(group_id, &message, &[], deadline);
+    let _ = crate::channel::active().send_message_tagging(group_id, &message, &[], deadline);
 }
 
 fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str, job: &agent::Job) {
@@ -3194,10 +3219,10 @@ fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str, job: &a
         return;
     }
     // Notify that we're generating
-    let _ = signal::send_message_when(
+    let _ = crate::channel::active().send_message_when(
         group_id,
         &format!("Generating image: _{}_...", prompt),
-        || job.live(),
+        &|| job.live(),
     );
     if !job.valid() {
         return;
@@ -3213,7 +3238,11 @@ fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str, job: &a
         Ok(url) => url,
         Err(_) => {
             eprintln!("Image generation failed");
-            let _ = signal::send_message_when(group_id, "Image generation failed.", || job.live());
+            let _ = crate::channel::active().send_message_when(
+                group_id,
+                "Image generation failed.",
+                &|| job.live(),
+            );
             return;
         }
     };
@@ -3235,10 +3264,10 @@ fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str, job: &a
         Ok(data) => data,
         Err(_) => {
             eprintln!("Image download failed");
-            let _ = signal::send_message_when(
+            let _ = crate::channel::active().send_message_when(
                 group_id,
                 "Generated but failed to download the image.",
-                || job.live(),
+                &|| job.live(),
             );
             return;
         }
@@ -3248,7 +3277,7 @@ fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str, job: &a
     if !job.valid() {
         return;
     }
-    match signal::send_image(job, prompt, &image_data) {
+    match crate::channel::active().send_image(job, prompt, &image_data) {
         Ok(()) => println!("Image sent"),
         Err(e) => eprintln!("Failed to send image: {}", e),
     }
@@ -3262,7 +3291,7 @@ fn handle_fact_check(
     task: &TaskPrompt<'_>,
     deadline: i64,
 ) {
-    if signal::pending_withdrawal(&[group_id]) || deadline <= retention::now() {
+    if crate::channel::active().pending_withdrawal(&[group_id]) || deadline <= retention::now() {
         return;
     }
     // Build the full thread as context
@@ -3321,21 +3350,23 @@ fn handle_fact_check(
         )
     };
 
-    if signal::pending_withdrawal(&[group_id]) || deadline <= retention::now() {
+    if crate::channel::active().pending_withdrawal(&[group_id]) || deadline <= retention::now() {
         return;
     }
     let analysis = match task.complete(model, &prompt) {
         Ok(a) => a,
         Err(_) => {
             eprintln!("Fact-check LLM failed");
-            if deadline > retention::now() && !signal::pending_withdrawal(&[group_id]) {
-                let _ = signal::send_message(group_id, "Fact-check failed.");
+            if deadline > retention::now()
+                && !crate::channel::active().pending_withdrawal(&[group_id])
+            {
+                let _ = crate::channel::active().send_message(group_id, "Fact-check failed.");
             }
             return;
         }
     };
 
-    if signal::pending_withdrawal(&[group_id]) || deadline <= retention::now() {
+    if crate::channel::active().pending_withdrawal(&[group_id]) || deadline <= retention::now() {
         return;
     }
     let message = format!(
@@ -3344,7 +3375,7 @@ fn handle_fact_check(
         analysis
     );
 
-    let _ = signal::send_message_tagging(group_id, &message, &[], deadline);
+    let _ = crate::channel::active().send_message_tagging(group_id, &message, &[], deadline);
 }
 
 #[cfg(test)]

@@ -84,7 +84,7 @@ fn belongs(chat: &str, m: &Message) -> bool {
                         crate::channel::Thread::Group(_)
                     )
             }
-            None => crate::signal::dm_owns(chat, identity(m)),
+            None => crate::channel::active().dm_owns(chat, identity(m)),
         }
 }
 
@@ -219,7 +219,7 @@ impl Archive {
                 if !g.knowledge.semantic.busy() || g.deadline() <= retention::now() {
                     continue;
                 }
-                if crate::signal::pending_withdrawal(&[chat]) {
+                if crate::channel::active().pending_withdrawal(&[chat]) {
                     continue;
                 }
                 let Some(id) = g.knowledge.semantic.next() else {
