@@ -2105,14 +2105,24 @@ pub fn complete_plain(
     messages: &[ChatMessage],
     temperature: Option<f64>,
 ) -> Result<String, String> {
+    complete_plain_when(model, messages, temperature, || true)
+}
+
+pub fn complete_plain_when(
+    model: &str,
+    messages: &[ChatMessage],
+    temperature: Option<f64>,
+    valid: impl Fn() -> bool,
+) -> Result<String, String> {
     let s = settings();
-    webui::complete(
+    webui::complete_when(
         &s.webui_host,
         s.webui_port,
         &s.webui_api_key,
         model,
         messages,
         temperature,
+        valid,
     )
 }
 
@@ -2122,12 +2132,30 @@ pub struct Hooks<'a> {
     pub deadline: i64,
     /// Tools besides the registry's, as OpenAI function specs
     pub extra_tools: Vec<Value>,
+    /// A terminal, isolated read. Never feed its result into this tool loop.
+    pub handoff: Option<&'static str>,
     /// Adjusts each registry tool's spec (e.g. an extra parameter)
     pub tweak: &'a dyn Fn(&mut Value),
     /// Runs a tool call itself, given (name, JSON arguments); None leaves it to the registry
     pub run: &'a dyn Fn(&str, &str) -> Option<String>,
     /// Gets the answer's text as the model writes it (streamed), e.g. to speak it right away
     pub on_text: Option<&'a dyn Fn(&str)>,
+}
+
+pub enum Completion {
+    Text(String),
+    Handoff(String),
+}
+
+fn handoff(calls: &[Value], tool: Option<&str>) -> Option<String> {
+    let name = tool?;
+    let call = calls.iter().find(|c| c["function"]["name"] == name)?;
+    let args = &call["function"]["arguments"];
+    Some(
+        args.as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| args.to_string()),
+    )
 }
 
 /// Keep every spoken round so call history matches what the caller heard.
@@ -2145,7 +2173,7 @@ pub fn complete_with(
     temperature: Option<f64>,
     to: &str,
     hooks: &Hooks,
-) -> Result<String, String> {
+) -> Result<Completion, String> {
     let s = settings();
     let Some((mut tools, instructions)) =
         tools().or_else(|| (!hooks.extra_tools.is_empty()).then(|| (Vec::new(), String::new())))
@@ -2157,7 +2185,8 @@ pub fn complete_with(
             model,
             messages,
             temperature,
-        );
+        )
+        .map(Completion::Text);
     };
     tools.iter_mut().for_each(|t| (hooks.tweak)(t));
     tools.extend(hooks.extra_tools.iter().cloned());
@@ -2265,15 +2294,15 @@ pub fn complete_with(
         if calls.is_empty() || !offer {
             if !streaming && !call_scheduled {
                 if let Some(reason) = rejected_call {
-                    return Ok(reason);
+                    return Ok(Completion::Text(reason));
                 }
             }
             if let Some(text) = text {
-                return Ok(if streaming {
+                return Ok(Completion::Text(if streaming {
                     std::mem::take(&mut streamed_reply)
                 } else {
                     text
-                });
+                }));
             }
             if must_answer {
                 break;
@@ -2283,6 +2312,11 @@ pub fn complete_with(
                 "(No more tools now. Write your reply to them from what you already have, in \
                  plain text, and say plainly what you couldn't find out.)"}));
             continue;
+        }
+        // A parallel call in the same response cannot relay the read to
+        // another participant, a web service, or a side-effecting tool.
+        if let Some(args) = handoff(&calls, hooks.handoff) {
+            return Ok(Completion::Handoff(args));
         }
         convo.push(
             json!({"role": "assistant", "content": message["content"].as_str().unwrap_or(""),
@@ -2324,6 +2358,19 @@ pub fn complete_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_read_ends_a_parallel_tool_batch_only_in_an_authorized_channel() {
+        let name = crate::relay::SHARED_TOOL;
+        let batch = [
+            json!({"function":{"name":"web_search","arguments":"{}"}}),
+            json!({"function":{"name":name,"arguments":{"action":"read","group":"Trip"}}}),
+        ];
+        assert!(handoff(&batch, None).is_none());
+        let args = handoff(&batch, Some(name)).unwrap();
+        assert!(crate::relay::Lookup::from_tool(&args).is_some());
+        assert!(!args.contains("web_search"));
+    }
 
     fn schedule_call(chat: &str, args: &Value) -> String {
         schedule_call_before(chat, args, i64::MAX)

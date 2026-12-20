@@ -97,7 +97,7 @@ boundary still includes the running host, Open WebUI and the selected provider.
 |---|---|
 | Ordinary group text, calls, summaries, tools, persona generation | That group's visible records only. |
 | Ordinary DM text, calls, tools, persona generation | That ACI's own DM only. Old phone-keyed history requires an unambiguous binding across retained inbound authors. |
-| Explicit DM `group … \| …` question | One exact shared V2 group. The asker and the bot must both still be members. Use only originals with a revision between the later current join and the verified group revision. |
+| DM shared-group read (natural question, `groups` or `group … \| …`) | Currently shared V2 groups, one isolated view at a time. Both accounts must still be members. Use only originals with a revision between the later current join and the verified group revision. |
 | Private assignment | Original group request, verified target, supplied card or plain mode, pinned model list and this exchange only. No ordinary group or DM history, tools or generated cards. |
 | Group report | Original assignment and first directly quoted text batch, or validated excerpts from this call. One report back to the original request. |
 | Portrait | Separate anonymous graphs; one node per retained message. No exported text, chat IDs, peer IDs, claim labels or absolute times. |
@@ -108,6 +108,15 @@ quote parents. It does not import the group's vocabulary, embeddings, claims,
 pages, scores or even its speaker numbers. Missing provenance fails closed.
 Membership is rechecked as pages are processed and before delivery. A later
 rejoin changes the authorized window. The answer is a one-off DM delivery.
+`src/relay/shared.rs` takes the current DM's Signal sender and question, never
+a model-supplied requester or recipient. A terminal tool call ends the normal
+tool loop before the read. Only verified titles participate in name matching.
+Each group is processed separately without tools; each provider attempt checks
+the grant. Only the DM delivery joins the finished answers. If held during
+typing, the sealed result is separate from the revisable chat draft. It is
+invalidated by a new DM turn, a withdrawn source, expiry or changed ancestry.
+All contributing memberships are checked again under the Signal connection
+lock before sending, along with queued withdrawals and late typing.
 
 For assignments, the authorization comes from the current Signal mention,
 not the model's `who` argument. A group request for a call to oneself uses the

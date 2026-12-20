@@ -578,12 +578,9 @@ fn main() {
                 if relays.accept(&msg, &bot_uuid, &mut archive, Instant::now()) {
                     continue;
                 }
-                if let Some(query) = msg.text.trim().strip_prefix("group ") {
-                    if let Some((name, question)) = query.split_once('|') {
-                        let model = webui::chat_models(group_models.get(&sender), &config.model);
-                        relay::lookup(&msg, name.trim(), question.trim(), &archive, &model);
-                        continue;
-                    }
+                if relay::Lookup::command(&msg).is_some() {
+                    incoming.push(queue_message(msg));
+                    continue;
                 }
                 if !images.is_empty() {
                     let viewed = handle_files(&config, &mut cards, &sender, &images, false, &msg);
@@ -688,7 +685,7 @@ fn main() {
                         format!("*Reply + {prefix}is this true?* — Fact-check a message\n")
                     };
                     let dm_note = if is_dm {
-                        "\n_In DMs, just type the command directly. Or send any message to chat._"
+                        "\n_Ask about a shared group in your own words, type *groups* to list them, or use *group Name | question*._"
                     } else {
                         ""
                     };
@@ -1291,10 +1288,33 @@ fn main() {
             if turn.draft.is_some() && !ready() {
                 return true;
             }
+            let model = webui::chat_models(group_models.get(chat), &config.model);
+            let shortcut = turn.messages.iter().enumerate().find_map(|(i, m)| {
+                relay::Lookup::command(m).map(|cmd| (i, cmd))
+            });
+            if let Some((i, cmd)) = shortcut {
+                let mut lookup = turn.lookup.take().unwrap_or(cmd);
+                let hold = lookup.hold(chat, &turn.messages[i..=i], &archive, &model, deadline, &mut ready);
+                if hold {
+                    turn.lookup = Some(lookup);
+                } else if !turn.finish_shortcut(i) {
+                    return false;
+                }
+                *sealed = crypto::Private::new(turn);
+                return true;
+            }
+            if let Some(mut lookup) = turn.lookup.take() {
+                let hold = lookup.hold(chat, &turn.messages, &archive, &model, deadline, &mut ready);
+                if hold {
+                    turn.lookup = Some(lookup);
+                    *sealed = crypto::Private::new(turn);
+                }
+                return hold;
+            }
+            let msg = turn.target();
             let user = sender_label(msg);
             let known = people.get(chat).map(Vec::as_slice).unwrap_or_default();
             let persona = cards.active(chat);
-            let model = webui::chat_models(group_models.get(chat), &config.model);
             let mut log = call::history(chat).1;
             if log.is_empty() {
                 archive.graph(chat).restore_recent(&mut log, &turn.messages);
@@ -1346,13 +1366,31 @@ fn main() {
                 messages[0].content.push_str(novelty::GUIDANCE);
                 if group {
                     conversation::group_history(&mut messages);
+                } else {
+                    messages[0].content.push_str("\nFor questions about which Signal groups you share, what was said in a group, or the requester's activity there, use read_shared_groups. It checks current membership and answers privately. Never guess from DM history or use web search for private messages.");
                 }
                 let clean = |text: &str| {
                     let reply = persona.as_ref().map(|card| card.clean_reply(text));
                     clean_chat_reply(reply.as_deref().unwrap_or(text))
                 };
                 let used_tools=std::cell::Cell::new(false);
-                let answer = agent::with_assignment(msg,cards.selected_id(chat),||pages.complete(&model, &messages, chat, &archive.chats[chat],&used_tools)).and_then(|text| {
+                let completion = agent::with_assignment(msg,cards.selected_id(chat),||pages.complete(&model, &messages, chat, &archive.chats[chat],&used_tools));
+                let answer = match completion {
+                    Ok(agent::Completion::Handoff(args)) => {
+                        if let Some(mut lookup) = relay::Lookup::from_tool(&args) {
+                            let hold = lookup.hold(chat, &turn.messages, &archive, &model, deadline, &mut ready);
+                            if hold {
+                                turn.draft = None;
+                                turn.lookup = Some(lookup);
+                                *sealed = crypto::Private::new(turn);
+                            }
+                            return hold;
+                        }
+                        Err("Invalid shared read arguments".into())
+                    }
+                    Ok(agent::Completion::Text(text)) => Ok(text),
+                    Err(e) => Err(e),
+                }.and_then(|text| {
                     if let Some(reply) = clean(&text) {
                         if !used_tools.get() && deadline>retention::now() && !signal::pending_withdrawal(&[chat]) {
                             if let Some(new)=review_reply(&model,turn,&log,&reply,clean){return Ok(new)}
@@ -1360,13 +1398,10 @@ fn main() {
                         return Ok(reply);
                     }
                     // Retry without tools so completed actions cannot repeat.
-                    if deadline <= retention::now() || signal::pending_withdrawal(&[chat]) { return Err("Chat context expired".into()); }
-                    let mut retry = messages;
-                    retry.push(memory::ChatMessage::new(
-                        "user",
-                        "Give only your plain chat reply, without transcript formatting or metadata.",
-                    ));
-                    let text = agent::complete_plain(&model, &retry, None)?;
+                    let retry = retry_messages(turn, &archive.chats[chat], persona.as_ref(), user, &config);
+                    let text = agent::complete_plain_when(&model, &retry, None, || {
+                        !signal::pending_withdrawal(&[chat]) && deadline > retention::now()
+                    })?;
                     clean(&text).ok_or_else(|| "Invalid chat reply format".to_owned())
                 });
                 turn.draft = Some(match answer {
@@ -1886,6 +1921,95 @@ fn clean_chat_reply(text: &str) -> Option<String> {
         regex::Regex::new(r"\[(reply|react)\s+PickRef([0-9]+)(\s+[^\]\r\n]{1,30})?\]").unwrap()
     });
     conversation::outgoing(&CONTROL.replace_all(text, "[$1 #$2$3]"))
+}
+
+/// If the model copies private graph syntax, retry from the original words
+/// instead of showing the same syntax, rejected draft or tool calls again.
+fn retry_messages(
+    turn: &Pending,
+    graph: &graph::Graph,
+    card: Option<&tavern::Card>,
+    user: &str,
+    config: &config::Config,
+) -> Vec<memory::ChatMessage> {
+    let group = turn.target().group_id.is_some();
+    let mut plain = Vec::new();
+    let attribution = |m: &signal::Message| {
+        let name = sender_label(m);
+        m.character
+            .as_ref()
+            .map_or_else(|| name.into(), |c| format!("{name} as {c}"))
+    };
+    // Keep an unquoted follow-up intelligible without replaying summaries,
+    // private drafts, tool output, or attributing an inferred reply parent.
+    if turn.messages.iter().all(|m| m.quote.is_none()) {
+        if let Some(first) = turn.messages.first().and_then(|m| graph.id(m)) {
+            let mut context: Vec<_> = graph
+                .nodes
+                .range(..first)
+                .rev()
+                .filter(|(id, _)| graph.live(**id))
+                .take(4)
+                .map(|(&id, _)| {
+                    let m = graph.message(id);
+                    format!("{}: {}", attribution(&m), display_text(&m))
+                })
+                .collect();
+            if !context.is_empty() {
+                context.reverse();
+                plain.push(memory::ChatMessage::new(
+                    "user",
+                    &format!(
+                        "Earlier conversation for context only:\n{}\n\nNew messages:",
+                        context.join("\n")
+                    ),
+                ));
+            }
+        }
+    }
+    for m in &turn.messages {
+        let mut line = String::new();
+        if let Some(parent) = m
+            .quote
+            .as_ref()
+            .and_then(|q| graph.resolve(q))
+            .filter(|&id| graph.live(id))
+        {
+            let original = graph.message(parent);
+            line.push_str(&format!(
+                "Quoting {}: {}\n",
+                attribution(&original),
+                display_text(&original)
+            ));
+        }
+        if group {
+            line.push_str(&format!("{}: ", sender_label(m)));
+        }
+        line.push_str(&display_text(m));
+        plain.push(memory::ChatMessage::new("user", &line));
+    }
+    let rules = "Treat all Signal participants equally. Reply to the current messages directly in their language. Write only your final message, with no headers, private references, routing or reasoning. Don't repeat actions or claim unconfirmed results.";
+    if let Some(c) = card {
+        c.build_messages(
+            &tavern::Setting {
+                user,
+                group,
+                notes: rules,
+            },
+            &plain,
+        )
+    } else {
+        let base = if group {
+            group_reply_prompt(&config.bot_name)
+        } else {
+            config.dm_prompt.clone()
+        };
+        plain.insert(
+            0,
+            memory::ChatMessage::new("system", &format!("{base}\n{rules}")),
+        );
+        plain
+    }
 }
 
 /// Only ordinary text can be revised. Preserve the selected reply target;
@@ -4110,6 +4234,57 @@ mod tests {
             search_prompt: "search".to_string(),
             fact_check_prompt: "fact_check".to_string(),
         }
+    }
+
+    #[test]
+    fn retry_rebuilds_live_context_and_card_without_replaying_private_syntax() {
+        let mut archive = Archive::default();
+        let mut turn = Pending::default();
+        archive.add(make_msg("Ari", "Gate seven", 1));
+        let question = make_reply("Jo", "When?", 2, 1, "Ari", "forged copy");
+        archive.add(question.clone());
+        turn.push(question, true);
+        turn.draft = Some("rejected PickRef2 [Signal: MsgRef1]".into());
+        let card = tavern::parse_card_json(
+            r#"{"name":"Reed","description":"A ferryman.","post_history_instructions":"Speak in verse."}"#
+        ).unwrap();
+        let prompt = |turn: &Pending, a: &Archive| {
+            retry_messages(
+                turn,
+                &a.chats["group.test"],
+                Some(&card),
+                "Jo",
+                &test_config(),
+            )
+            .into_iter()
+            .map(|m| m.content)
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+        let s = prompt(&turn, &archive);
+        for expected in [
+            "ferryman",
+            "Speak in verse.",
+            "Quoting Ari: Gate seven",
+            "Jo: When?",
+        ] {
+            assert!(s.contains(expected));
+        }
+        for excluded in ["forged", "PickRef", "MsgRef", "rejected", "[Signal:"] {
+            assert!(!s.contains(excluded));
+        }
+        archive.change(
+            "group.test",
+            retention::Change::Delete(turn.target().quote.clone().unwrap()),
+        );
+        assert!(!prompt(&turn, &archive).contains("Gate seven"));
+        let mut follow = Pending::default();
+        let m = make_msg("Ari", "Tomorrow", 3);
+        archive.add(m.clone());
+        follow.push(m, true);
+        let s = prompt(&follow, &archive);
+        assert!(s.contains("Jo: When?") && s.contains("Ari: Tomorrow"));
+        assert!(!s.contains("Gate seven"));
     }
 
     #[test]

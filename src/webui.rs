@@ -209,11 +209,22 @@ fn note_result(model: &str, ok: bool) {
 /// `attempt` on each model in turn until one works; the last error when none does.
 fn with_fallback<T>(
     models: &str,
+    attempt: impl FnMut(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    with_fallback_when(models, || true, attempt)
+}
+
+fn with_fallback_when<T>(
+    models: &str,
+    valid: impl Fn() -> bool,
     mut attempt: impl FnMut(&str) -> Result<T, String>,
 ) -> Result<T, String> {
     let order = try_order(models);
     let mut last = "no model configured".to_string();
     for (i, model) in order.iter().enumerate() {
+        if !valid() {
+            return Err("Chat context expired".into());
+        }
         match attempt(model) {
             Ok(v) => {
                 note_result(model, true);
@@ -242,7 +253,19 @@ pub fn complete(
     messages: &[ChatMessage],
     temperature: Option<f64>,
 ) -> Result<String, String> {
-    with_fallback(model, |m| {
+    complete_when(host, port, api_key, model, messages, temperature, || true)
+}
+
+pub fn complete_when(
+    host: &str,
+    port: u16,
+    api_key: &str,
+    model: &str,
+    messages: &[ChatMessage],
+    temperature: Option<f64>,
+    valid: impl Fn() -> bool,
+) -> Result<String, String> {
+    with_fallback_when(model, valid, |m| {
         let json_body = completion_body(m, messages, temperature);
         let body = post_completion(host, port, api_key, &json_body)?;
         extract_reply(&body)
@@ -832,6 +855,21 @@ mod tests {
         assert_eq!(call_models(Some("2|"), "fast", "h,x"), "x,y,z");
         assert_eq!(call_models(Some("y"), " ", "h,x"), "y,h,x");
         super::set_connections("");
+    }
+
+    #[test]
+    fn lost_authorization_blocks_provider_fallback() {
+        let attempts = std::cell::Cell::new(0);
+        let result: Result<(), String> = super::with_fallback_when(
+            "scope-first,scope-second",
+            || attempts.get() == 0,
+            |_| {
+                attempts.set(attempts.get() + 1);
+                Err("offline".into())
+            },
+        );
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(result.unwrap_err(), "Chat context expired");
     }
 
     #[test]

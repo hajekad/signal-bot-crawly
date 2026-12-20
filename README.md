@@ -140,14 +140,18 @@ through open standards:
 
 ### Private questions and delegated messages
 
-- Each group has only its own history. Each DM has its own history and can ask about
-  one currently shared group: `group Exact group name | When are we meeting?`.
+- Each group has only its own history. In a DM, ask “Which groups do we share?”,
+  “When did we agree to meet in Hiking?” or “What did I say in our groups yesterday?”
+  The shortcuts `groups` and `group Exact group name | When are we meeting?` work
+  without relying on the model to select a tool. For a question across several
+  groups, each is answered independently and the results are listed in the DM.
   The daemon must verify both current memberships before retrieval and again before
   sending. The later of the two join revisions is the starting point. Ambiguous names,
   missing proof, messages without verified revisions or original-text boundaries, and
   sources from before a rejoin are excluded. This includes older archives and local
   outgoing records. Crawly builds a temporary index from eligible originals alone,
   without inherited summaries, names, inferred links, reactions, tools or other histories.
+  The private answer stays out of normal DM memory and tool results.
 - In a group: `@Clanker text @Petr: Are you coming?` Use actual Signal mentions.
   Petr can swipe-reply to the delivered DM. Only text directly quoting that message
   is eligible for one report to the originating group after ten seconds of quiet.

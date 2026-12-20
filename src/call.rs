@@ -2671,11 +2671,17 @@ impl Call {
             let hooks = agent::Hooks {
                 deadline: lease.until,
                 extra_tools: call_tools(),
+                handoff: None,
                 tweak: &add_chat_note,
                 run: &run,
                 on_text: Some(&on_text),
             };
-            agent::complete_with(model, &messages, None, &self.chat, &hooks)
+            agent::complete_with(model, &messages, None, &self.chat, &hooks).and_then(|result| {
+                match result {
+                    agent::Completion::Text(text) => Ok(text),
+                    agent::Completion::Handoff(_) => Err("Unsupported call tool".into()),
+                }
+            })
         };
         let spoken = voicer.finish();
         if !self.guard.live() {

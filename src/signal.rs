@@ -1408,10 +1408,71 @@ pub fn membership(group: &str, requester: &str) -> Option<(u32, u32)> {
         json!({"groupId":[group],"memberUuid":requester}),
     )
     .ok()?;
+    let window = membership_window(&r)?;
+    (!pending_withdrawal(&[group, requester])).then_some(window)
+}
+
+fn membership_window(r: &Value) -> Option<(u32, u32)> {
     let rev = |k: &str| u32::try_from(r[k].as_u64()?).ok();
     let start = rev("memberJoined")?.max(rev("botJoined")?);
     let end = rev("revision")?;
-    (start <= end && !pending_withdrawal(&[group, requester])).then_some((start, end))
+    (start <= end).then_some((start, end))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SharedGroup {
+    pub id: String,
+    pub name: String,
+    pub window: (u32, u32),
+}
+
+impl SharedGroup {
+    pub fn covers(&self, current: Option<(u32, u32)>) -> bool {
+        current.is_some_and(|(start, end)| start == self.window.0 && end >= self.window.1)
+    }
+}
+
+/// Recheck the membership proof while holding the same connection used for
+/// the send. This one-off DM must bypass SENT, assistant history and media.
+pub fn send_shared_draft(
+    chat: &str,
+    who: &str,
+    body: &str,
+    groups: &[SharedGroup],
+    until: i64,
+) -> Result<(), String> {
+    let client = CLIENT.get().ok_or("not connected to signal-cli")?;
+    let mut rpc = client.lock().unwrap_or_else(|e| e.into_inner());
+    send_shared_on(&mut rpc, chat, who, body, groups, until)
+}
+
+fn send_shared_on(
+    rpc: &mut Rpc,
+    chat: &str,
+    who: &str,
+    body: &str,
+    groups: &[SharedGroup],
+    until: i64,
+) -> Result<(), String> {
+    if !is_aci(who) || recipient(chat) != who {
+        return Err("Invalid shared read destination".into());
+    }
+    let mut scope = vec![chat, who];
+    for group in groups {
+        scope.push(&group.id);
+        let current = rpc
+            .call("listGroups", json!({"groupId":[group.id],"memberUuid":who}))
+            .ok()
+            .and_then(|r| membership_window(&r));
+        if !group.covers(current) {
+            return Err(crate::rpc::DEFERRED.into());
+        }
+    }
+    rpc.call_when("send", json!({"recipient":[who],"message":body}), |rpc| {
+        !pending_locked(rpc, Some(&scope), Some(chat)) && crate::retention::now() < until
+    })
+    .map(|_| ())
+    .map_err(|e| redact_ids(&e))
 }
 
 // The main loop may already have drained an event into a deferred batch.
@@ -1537,6 +1598,88 @@ mod tests {
     const ALICE: &str = "00000000-0000-0000-0000-00000000000a";
     const BOB: &str = "00000000-0000-0000-0000-00000000000b";
     const OWN: [&str; 2] = [ME, MY_UUID];
+
+    #[test]
+    fn shared_dm_rechecks_each_membership_and_interleaved_withdrawals_before_writing() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+        for case in [
+            "success", "rejoin", "missing", "deletion", "typing", "expired",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = Endpoint::Tcp(listener.local_addr().unwrap().to_string());
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+                for id in ["first", "second"] {
+                    let request: Value =
+                        serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                    assert_eq!(request["method"], "listGroups");
+                    assert_eq!(
+                        request["params"],
+                        json!({"groupId":[id],"memberUuid":ALICE})
+                    );
+                    let mut proof = json!({"botJoined":2,"memberJoined":1,"revision":7});
+                    if id == "second" {
+                        match case {
+                            "rejoin" => proof["memberJoined"] = json!(6),
+                            "missing" => proof = json!({}),
+                            "deletion" | "typing" => {
+                                let env = if case == "typing" {
+                                    json!({"sourceUuid":ALICE,"typingMessage":{"action":"STARTED"}})
+                                } else {
+                                    json!({"sourceUuid":BOB,"dataMessage":{"groupInfo":{"groupId":"first"},"remoteDelete":{"targetTimestamp":123}}})
+                                };
+                                writeln!(
+                                    socket,
+                                    "{}",
+                                    json!({"method":"receive","params":{"envelope":env}})
+                                )
+                                .unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                    writeln!(socket, "{}", json!({"id":request["id"],"result":proof})).unwrap();
+                }
+                if let Some(line) = lines.next() {
+                    let send: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    assert_eq!(case, "success");
+                    assert_eq!(send["method"], "send");
+                    assert_eq!(
+                        send["params"],
+                        json!({"recipient":[ALICE],"message":"answer"})
+                    );
+                    writeln!(
+                        socket,
+                        "{}",
+                        json!({"id":send["id"],"result":{"timestamp":123}})
+                    )
+                    .unwrap();
+                } else {
+                    assert_ne!(case, "success");
+                }
+            });
+            let mut rpc = Rpc::connect(&endpoint, Duration::from_secs(1)).unwrap();
+            let groups = ["first", "second"].map(|id| SharedGroup {
+                id: id.into(),
+                name: id.into(),
+                window: (2, 5),
+            });
+            assert!(send_shared_on(&mut rpc, BOB, ALICE, "wrong", &groups, i64::MAX).is_err());
+            let deadline = if case == "expired" { 0 } else { i64::MAX };
+            let result = send_shared_on(&mut rpc, ALICE, ALICE, "answer", &groups, deadline);
+            drop(rpc);
+            server.join().unwrap();
+            if case == "success" {
+                result.unwrap()
+            } else {
+                assert_eq!(result.unwrap_err(), crate::rpc::DEFERRED)
+            }
+        }
+    }
 
     fn env(s: &str) -> Value {
         serde_json::from_str(s).unwrap()

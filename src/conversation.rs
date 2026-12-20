@@ -49,6 +49,8 @@ pub fn outgoing(raw: &str) -> Option<String> {
         || text.contains("Working evidence (")
         || text.contains("Private branch anchors")
         || text.contains("Private tentative pattern")
+        || text.contains("dm_requester")
+        || text.contains("signal_header")
         || text.contains("Source only (not inferred belief)")
         || text.contains("[Private source extracts;")
         || text.contains("\"source\"") && text.contains("\"facet\"") && text.contains("\"about\"")
@@ -72,6 +74,7 @@ pub fn outgoing(raw: &str) -> Option<String> {
             PRIVATE.is_match(text)
         }
         || text.contains("read_reply_graph")
+        || text.contains("read_shared_groups")
     {
         return None;
     }
@@ -180,7 +183,7 @@ impl ChainPages {
         chat: &str,
         graph: &Graph,
         used_tools: &std::cell::Cell<bool>,
-    ) -> Result<String, String> {
+    ) -> Result<agent::Completion, String> {
         let tool = json!({"type":"function","function":{
             "name":"read_reply_graph","description":"Read retained messages in this chat only. By default follow this turn's quote graph. Use beginning=true for the earliest available conversation or topic for earlier related discussions. Page numbers start at 1.",
             "parameters":{"type":"object","properties":{
@@ -195,6 +198,11 @@ impl ChainPages {
                     }}
             }}
         }});
+        let mut extra_tools = vec![tool];
+        let handoff = crate::relay::shared_tool(chat).map(|spec| {
+            extra_tools.push(spec);
+            crate::relay::SHARED_TOOL
+        });
         agent::complete_with(
             model,
             messages,
@@ -202,7 +210,8 @@ impl ChainPages {
             chat,
             &agent::Hooks {
                 deadline: graph.deadline(),
-                extra_tools: vec![tool],
+                extra_tools,
+                handoff,
                 tweak: &|_| {},
                 on_text: None,
                 run: &|name, args| {
@@ -225,6 +234,9 @@ pub struct Pending {
     /// Only unaddressed stay bursts wait for a gap in incoming traffic.
     quiet_until: Option<i64>,
     pub draft: Option<String>,
+    // Kept out of `draft`: even a revision must never see group-derived
+    // words in the general DM prompt, tool loop or delivered history.
+    pub lookup: Option<crate::relay::Lookup>,
     pub dirty: bool,
 }
 
@@ -280,6 +292,7 @@ impl Pending {
         self.push_at(m, addressed, crate::retention::now());
     }
     fn push_at(&mut self, m: Message, addressed: bool, now: i64) {
+        self.lookup = None;
         if addressed {
             self.target = self.messages.len();
             self.quiet_until = None;
@@ -295,23 +308,35 @@ impl Pending {
         self.quiet_until.is_some_and(|until| now < until)
     }
     pub fn refresh(&mut self, g: &Graph) -> bool {
-        let Some(target) = g.id(self.target()).filter(|id| g.live(*id)) else {
+        let target = g.id(self.target()).filter(|id| g.live(*id));
+        if target.is_none() && self.target().group_id.is_some() {
             return false;
-        };
+        }
         self.messages
             .retain(|m| g.id(m).is_some_and(|id| g.live(id)));
         for m in &mut self.messages {
             *m = g.message(g.id(m).unwrap());
         }
+        if self.messages.is_empty() {
+            return false;
+        }
         self.target = self
             .messages
             .iter()
-            .position(|m| g.id(m) == Some(target))
-            .unwrap();
+            .position(|m| g.id(m) == target)
+            .unwrap_or(self.messages.len() - 1);
         self.earlier.clear();
+        self.lookup = None;
         self.draft = None;
         self.dirty = true;
         true
+    }
+    /// Direct shortcuts are independent requests, even if they arrived in
+    /// the same batch as other DMs. Consume only the one just dispatched.
+    pub fn finish_shortcut(&mut self, index: usize) -> bool {
+        self.messages.remove(index);
+        self.target = self.messages.len().saturating_sub(1);
+        !self.messages.is_empty()
     }
     pub fn target(&self) -> &Message {
         &self.messages[self.target]

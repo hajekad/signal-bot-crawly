@@ -59,6 +59,8 @@ pub struct Graph {
     links: BTreeMap<(usize, usize), (&'static str, f64)>,
     knowledge: knowledge::Index,
     projection_revision: u64,
+    /// Invalidates temporary scoped reads on edits, removals and changed ancestry.
+    pub(crate) source_generation: u64,
     dense_changed: bool,
 }
 
@@ -155,6 +157,7 @@ impl Archive {
     pub fn forget(&mut self, chat: &str) {
         let g = self.graph(chat);
         g.policy.boundary = g.next;
+        g.source_generation += 1;
         g.recalled.clear();
         g.clear_session();
         g.links.clear();
@@ -312,6 +315,7 @@ impl Archive {
         if relinked {
             // A late parent can complete a dormant path or disambiguate
             // previous context. Old annotations were inferred without it.
+            g.source_generation += 1;
             g.knowledge.claims.clear();
             g.knowledge.relations.clear();
             g.refresh_ancestry();
@@ -620,6 +624,7 @@ impl Graph {
         }
     }
     fn remove(&mut self, id: usize, erase: bool) {
+        self.source_generation += 1;
         // Even a concept attached to a different source can depend on the
         // withdrawn text through a compaction. Retire the entire overlay.
         self.knowledge.withdraw(id);
