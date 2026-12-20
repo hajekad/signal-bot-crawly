@@ -409,6 +409,7 @@ mod tests {
                     seeds: vec![i.wrapping_mul(0x9e3779b97f4a7c15)],
                     edges: vec![],
                     affinities: vec![],
+                    cohesion: 0.,
                 },
             })
             .collect();

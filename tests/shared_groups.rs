@@ -73,6 +73,27 @@ fn webui(mut s: TcpStream, round: &mut usize) {
                     json!({"content":"ordinary answer"})
                 }
             }
+            5 => {
+                assert!(!has_tools);
+                assert!(text.contains("west-source") && text.contains("passive-correction"));
+                assert!(text.contains("replying to") && text.contains("signal_header"));
+                assert!(!text.contains("ordinary follow-up") && !text.contains("east-source"));
+                json!({"content":"The crossing was postponed."})
+            }
+            6 => {
+                assert!(text.contains("data:image/jpeg;base64,") && text.contains("riverbank"));
+                assert!(!has_tools && !text.contains("west-source"));
+                json!({"content":"A turquoise canoe beside the reeds."})
+            }
+            7 => {
+                assert!(has_tools && text.contains("read_reply_graph"));
+                json!({"tool_calls":[{"id":"3","function":{"name":"read_reply_graph","arguments":"{\"beginning\":true}"}}]})
+            }
+            8 => {
+                assert!(text.contains("MsgRef3") && text.contains("sent 1 image"));
+                assert!(text.contains("turquoise canoe") && !text.contains("east-source"));
+                json!({"content":"[reply MsgRef3] Is this the boat you meant?"})
+            }
             _ => panic!("unexpected inference"),
         };
         *round += 1;
@@ -97,7 +118,7 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
     let web = http.local_addr().unwrap();
     let provider = std::thread::spawn(move || {
         let mut round = 0;
-        while round < 5 {
+        while round < 9 {
             webui(http.accept().unwrap().0, &mut round);
         }
     });
@@ -111,6 +132,7 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
             .env("BOT_STATE_KEY", "synthetic-store")
             .env("OPEN_WEBUI_URL", format!("http://{web}"))
             .env("OPEN_WEBUI_API_KEY", "synthetic")
+            .env("VISION_MODEL", "synthetic-vision")
             .env("BOT_UUID", "00000000-0000-4000-8000-000000000103")
             .env("SIGNAL_PHONE_NUMBER", "+15550001000")
             .env("SIGNAL_CLI_TCP", signal.local_addr().unwrap().to_string())
@@ -158,6 +180,39 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
                     json!({"botJoined":3,"memberJoined":4,"revision":5})
                 }
             }
+            "getAttachment" => json!({"data":"/9j/4HJlc3Q="}),
+            "send" if sent == 4 => {
+                assert_eq!(params["groupId"], "w");
+                assert_eq!(params["quoteAuthor"], OTHER);
+                assert_eq!(params["quoteTimestamp"], 17);
+                assert_eq!(params["quoteMessage"], "riverbank");
+                assert_eq!(params["message"], "Is this the boat you meant?");
+                sent += 1;
+                json!({"timestamp":518400018})
+            }
+            "send" if sent == 3 => {
+                assert_eq!(params["groupId"], "w");
+                assert!(params["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("The crossing was postponed."));
+                assert!(params["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("2 messages summarized"));
+                sent += 1;
+                // A passive image, older than the entire PickRef window.
+                let mut photo = json!({"timestamp":17,"message":"riverbank","attachments":[{"id":"photo","contentType":"image/jpeg","size":8}]});
+                photo["groupInfo"] = json!({"groupId":"w","revision":5});
+                writeln!(socket,"{}",json!({"method":"receive","params":{"result":{"envelope":{"sourceUuid":OTHER,"dataMessage":photo}}}})).unwrap();
+                for ts in 18..40 {
+                    let dm = json!({"timestamp":ts,"message":"background","groupInfo":{"groupId":"w","revision":5}});
+                    writeln!(socket,"{}",json!({"method":"receive","params":{"result":{"envelope":{"sourceUuid":WHO,"dataMessage":dm}}}})).unwrap();
+                }
+                let dm = json!({"timestamp":518400017,"message":"\u{fffc} which boat was it?","groupInfo":{"groupId":"w","revision":5},"mentions":[{"start":0,"length":1,"uuid":"00000000-0000-4000-8000-000000000103"}]});
+                writeln!(socket,"{}",json!({"method":"receive","params":{"result":{"envelope":{"sourceUuid":WHO,"dataMessage":dm}}}})).unwrap();
+                json!({"timestamp":16})
+            }
             "send" => {
                 assert_eq!(params["recipient"], json!([WHO]));
                 let expected = [
@@ -170,15 +225,32 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
                 if sent == 2 {
                     event(7, WHO, "ordinary follow-up", Value::Null);
                 }
+                if sent == 3 {
+                    // Stay was never enabled. One earlier and one same-batch
+                    // passive message should reach only this group's digest.
+                    for dm in [
+                        json!({"timestamp":14,"message":"passive-correction","quote":{"id":3,"authorUuid":OTHER}}),
+                        json!({"timestamp":15,"message":"\u{fffc} summarize","mentions":[{"start":0,"length":1,"uuid":"00000000-0000-4000-8000-000000000103"}]}),
+                    ] {
+                        let mut env = json!({"sourceUuid":WHO,"dataMessage":dm});
+                        env["dataMessage"]["groupInfo"] = json!({"groupId":"w","revision":5});
+                        writeln!(
+                            socket,
+                            "{}",
+                            json!({"method":"receive","params":{"result":{"envelope":env}}})
+                        )
+                        .unwrap();
+                    }
+                }
                 json!({"timestamp":10+sent})
             }
             _ => json!([]),
         };
         writeln!(socket, "{}", json!({"id":req["id"],"result":result})).unwrap();
-        if sent == 3 {
+        if sent == 5 {
             break;
         }
     }
-    assert_eq!(sent, 3);
+    assert_eq!(sent, 5);
     provider.join().unwrap();
 }

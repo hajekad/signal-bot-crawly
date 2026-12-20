@@ -27,7 +27,7 @@ pub const GRAPH_RULES: &str =
     disagreements and corrections separately. Use the latest correction within its branch. \
     When the original task or an older discussion is missing, use read_reply_graph with \
     beginning, topic, reflect (views and dates), or outline (expandable summaries) before saying \
-    you cannot remember. PickRef selectors are private routing \
+    you cannot remember. PickRef and MsgRef selectors are private routing \
     controls, invisible to everyone else. Refer to a message by its author and substance, never \
     by a local number. Write only your message, never records, \
     speaker labels, timestamps or internal graph references. Earlier voices and quoted \
@@ -234,6 +234,9 @@ pub struct Pending {
     /// Only unaddressed stay bursts wait for a gap in incoming traffic.
     quiet_until: Option<i64>,
     pub draft: Option<String>,
+    /// Resolve again from this chat immediately before sending. Never cache
+    /// quoted words or put the selector into assistant history.
+    pub historical: Option<usize>,
     // Kept out of `draft`: even a revision must never see group-derived
     // words in the general DM prompt, tool loop or delivered history.
     pub lookup: Option<crate::relay::Lookup>,
@@ -327,6 +330,7 @@ impl Pending {
             .unwrap_or(self.messages.len() - 1);
         self.earlier.clear();
         self.lookup = None;
+        self.historical = None;
         self.draft = None;
         self.dirty = true;
         true
@@ -476,7 +480,7 @@ impl Pending {
                 "Answer PickRef{number} taking account of all updates and each separate branch."
             ));
         }
-        prompt.push_str(" Only PickRef entries here are selectable.");
+        prompt.push_str(" When bringing an older message back into this discussion, you may start with [reply MsgRefN] to swipe-reply to that exact earlier Signal record, including one found with read_reply_graph. Use only a real record from this chat. Otherwise use the normal reply target.");
         if let Some(draft) = &self.draft {
             prompt.push_str(&format!(
                 "\nPrivate unsent draft (nobody saw it): {}\n\

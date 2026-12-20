@@ -26,6 +26,7 @@ fn group(revision: u32, m: Message) -> Message {
         original: Some(signal::Original {
             bytes: m.text.len(),
             named: true,
+            images: 0,
             named_tags: vec![true; m.mentions.len()],
         }),
         ..m
@@ -148,6 +149,7 @@ fn reply(timestamp: i64, text: &str) -> Message {
         original: Some(signal::Original {
             bytes: text.len(),
             named: true,
+            images: 0,
             named_tags: vec![],
         }),
         ..say(timestamp, TO, text)

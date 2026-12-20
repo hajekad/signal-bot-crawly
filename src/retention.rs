@@ -15,6 +15,9 @@ use zeroize::Zeroizing;
 #[derive(Default, Serialize, Deserialize)]
 pub struct Policy {
     pub boundary: usize,
+    /// Local arrival watermark. Scheduled digests use calendar time instead.
+    #[serde(default)]
+    pub summarized: usize,
     /// Old deliveries remain evidence, never examples of the current character.
     #[serde(default)]
     pub voice_boundary: usize,

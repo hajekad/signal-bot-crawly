@@ -31,6 +31,10 @@ pub struct Quote {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Original {
     pub bytes: usize,
+    /// Sent attachments, not claims made by the sender. Observations follow
+    /// the caption in the same encrypted message and expire with it.
+    #[serde(default)]
+    pub images: usize,
     pub named: bool,
     pub named_tags: Vec<bool>,
 }
@@ -188,9 +192,26 @@ impl Message {
         }
         self.original = Some(Original {
             bytes: self.text.len(),
+            images: 0,
             named: self.sender_name.is_some(),
             named_tags,
         });
+    }
+
+    pub fn has_images(&self) -> bool {
+        self.original.as_ref().is_some_and(|o| o.images > 0)
+    }
+
+    pub fn note_images(&mut self, notes: &[String]) {
+        if let Some(original) = &mut self.original {
+            original.images += notes.len();
+        }
+        for note in notes {
+            if !self.text.is_empty() {
+                self.text.push_str("\n\n");
+            }
+            self.text.push_str(note);
+        }
     }
 
     /// Older archives cannot prove whether a label came from a profile.
@@ -217,9 +238,10 @@ impl Message {
     /// Only labels and text observed on this event may travel into a
     /// narrower membership window or a delegated assignment.
     pub fn restrict_to_original(&mut self) -> Option<()> {
-        let original = self.original.as_ref()?;
+        let original = self.original.as_mut()?;
         self.text.get(..original.bytes)?;
         self.text.truncate(original.bytes);
+        original.images = 0;
         self.reactions.clear();
         if !original.named {
             self.sender_name = None;
@@ -860,6 +882,18 @@ pub fn send_message(to: &str, markdown: &str) -> Result<(), String> {
     send_message_when(to, markdown, || true)
 }
 
+/// A digest is derived from many revocable records. Never archive its
+/// generated text as an independent Signal source.
+pub fn send_digest(group: &str, text: &str, until: i64) -> Result<(), String> {
+    if !matches!(Thread::of(group), Thread::Group(_)) {
+        return Err("Invalid summary destination".into());
+    }
+    disclose("send", send_params(group, text, &[]), &[group], || {
+        crate::retention::now() < until
+    })
+    .map(|_| ())
+}
+
 /// Recheck a worker's lease after waiting for the Signal connection.
 pub fn send_message_when(
     to: &str,
@@ -907,7 +941,17 @@ fn quote_params(params: &mut Value, reply_to: &Message) -> Quote {
         .sender_uuid
         .clone()
         .unwrap_or_else(|| reply_to.sender.clone());
-    let quoted: String = reply_to.text.chars().take(200).collect();
+    // Never present a private vision or audio note as the author's quote.
+    let legacy = if reply_to.voice_generation.is_some() {
+        reply_to.text.as_str()
+    } else {
+        ""
+    };
+    let caption = reply_to
+        .original
+        .as_ref()
+        .map_or(legacy, |o| reply_to.text.get(..o.bytes).unwrap_or_default());
+    let quoted: String = caption.chars().take(200).collect();
     params["quoteTimestamp"] = json!(reply_to.timestamp);
     params["quoteAuthor"] = json!(author);
     params["quoteMessage"] = json!(quoted);

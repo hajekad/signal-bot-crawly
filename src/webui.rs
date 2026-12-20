@@ -207,6 +207,7 @@ fn note_result(model: &str, ok: bool) {
 }
 
 /// `attempt` on each model in turn until one works; the last error when none does.
+#[cfg(test)]
 fn with_fallback<T>(
     models: &str,
     attempt: impl FnMut(&str) -> Result<T, String>,
@@ -287,7 +288,34 @@ pub fn complete_message(
     allow_calls: bool,
     session: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    with_fallback(model, |m| {
+    complete_message_when(
+        host,
+        port,
+        api_key,
+        model,
+        messages,
+        temperature,
+        tools,
+        allow_calls,
+        session,
+        || true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn complete_message_when(
+    host: &str,
+    port: u16,
+    api_key: &str,
+    model: &str,
+    messages: &[serde_json::Value],
+    temperature: Option<f64>,
+    tools: Option<&[serde_json::Value]>,
+    allow_calls: bool,
+    session: Option<&str>,
+    valid: impl Fn() -> bool,
+) -> Result<serde_json::Value, String> {
+    with_fallback_when(model, valid, |m| {
         let body = message_body(m, messages, temperature, tools, allow_calls, session);
         let raw = post_completion(host, port, api_key, &body.to_string())?;
         let value: serde_json::Value =

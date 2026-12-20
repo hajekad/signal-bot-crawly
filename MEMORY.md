@@ -139,7 +139,11 @@ symmetry, never sets a target. All active nodes repel one another. Only the
 combined system is recentered at `(0,0,0)`.
 
 The shared factors are **how strongly** a node participates in topic links,
-non-topic relationships and participant interactions. For each factor the
+non-topic relationships and participant interactions, plus a scalar measuring
+semantic cohesion within that chat. For `n >= 2` local unit vectors the mean
+pairwise cosine is `(||Σv||² − n) / (n(n−1))`, clamped to `[0,1]` for the
+field. This includes weak similarities in linear time. Neither the vector sum
+nor any embedding enters another chat. For each factor the
 engine bounds local load `w` as `w/(1+w)`, accumulates the total weight and
 weighted position, and subtracts the current chat's contribution. Each node
 responds to that outside field in proportion to its own factor. For example,
@@ -258,6 +262,48 @@ both traversal and portrait layout. Similarity takes the maximum of overlapping
 signals rather than multiplying a topic's weight. A withdrawn source also
 vacates its slot in other messages' neighbour lists. The expandable outline
 favours semantically distinct extracts.
+
+### Recovering earlier conversations
+
+For each direct Signal reply A–B with verified account attribution, a bounded
+breadth-first walk through authenticated reply edges alone admits up to 24
+other originals from the same chat. For unit vectors let `r=A·B`, `x=A·C`,
+`y=B·C`. The projection coefficients are proportional to `x−ry, y−rx`.
+Both must be positive; nearly degenerate anchors and near duplicates are
+rejected. Require both endpoint cosines ≥0.32 and either a normalized
+midpoint cosine ≥0.64 or an interior interpolation fraction in `[0.18,0.82]`
+with squared projection length ≥0.49. Require a distinct word from each
+endpoint and a new word in C. The strongest candidate per anchor gets a
+revocable soft link. All supporting path nodes must survive. Retrieval gives
+up to three candidates one deduplicated vote of weight 0.65. This neither
+creates Signal ancestry nor proves intent, agreement or entailment.
+
+In the small synthetic `bridge_replay` fixture with local Dolphin 3, support
+in the top three went from 1/8 to 7/8 and exact answers from 5/16 to 10/16
+(1,262 vs 1,291 prompt tokens). One of eight additional overlapping distractors
+was nominated, versus five for word-corroborated midpoint alone. These tuned
+examples do not measure error rates on real chats.
+
+Signal history selectors resolve only against the live graph of the sending
+chat, including pages retrieved by tools. An old photo can be the target:
+the caption is the quote, the observation is private retrieval context.
+Photo observations are excluded from author claims, style samples, inferred
+interaction patterns, bridge witnesses and shared-group reads.
+
+### Digests
+
+Stay-off traffic feeds the same archive. Scheduled windows are half-open
+intervals with 09:00 UTC boundaries. Manual reads advance a separate encrypted
+arrival watermark only after delivery. Both skip pre-forget records, local
+deliveries and expired or removed sources. Long inputs are paged at 48,000
+bytes. A tool-free pass selects up to 32 IDs per page; Rust validates them
+against that page and supplements them with changes and diverse originals.
+The final budget takes turns between pages, adds exact parents and latest
+replies where they fit, and reopens the selected records in time order.
+The delivered digest isn't an independent witness. An already delivered
+message or exported snapshot can't be withdrawn by deleting a source.
+
+### Interaction patterns
 
 Interaction patterns are **tentative psychological interpretations**, not
 profile fields or identity classes. Contrastive examples cover evidence versus

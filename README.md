@@ -41,10 +41,14 @@ through open standards:
   quote back to its oldest known ancestor and distinguishes sibling branches from mentions.
   Nearest context uses shortest paths with cost `1 / strength` per hop. A quote contributes
   3, a correction or contradiction 2, continuation 1.5, topic overlap up to 1, and a matching
-  mention adds 0.5. Inferred links never set reply targets. If the original is unavailable,
+  mention adds 0.5. The bot can swipe-reply to any visible original it retrieves in
+  the same chat, even days later. Inferred links never set reply targets. If the original is unavailable,
   Crawly marks the gap. It doesn't reconstruct the message from a quoted copy.
 - **Recall** combines keyword matches, words used in similar contexts, graph distance,
   who addressed whom and time. A short correction stays with the discussion it answers.
+  Stay controls replies, not collection. With local multilingual memory enabled, a
+  related third message can earn a retrieval boost only inside an existing verified
+  Signal reply component. Removing a supporting message revokes the connection.
   The model can expand an outline down to the original messages, compare what different
   speakers said, and distinguish when something applied from when it was reported.
   Stable tools and transcript precede changing evidence and drafts for prompt-cache reuse.
@@ -58,9 +62,10 @@ through open standards:
 
 ### Seeing
 
-- **Pictures**: send one (tagging the bot in a group) and it works out what you want from the
-  file name and your words: describe it, read a screenshot, translate a menu, use it as its
-  profile picture.
+- **Pictures**: ordinary pictures, including untagged group photos with stay off, go to the
+  configured vision model. The same sealed message records who sent the image, the caption
+  and a fallible visual observation. A swipe-reply quotes only the caption. Tag the bot for
+  a response in its own voice. `VISION_MODEL=none` disables vision.
 - **Stickers** are seen like pictures.
 - **Profiles**: ask about someone and it can look at their profile: name, about text and what
   their picture shows, or the group's name and description. Never their phone number or
@@ -94,7 +99,8 @@ through open standards:
     double-click to reset. No remote scripts, message bodies, names, chat IDs or timestamps.
   - All live conversations settle together in the memory engine, even when the
     portrait is off. There is one 3D origin and no per-chat anchor. Local topic
-    cohesion, relationship strength and participant activity contribute to a
+    cohesion, relationship strength, participant activity and a chat-local mean
+    semantic similarity contribute to a
     common force field. Similar patterns pull together without matching words,
     people or vectors across chats. Positions never influence what a chat can
     recall. No axis represents a metric or time.
@@ -204,8 +210,11 @@ phone attach it with 📎 → File. A card's `.json` works too.
 
 ### Group helpers
 
-- **Summaries** on request (`summarize`) and on a schedule (`SCHEDULE`: daily, weekly or
-  monthly, at 09:00 UTC), attributed by name.
+- **Summaries** use surviving group messages since the last `forget`. Scheduled
+  digests cover the preceding daily, weekly or monthly interval ending at 09:00 UTC
+  (`SCHEDULE`). Manual reads have a separate delivery checkpoint. With `SIGNAL_HISTORY`
+  enabled, both read the sealed archive across restarts. Long windows use source
+  selection, with original messages reopened for the final summary.
 - **Fact-checks**: reply to a message with `@bot is this true?` and it checks every claim in the
   thread, with a web search when it helps.
 - **Per-chat model**: `models` lists what your Open WebUI offers, `use <model>` switches the
@@ -221,7 +230,7 @@ Everything above also works by just asking. These are shortcuts. In groups, tag 
 | Command | What it does |
 |---|---|
 | `help` | Commands, current model and persona |
-| `summarize` | Summarize messages since the last summary |
+| `summarize` | Summarize arrivals since the last delivered manual summary |
 | `search <query>` | Search the web and answer from the results |
 | `imagine <prompt>` | An image from exactly this prompt |
 | `models` / `use <model>` | List models / switch this chat's model |

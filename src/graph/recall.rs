@@ -144,6 +144,32 @@ impl Graph {
             seeds.iter().copied().collect()
         };
         if !origins.is_empty() {
+            // A bridge gets one soft vote, never an inferred reply or a
+            // traversal seed. A live question can also name an exact parent.
+            // A new unquoted request usually has no reply edges of its
+            // own. Let direct query matches nominate existing links too;
+            // this never constructs a link to the request.
+            let bare = !seeds.is_empty() && seeds.iter().all(|&id| self.parent(id).is_none());
+            let matches = literal
+                .iter()
+                .map(|p| p.0)
+                .chain(dense.iter().copied())
+                .filter(|id| bare && !origins.contains(id))
+                .take(4);
+            let endpoints = origins
+                .iter()
+                .copied()
+                .chain(seeds.iter().filter_map(|&id| self.parent(id)))
+                .chain(matches);
+            let bridges = self
+                .knowledge
+                .bridges
+                .candidates(endpoints, |id| self.live(id));
+            fuse(
+                &mut scores,
+                bridges.into_iter().filter(on_topic).take(3),
+                0.65,
+            );
             let near = self.nearest(&origins);
             if full_match {
                 // "Make that seven" has no words in common with the

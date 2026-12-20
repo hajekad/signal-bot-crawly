@@ -858,6 +858,133 @@ fn multilingual_graph_follows_originals() {
     assert!(a.graph("a").lookup(Some("lost puppy"), 0).is_none());
 }
 
+fn bridge_fixture(rows: &[(&str, usize)]) -> Archive {
+    use crate::semantic::replay::author;
+    let mut a = Archive::default();
+    for (i, &(text, parent)) in rows.iter().enumerate() {
+        let id = i + 1;
+        let mut m = say(id as i64, author(id), text);
+        m.profile_labels(&Default::default());
+        if parent > 0 {
+            m.quote = Some(quote(parent as i64, author(parent)));
+        }
+        a.insert("a", m);
+    }
+    while a.graph("a").knowledge.semantic.busy() {
+        a.reflect();
+    }
+    a
+}
+
+#[test]
+fn bridge_retraction_includes_connectors_and_cannot_cross_chats_or_forget() {
+    use crate::semantic::{
+        replay::{author, geometry},
+        Method,
+    };
+    let fixture = || {
+        let mut a = bridge_fixture(&[
+            ("ferry", 0),
+            ("shuttle", 1),
+            ("route", 2),
+            ("ferry shuttle price", 3),
+        ]);
+        let g = a.graph("a");
+        g.knowledge.semantic = geometry();
+        g.rebuild_bridges(Method::Validated);
+        a
+    };
+    let links = |g: &Graph| g.knowledge.bridges.candidates([1, 2], |id| g.live(id));
+    let mut a = fixture();
+    assert_eq!(links(a.graph("a")), vec![4]);
+    let mut wrong = say(4, author(4), "ferry shuttle price");
+    wrong.group_id = Some("other".into());
+    wrong.quote = Some(quote(3, author(3)));
+    wrong.profile_labels(&Default::default());
+    a.insert("other", wrong);
+    assert!(links(a.graph("other")).is_empty());
+    a.change("a", Change::Delete(quote(3, author(3))));
+    assert!(links(a.graph("a")).is_empty());
+    assert_eq!(a.graph("a").parent(4), None);
+    assert_eq!(a.graph("other").nodes.len(), 1);
+    let mut a = fixture();
+    a.change(
+        "a",
+        Change::Edit(quote(4, author(4)), "unrelated change".into()),
+    );
+    assert!(links(a.graph("a")).is_empty());
+    let mut a = fixture();
+    a.forget("a");
+    assert!(links(a.graph("a")).is_empty());
+    let mut restore = say(5, author(5), "look again");
+    restore.quote = Some(quote(4, author(4)));
+    a.insert("a", restore);
+    let g = a.graph("a");
+    assert!(g.live(4));
+    g.knowledge.semantic = geometry();
+    g.rebuild_bridges(Method::Validated);
+    assert!(links(g).is_empty());
+    let mut a = fixture();
+    let g = a.graph("a");
+    g.nodes.get_mut(&3).unwrap().ttl = Some(1);
+    g.deadlines.insert((1003, 3));
+    assert!(links(g).is_empty());
+    a.expire(retention::now());
+    assert!(links(a.graph("a")).is_empty());
+}
+
+#[test]
+#[ignore = "pinned MEMORY_MODEL_DIR"]
+fn multilingual_bridge_requires_the_actual_signal_path() {
+    use crate::semantic::replay::{author, CASES};
+    crate::semantic::start();
+    let mut promoted = 0;
+    for (texts, _, _) in CASES {
+        let mut rows: Vec<_> = texts.into_iter().zip([0, 1, 1, 2, 2, 5, 1, 2]).collect();
+        rows.push((texts[5], 0));
+        let mut a = bridge_fixture(&rows);
+        let links = |g: &Graph| g.knowledge.bridges.candidates([1, 2], |id| g.live(id));
+        let hits = links(a.graph("a"));
+        assert!(!hits.contains(&9));
+        promoted += usize::from(hits.contains(&6));
+        a.change("a", Change::Delete(quote(5, author(5))));
+        assert!(!links(a.graph("a")).contains(&6));
+        let g = a.graph("a");
+        g.nodes.get_mut(&6).unwrap().quote = Some(quote(2, author(1)));
+        g.rebuild_bridges(crate::semantic::Method::Validated);
+        assert!(!links(g).contains(&6));
+    }
+    assert!(promoted > 0);
+}
+
+#[test]
+#[ignore = "pinned MEMORY_MODEL_DIR and synthetic CPU llama-server on localhost:19785"]
+fn bridge_replay() {
+    crate::semantic::replay::compare(
+        bridge_fixture,
+        |a, method, question| {
+            let g = a.graph("a");
+            g.rebuild_bridges(method);
+            (
+                g.knowledge.bridges.candidates([1, 2], |id| g.live(id)),
+                g.recall(question, &[1, 2]),
+            )
+        },
+        |body| {
+            let (status, response) = crate::http::http_post_with_auth(
+                "127.0.0.1",
+                19785,
+                "/v1/chat/completions",
+                body,
+                None,
+            )
+            .unwrap();
+            assert_eq!(status, 200);
+            serde_json::from_str(&response).unwrap()
+        },
+    );
+}
+
 /// Matched budgets: top three originals and the same model, prompt, context,
 /// sampling and output cap. Deliberately small, diagnostic, not a leaderboard.
 #[test]

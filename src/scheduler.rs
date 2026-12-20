@@ -18,21 +18,25 @@ pub fn now_timestamp() -> u64 {
 /// Compute the absolute UNIX timestamp of the next scheduled run.
 pub fn next_run_timestamp(schedule: Schedule) -> u64 {
     let now = now_timestamp();
-    now + seconds_until_next_run(schedule)
-}
-
-/// Compute seconds until the next scheduled run.
-pub fn seconds_until_next_run(schedule: Schedule) -> u64 {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    match schedule {
+    now + match schedule {
         Schedule::Daily => seconds_until_next_daily(now),
         Schedule::Weekly => seconds_until_next_weekly(now),
         Schedule::Monthly => seconds_until_next_monthly(now),
     }
+}
+
+/// Signal timestamps are milliseconds. Use the scheduled edge, never the
+/// time inference happened to start for a particular group.
+pub fn summary_window(schedule: Schedule, due: u64) -> std::ops::Range<i64> {
+    let days = match schedule {
+        Schedule::Daily => 1,
+        Schedule::Weekly => 7,
+        Schedule::Monthly => {
+            let (y, m, _) = days_to_ymd(due / SECS_PER_DAY - 1);
+            days_in_month(y, m)
+        }
+    };
+    ((due - days * SECS_PER_DAY) * 1000) as i64..(due * 1000) as i64
 }
 
 /// Seconds until the next occurrence of TARGET_HOUR:00 UTC.
@@ -65,7 +69,10 @@ fn seconds_until_next_monthly(now: u64) -> u64 {
     let days_since_epoch = now / SECS_PER_DAY;
 
     // Compute year/month/day from days since epoch
-    let (year, month, _day) = days_to_ymd(days_since_epoch);
+    let (year, month, day) = days_to_ymd(days_since_epoch);
+    if day == 1 && now % SECS_PER_DAY < TARGET_HOUR * SECS_PER_HOUR {
+        return seconds_until_next_daily(now);
+    }
 
     // Target: 1st of next month
     let (next_year, next_month) = if month == 12 {
@@ -77,18 +84,7 @@ fn seconds_until_next_monthly(now: u64) -> u64 {
     let target_days = ymd_to_days(next_year, next_month, 1);
     let target = target_days * SECS_PER_DAY + TARGET_HOUR * SECS_PER_HOUR;
 
-    if now < target {
-        target - now
-    } else {
-        // Already past target — aim for month after next
-        let (y2, m2) = if next_month == 12 {
-            (next_year + 1, 1)
-        } else {
-            (next_year, next_month + 1)
-        };
-        let target_days2 = ymd_to_days(y2, m2, 1);
-        target_days2 * SECS_PER_DAY + TARGET_HOUR * SECS_PER_HOUR - now
-    }
+    target - now
 }
 
 fn is_leap_year(y: u64) -> bool {
@@ -287,6 +283,27 @@ pub fn format_timestamp(millis: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_edges_are_calendar_aligned_even_on_restart() {
+        let edge = |date| iso_day_ms(date).unwrap() + 9 * 3600_000;
+        let due = edge("2024-03-01") as u64 / 1000;
+        assert_eq!(seconds_until_next_monthly(due - 1), 1);
+        assert_eq!(seconds_until_next_monthly(due), 31 * SECS_PER_DAY);
+        assert_eq!(
+            summary_window(Schedule::Monthly, due),
+            edge("2024-02-01")..edge("2024-03-01")
+        );
+        let monday = edge("2026-12-21") as u64 / 1000;
+        assert_eq!(
+            summary_window(Schedule::Weekly, monday),
+            edge("2026-12-14")..edge("2026-12-21")
+        );
+        assert_eq!(
+            summary_window(Schedule::Daily, monday),
+            edge("2026-12-20")..edge("2026-12-21")
+        );
+    }
 
     #[test]
     fn test_local_time_eu() {

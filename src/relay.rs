@@ -526,6 +526,7 @@ mod tests {
                     original: Some(signal::Original {
                         bytes: 0,
                         named: false,
+                        images: 0,
                         named_tags: vec![],
                     }),
                     ..Default::default()

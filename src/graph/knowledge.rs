@@ -14,6 +14,7 @@ const SAMPLES: usize = 4;
 #[derive(Default)]
 pub(super) struct Index {
     pub semantic: crate::semantic::Index<usize>,
+    pub bridges: crate::semantic::Bridges<usize>,
     pub docs: BTreeMap<usize, Features>,
     pub length: usize,
     pub claims: BTreeMap<usize, Vec<Claim>>,
@@ -58,6 +59,7 @@ impl Index {
     }
 
     pub fn withdraw(&mut self, id: usize) {
+        self.bridges = Default::default();
         self.semantic.remove(id);
         self.claims.clear();
         self.relations.clear();
@@ -87,7 +89,7 @@ impl Index {
 
     /// Select diverse representative messages, not a summary of a summary.
     /// Always keep endpoints; prefer the most additional distinct terms.
-    fn representatives(&self, mut ids: Vec<usize>) -> Vec<usize> {
+    pub(super) fn representatives(&self, mut ids: Vec<usize>) -> Vec<usize> {
         if ids.len() <= SAMPLES {
             return ids;
         }
@@ -392,6 +394,9 @@ impl Graph {
     fn validate(&self, p: &Proposed) -> Option<Claim> {
         let mut m = self.message(p.source);
         m.reactions.clear();
+        if m.has_images() {
+            m.restrict_to_original()?;
+        }
         // A separate agent reporting back isn't the account's own view.
         if m.voice_generation == Some(0) {
             return None;
@@ -547,6 +552,9 @@ impl Graph {
     pub(super) fn evidence(&self, id: usize) -> String {
         let mut message = self.message(id);
         message.reactions.clear();
+        if message.has_images() && message.restrict_to_original().is_none() {
+            return String::new();
+        }
         crate::display_text(&message)
     }
 }

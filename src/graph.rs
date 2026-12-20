@@ -17,6 +17,7 @@ use crate::{
 };
 use std::hash::{BuildHasher, RandomState};
 
+pub mod digest;
 mod knowledge;
 mod recall;
 #[cfg(test)]
@@ -97,7 +98,10 @@ impl Archive {
                     vault.policy(&chat, &policy);
                 }
                 let mut g = Graph {
-                    next: policy.boundary.max(policy.voice_boundary),
+                    next: policy
+                        .boundary
+                        .max(policy.voice_boundary)
+                        .max(policy.summarized),
                     policy,
                     files: Some(files),
                     ..Default::default()
@@ -220,7 +224,9 @@ impl Archive {
                 work = true;
                 if g.live(id) {
                     let mut m = g.message(id);
-                    let original = m.restrict_to_original().is_some();
+                    // Describe the image in this message's search vector, not
+                    // in the sender's preferences or reply-bridge evidence.
+                    let original = !m.has_images() && m.restrict_to_original().is_some();
                     let personal =
                         original && m.sender_uuid.as_deref().is_some_and(crate::signal::is_aci);
                     g.dense_changed |=
@@ -231,6 +237,7 @@ impl Archive {
                 }
                 // Coalesce the cold rebuild into one extra alignment per chat.
                 if !g.knowledge.semantic.busy() && g.dense_changed {
+                    g.rebuild_bridges(crate::semantic::Method::Validated);
                     g.projection_revision += 1;
                     g.dense_changed = false;
                 }
@@ -410,6 +417,7 @@ impl Archive {
             g.checkpoint_claims(id);
         }
     }
+    #[cfg(test)]
     pub fn resolve(&self, chat: &str, q: &Quote) -> Option<Message> {
         let g = self.chats.get(chat)?;
         let id = g.resolve(q)?;
@@ -542,6 +550,22 @@ impl Graph {
     pub fn visible(&self, id: usize) -> bool {
         id > self.policy.boundary || self.recalled.contains(&id)
     }
+    pub fn quote_target(&self, id: usize) -> Option<Message> {
+        let m = self.nodes.get(&id)?;
+        if !self.live(id)
+            || self.session_deliveries.contains(&id)
+            || m.timestamp <= 0
+            || identity(m).is_empty()
+        {
+            return None;
+        }
+        let q = Quote {
+            id: m.timestamp,
+            author: identity(m).into(),
+            text: String::new(),
+        };
+        (self.resolve(&q) == Some(id)).then(|| self.message(id))
+    }
     pub fn message(&self, id: usize) -> Message {
         if let Some(m) = self.volatile.get(&id) {
             return m.read();
@@ -653,6 +677,7 @@ impl Graph {
     /// another top-three neighbour. Replay the surviving salted postings in
     /// source order, without opening message bodies or running inference.
     fn rebuild_links(&mut self) {
+        self.rebuild_bridges(crate::semantic::Method::Validated);
         self.links.clear();
         self.concepts.clear();
         let mut terms = BTreeMap::<usize, BTreeSet<u64>>::new();
@@ -680,6 +705,37 @@ impl Graph {
             }
         }
         self.links = links;
+    }
+
+    fn rebuild_bridges(&mut self, method: crate::semantic::Method) {
+        // Never start from a restored pre-forget branch, inferred relation,
+        // local delivery or legacy record without original-text provenance.
+        let valid = |id| {
+            id > self.policy.boundary
+                && self.live(id)
+                && !self.session_deliveries.contains(&id)
+                && self.nodes[&id].voice_generation.is_none()
+                && !self.nodes[&id].has_images()
+                && self.nodes[&id]
+                    .original
+                    .as_ref()
+                    .is_some_and(|o| o.bytes > 0 && o.bytes <= self.sizes[&id])
+                && self.nodes[&id]
+                    .sender_uuid
+                    .as_deref()
+                    .is_some_and(crate::signal::is_aci)
+        };
+        let anchors = self.nodes.iter().filter_map(|(&child, m)| {
+            let q = m.quote.as_ref()?;
+            let parent = self.resolve(q)?;
+            (q.id < m.timestamp
+                && valid(parent)
+                && valid(child)
+                && (m.group_id.is_some() || identity(m) == identity(&self.nodes[&parent]))
+                && q.author == identity(&self.nodes[&parent]))
+            .then_some((parent, child))
+        });
+        self.knowledge.bridges = self.knowledge.semantic.bridges(method, anchors);
     }
     // Random per-chat fingerprints, never a readable vocabulary. Include ordered
     // word pairs so recurring phrases survive even when individual terms are common.
@@ -788,6 +844,9 @@ impl Graph {
             self.person(identity(m), sender_label(m)),
             m.timestamp
         );
+        if let Some(o) = m.original.as_ref().filter(|o| o.images > 0) {
+            header.push_str(&format!(" sent {} image(s)", o.images));
+        }
         if identity(m) == bot_identity().0 {
             if let Some(name) = &m.character {
                 header.push_str(&format!(" (as {})", serde_json::json!(name)));
@@ -1258,9 +1317,16 @@ impl Graph {
                 said.push((answered, id));
             }
         }
+        let written = |id| {
+            let mut message = self.message(id);
+            if message.has_images() {
+                message.restrict_to_original()?;
+            }
+            (!message.text.trim().is_empty()).then_some(message)
+        };
         said.into_iter()
             .rev()
-            .map(|(answered, id)| (answered.map(|a| self.message(a)), self.message(id)))
+            .filter_map(|(answered, id)| Some((answered.and_then(written), written(id)?)))
             .collect()
     }
 
@@ -1289,7 +1355,7 @@ impl Graph {
             .enumerate()
             .map(|(i, (&id, _))| (id, i))
             .collect();
-        let mut pairs = BTreeSet::new();
+        let mut pairs = BTreeMap::<_, f64>::new();
         let mut authors = BTreeMap::<&str, Vec<usize>>::new();
         let mut recipients = BTreeMap::<&str, Vec<usize>>::new();
         let mut exchanges = BTreeMap::<(&str, &str), Vec<usize>>::new();
@@ -1324,17 +1390,25 @@ impl Graph {
             }
             for b in self.parent(a).into_iter().chain(self.linked(a)) {
                 if a != b && ids.contains_key(&b) {
-                    pairs.insert((a.min(b), a.max(b)));
+                    pairs.entry((a.min(b), a.max(b))).or_default();
                 }
+            }
+            for (b, score) in self.knowledge.bridges.links(a, |id| ids.contains_key(&id)) {
+                let weight = pairs.entry((a.min(b), a.max(b))).or_default();
+                *weight = weight.max(score);
             }
         }
         let edges = pairs
             .into_iter()
-            .map(|(a, b)| LocalEdge {
-                a: ids[&a],
-                b: ids[&b],
-                weight: self.connection(a, b).1,
-                semantic: self.topic_strength(a, b),
+            .map(|((a, b), bridge)| {
+                let w = self.connection(a, b).1;
+                let gain = (bridge - w).max(0.);
+                LocalEdge {
+                    a: ids[&a],
+                    b: ids[&b],
+                    weight: w + gain,
+                    semantic: self.topic_strength(a, b) + gain,
+                }
             })
             .collect();
         // Participant forces are anonymous sets of message indices. They never
@@ -1379,6 +1453,7 @@ impl Graph {
             edges,
             affinities,
             seeds,
+            cohesion: self.knowledge.semantic.cohesion(|id| ids.contains_key(&id)),
         }
     }
 
@@ -1443,6 +1518,7 @@ pub struct Topology {
     pub edges: Vec<LocalEdge>,
     pub affinities: Vec<(Vec<usize>, f32)>,
     pub seeds: Vec<u64>,
+    pub cohesion: f32,
 }
 
 pub struct LocalEdge {
@@ -1486,6 +1562,52 @@ pub fn walk<I: Iterator<Item = (usize, f64)>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_is_searchable_but_its_description_is_not_authored_or_independently_quotable() {
+        let mut a = Archive::default();
+        let mut photo = Message {
+            group_id: Some("room".into()),
+            sender: "member".into(),
+            timestamp: 7,
+            text: "On the lake".into(),
+            ..Default::default()
+        };
+        photo.profile_labels(&HashMap::new());
+        photo.note_images(&["[Sent an image. Visual observation: turquoise canoe]".into()]);
+        a.insert("room", photo);
+        let g = a.graph("room");
+        assert!(g
+            .lookup(Some("turquoise canoe"), 0)
+            .unwrap()
+            .contains("sent 1 image"));
+        assert!(g.quote_target(1).unwrap().has_images());
+        assert_eq!(g.evidence(1), "On the lake");
+        assert_eq!(g.spoken_by(&["member"], 8, 1)[0].1.text, "On the lake");
+        assert!(a.graph("other").quote_target(1).is_none());
+        a.forget("room");
+        assert!(a.graph("room").quote_target(1).is_none());
+        let q = Quote {
+            id: 7,
+            author: "member".into(),
+            text: String::new(),
+        };
+        a.insert(
+            "room",
+            Message {
+                group_id: Some("room".into()),
+                sender: "other".into(),
+                timestamp: 8,
+                quote: Some(q.clone()),
+                text: "That one".into(),
+                ..Default::default()
+            },
+        );
+        assert!(a.graph("room").quote_target(1).is_some());
+        a.change("room", Change::Delete(q));
+        assert!(a.graph("room").quote_target(1).is_none());
+        assert!(!a.graph("room").test_digest("room").contains("turquoise"));
+    }
 
     #[test]
     fn repeated_turns_cannot_fill_the_topic_page_or_mimic_sample() {

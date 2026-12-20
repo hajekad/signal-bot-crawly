@@ -1,6 +1,10 @@
 //! Shared immutable weights; each thread of conversation owns its own Index.
 //! Inputs are opened one at a time by the owner. Only source IDs wait in line.
+mod bridge;
 mod encoder;
+#[cfg(test)]
+pub(crate) mod replay;
+pub use bridge::{Bridges, Method};
 use encoder::Encoder;
 use ndarray::Array1;
 use std::{
@@ -205,12 +209,14 @@ impl Model {
 
 struct Entry {
     vector: Vector,
+    words: BTreeSet<u64>,
     at: i64,
     tendency: Option<usize>,
 }
 
 #[derive(Default)]
 pub struct Index<I> {
+    salt: std::hash::RandomState,
     pending: BTreeSet<I>,
     docs: BTreeMap<I, Entry>,
     // Each source nominates its three nearest neighbours above the floor.
@@ -253,6 +259,28 @@ impl<I: Copy + Ord> Index<I> {
         Some(self.docs.get(&a)?.vector.dot(&self.docs.get(&b)?.vector))
     }
 
+    /// Mean cosine of distinct local originals, including pairs too weak
+    /// to be neighbours. For unit vectors ||sum||² = n + 2 sum_{i<j} cos(i,j).
+    /// Recompute from eligible sources only. Neither the sum nor a direction
+    /// leaves this index; a rotation of every local vector has no effect.
+    pub fn cohesion(&self, eligible: impl Fn(I) -> bool) -> f32 {
+        let mut vectors = self
+            .docs
+            .iter()
+            .filter_map(|(&id, d)| eligible(id).then_some(&d.vector));
+        let (Some(first), Some(second)) = (vectors.next(), vectors.next()) else {
+            return 0.;
+        };
+        let mut sum = first + second;
+        let mut count = 2usize;
+        for vector in vectors {
+            sum += vector;
+            count += 1;
+        }
+        let n = count as f32;
+        ((sum.dot(&sum) - n) / (n * (n - 1.))).clamp(0., 1.)
+    }
+
     pub fn strength(&self, a: I, b: I) -> f64 {
         [(a, b), (b, a)]
             .into_iter()
@@ -282,6 +310,7 @@ impl<I: Copy + Ord> Index<I> {
             id,
             Entry {
                 vector,
+                words: bridge::words(&self.salt, text),
                 at,
                 tendency,
             },
@@ -310,10 +339,10 @@ impl<I: Copy + Ord> Index<I> {
         for &(other, _) in &best {
             self.reverse.entry(other).or_default().insert(id);
         }
-        let linked = !best.is_empty();
         self.best.insert(id, best);
         self.docs.insert(id, entry);
-        linked
+        // Even a source below the neighbour floor changes local cohesion.
+        self.docs.len() > 1
     }
 
     pub fn remove(&mut self, id: I) {
@@ -458,6 +487,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cohesion_is_local_orientation_free_and_rebuilt_from_survivors() {
+        let mut index = Index::default();
+        for (id, (x, y)) in [(1., 0.), (0., 1.), (0.6, 0.8)].into_iter().enumerate() {
+            index.insert(
+                id,
+                Entry {
+                    vector: Array1::from(vec![x, y]),
+                    words: Default::default(),
+                    at: 0,
+                    tendency: None,
+                },
+            );
+        }
+        assert_eq!(index.cohesion(|i| i == 2), 0.);
+        assert_eq!(index.cohesion(|i| i != 2), 0.);
+        assert!((index.cohesion(|_| true) - 1.4 / 3.).abs() < 1e-6);
+        assert_eq!(index.strength(0, 2), 0.);
+        let expected = index.cohesion(|i| i != 1);
+        assert!((expected - 0.6).abs() < 1e-6);
+        for doc in index.docs.values_mut() {
+            doc.vector.swap(0, 1);
+        }
+        index.remove(1);
+        assert_eq!(index.cohesion(|_| true), expected);
+    }
+
+    #[test]
     fn withdrawal_matches_a_clean_rebuild_in_both_directions() {
         let build = |skip| {
             let mut index = Index::default();
@@ -468,6 +524,7 @@ mod tests {
                     id,
                     Entry {
                         vector,
+                        words: Default::default(),
                         at: id,
                         tendency: None,
                     },

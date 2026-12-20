@@ -180,7 +180,7 @@ fn solve(stamp: Stamp, layers: Vec<Layer>, current: impl Fn() -> bool) -> Option
     let positions = settle(&layers, true, &current)?;
     let structural = if layers
         .iter()
-        .any(|l| l.topology.edges.iter().any(|e| e.semantic > 0.))
+        .any(|l| l.topology.cohesion > 0. || l.topology.edges.iter().any(|e| e.semantic > 0.))
     {
         settle(&layers, false, current)?
     } else {
@@ -194,10 +194,9 @@ fn solve(stamp: Stamp, layers: Vec<Layer>, current: impl Fn() -> bool) -> Option
     })
 }
 
-// Public factors: topic cohesion, non-topic relationship strength, and
-// participant/exchange load. They describe the shape of local interactions,
-// never which topic, which user or what was said. No factor is a spatial axis.
-const CHANNELS: usize = 3;
+// Public factors: local topic links, non-topic relationships, participant
+// load and overall semantic cohesion. No topic, user or spatial axis.
+const CHANNELS: usize = 4;
 type Factors = [f32; CHANNELS];
 
 struct Field {
@@ -224,7 +223,8 @@ impl Field {
             if start == end {
                 continue;
             }
-            factors.resize(end, [0.; CHANNELS]);
+            let cohesion = if topics { t.cohesion } else { 0. };
+            factors.resize(end, [0., 0., 0., cohesion]);
             for e in &t.edges {
                 for i in [e.a, e.b] {
                     let f = &mut factors[start + i];
@@ -358,7 +358,11 @@ fn settle(layers: &[Layer], topics: bool, current: impl Fn() -> bool) -> Option<
     let mut force = vec![[0.; 3]; n];
     let mut order: Vec<_> = (0..n).collect();
     order.sort_unstable_by_key(|&i| seeds[i]);
-    let samples = (n - 1).min(128);
+    // Each unordered pair contributes to both endpoints. Offset d and n-d
+    // are the same pairs. The even antipode needs just half a sweep.
+    let span = n / 2;
+    let samples = span.min(64);
+    let scale = span as f32 / (samples as f32 * (n - 1) as f32);
     let mut offsets = vec![0; samples];
     let confinement = 1. / (n as f32).sqrt();
     for pass in 0..120 {
@@ -392,14 +396,17 @@ fn settle(layers: &[Layer], topics: bool, current: impl Fn() -> bool) -> Option<
         // Every node participates. Rotate through bounded repulsion samples
         // in seed order on large archives, always updating both endpoints.
         for (k, offset) in offsets.iter_mut().enumerate() {
-            *offset = 1 + (k * (n - 1) / samples + pass * 17) % (n - 1);
+            *offset = 1 + (k * span / samples + pass) % span;
         }
         for (index, &i) in order.iter().enumerate() {
             for &offset in &offsets {
+                if 2 * offset == n && index >= span {
+                    continue;
+                }
                 let slot = index + offset;
                 let j = order[if slot < n { slot } else { slot - n }];
                 let d = distance(p[i], p[j]).max(0.001);
-                let gain = 0.5 / (samples as f32 * d * d * d);
+                let gain = scale / (d * d * d);
                 for axis in 0..3 {
                     let f = (p[i][axis] - p[j][axis]) * gain;
                     force[i][axis] += f;
@@ -453,6 +460,9 @@ mod tests {
         retention::Change,
         signal::{Message, Quote},
     };
+    use std::time::{Duration, Instant};
+
+    static LIVE_SPACE: Mutex<()> = Mutex::new(());
 
     fn sample(weight: f64, semantic: f64) -> Layer {
         Layer {
@@ -461,6 +471,7 @@ mod tests {
             topology: Topology {
                 seeds: vec![0x1de5353433421, 0x923145679afc0dd1, 0x4987612401234567],
                 affinities: vec![],
+                cohesion: 0.,
                 edges: vec![LocalEdge {
                     a: 0,
                     b: 2,
@@ -612,7 +623,204 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires pinned local MEMORY_MODEL_DIR"]
+    fn multilingual_weak_similarity_moves_another_layer_without_creating_edges() {
+        crate::semantic::start();
+        let mut a = Archive::default();
+        for (chat, texts) in [
+            (
+                "west",
+                ["I need to buy a car.", "Na silnici stojí nákladní vůz."],
+            ),
+            (
+                "east",
+                [
+                    "Můj pes se ztratil v lese.",
+                    "A kitten is hiding under a bed.",
+                ],
+            ),
+        ] {
+            for (i, s) in texts.into_iter().enumerate() {
+                let mut m = say(chat, i as i64 + 1, s);
+                m.profile_labels(&Default::default());
+                a.insert(chat, m);
+            }
+        }
+        let solve = |a: &mut Archive| {
+            let revision = a.revision();
+            while a.chats.values().any(|g| g.knowledge.semantic.busy()) {
+                a.reflect();
+            }
+            assert!(a.revision() > revision);
+            let layers = snapshot(a, "test");
+            assert!(layers.iter().all(|l| l.topology.edges.is_empty()));
+            fixture(layers)
+        };
+        let before = solve(&mut a);
+        let west = a.chats["west"].topology(retention::now()).cohesion;
+        assert!(west > 0.);
+        let i = before
+            .layers
+            .iter()
+            .position(|l| l.topology.cohesion == west)
+            .unwrap();
+        // A uniform layer factor changes the attraction *between* layers.
+        // With two particles per layer, their internal separations can both
+        // stay at equilibrium while the separation of the two layers changes.
+        let gap = |f: &Frame| {
+            let center = |i: usize| {
+                std::array::from_fn(|k| (f.positions[i][k] + f.positions[i + 1][k]) / 2.)
+            };
+            distance(center(0), center(2))
+        };
+        let q = Quote {
+            id: 2,
+            author: "sender2".into(),
+            text: String::new(),
+        };
+        a.change(
+            "east",
+            Change::Edit(q.clone(), "The airport is closed for repairs.".into()),
+        );
+        let changed = solve(&mut a);
+        assert_eq!(before.structural, changed.structural);
+        assert_eq!(changed.layers[i].topology.cohesion, west);
+        assert_ne!(
+            before.layers[1 - i].topology.cohesion,
+            changed.layers[1 - i].topology.cohesion
+        );
+        let shift =
+            before.layers[1 - i].topology.cohesion - changed.layers[1 - i].topology.cohesion;
+        assert!((gap(&changed) - gap(&before)) * shift.signum() > 1e-5);
+        assert_ne!(before.positions[2 * i], changed.positions[2 * i]);
+        a.change("east", Change::Delete(q));
+        let removed = fixture(snapshot(&a, "test"));
+        assert_eq!(removed.layers[1 - i].topology.cohesion, 0.);
+        assert_eq!(removed.structural, removed.positions);
+    }
+
+    #[test]
+    fn live_worker_rebuilds_after_expiry_and_withdrawal_without_a_publisher() {
+        let _guard = LIVE_SPACE.lock().unwrap();
+        let mut space = Space::start();
+        let mut archive = Archive::default();
+        let frame = |space: &Space| {
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(frame) = space.current() {
+                    return frame;
+                }
+                assert!(Instant::now() < end, "worker did not publish");
+                std::thread::yield_now();
+            }
+        };
+        archive.insert("one", say("one", 1, "permanent"));
+        space.refresh(&archive, "test");
+        let first = frame(&space);
+        assert_eq!(first.positions, [[0.; 3]]);
+        let now = retention::now();
+        archive.insert(
+            "two",
+            Message {
+                ttl: Some(60),
+                ..say("two", now, "temporary")
+            },
+        );
+        space.refresh(&archive, "test");
+        let both = frame(&space);
+        assert!(!first.stamp.current());
+        assert_eq!(both.positions.len(), 2);
+        assert_eq!(both.positions[0], both.positions[1].map(|v| -v));
+        assert!(distance(both.positions[0], both.positions[1]) > 0.);
+        assert_eq!(both.stamp.until, now + 60_000);
+        archive.expire(both.stamp.until);
+        space.refresh(&archive, "test");
+        assert!(!both.stamp.current());
+        assert_eq!(frame(&space).positions, first.positions);
+        invalidate();
+        assert!(space.current().is_none());
+        archive.change(
+            "one",
+            Change::Delete(Quote {
+                id: 1,
+                author: "sender1".into(),
+                text: String::new(),
+            }),
+        );
+        space.refresh(&archive, "test");
+        assert!(frame(&space).layers.is_empty());
+    }
+
+    #[test]
+    #[ignore = "optimized synthetic full-archive timing"]
+    fn full_archive_scale() {
+        let mut layers = vec![];
+        for i in 0..12u64 {
+            let n = if i == 0 { 1735 } else { 32 };
+            let seeds = (0..n)
+                .map(|k| {
+                    let mut h = DefaultHasher::new();
+                    (i, k).hash(&mut h);
+                    h.finish()
+                })
+                .collect();
+            let edges = (0..if i == 0 {
+                6567
+            } else {
+                106 + usize::from(i <= 5)
+            })
+                .map(|k| {
+                    let a = k % n;
+                    let b = (a + 1 + k / n) % n;
+                    let semantic = if k % 4 == 0 { 0. } else { 0.72 };
+                    LocalEdge {
+                        a,
+                        b,
+                        weight: if semantic == 0. { 3. } else { semantic },
+                        semantic,
+                    }
+                })
+                .collect();
+            let affinities = (0..8).map(|j| ((j..n).step_by(8).collect(), 0.6)).collect();
+            layers.push(Layer {
+                token: i,
+                dormant: 0,
+                topology: Topology {
+                    seeds,
+                    edges,
+                    affinities,
+                    cohesion: 0.18,
+                },
+            });
+        }
+        let t = Instant::now();
+        let result = fixture(layers);
+        println!(
+            "Two solves, 12 chats, 2087 nodes, 7738 links: {:?}",
+            t.elapsed()
+        );
+        assert_eq!(
+            result
+                .layers
+                .iter()
+                .map(|l| l.topology.edges.len())
+                .sum::<usize>(),
+            7738
+        );
+        for positions in [&result.positions, &result.structural] {
+            assert_eq!(positions.len(), 2087);
+            for k in 0..3 {
+                let mean =
+                    positions.iter().map(|p| p[k] as f64).sum::<f64>() / positions.len() as f64;
+                assert!(mean.abs() < 1e-6);
+            }
+        }
+        assert!(settle(&result.layers, true, || false).is_none());
+    }
+
+    #[test]
     fn obsolete_alignment_and_retry_lose_publication_rights() {
+        let _guard = LIVE_SPACE.lock().unwrap();
         let mut archive = Archive::default();
         let (wake, _rx) = mpsc::sync_channel(1);
         let mut space = Space {
