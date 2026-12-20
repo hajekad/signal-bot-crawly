@@ -231,8 +231,10 @@ impl Archive {
                     // Describe the image in this message's search vector, not
                     // in the sender's preferences or reply-bridge evidence.
                     let original = !m.has_visual_media() && m.restrict_to_original().is_some();
-                    let personal =
-                        original && m.sender_uuid.as_deref().is_some_and(crate::signal::is_aci);
+                    let personal = original
+                        && m.sender_uuid
+                            .as_deref()
+                            .is_some_and(|id| crate::channel::active().is_account_id(id));
                     g.dense_changed |=
                         g.knowledge
                             .semantic
@@ -771,7 +773,7 @@ impl Graph {
                 && self.nodes[&id]
                     .sender_uuid
                     .as_deref()
-                    .is_some_and(crate::signal::is_aci)
+                    .is_some_and(|id| crate::channel::active().is_account_id(id))
         };
         let anchors = self.nodes.iter().filter_map(|(&child, m)| {
             let q = m.quote.as_ref()?;

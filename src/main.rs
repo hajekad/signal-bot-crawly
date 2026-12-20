@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long `signal::next_event` blocks before periodic work gets a turn.
+/// How long `Channel::receive` waits before periodic work gets a turn.
 const TICK: Duration = Duration::from_secs(1);
 /// Most messages handled in one round; a busy burst is split over several.
 const MAX_BATCH: usize = 50;
@@ -114,17 +114,8 @@ fn main() {
         println!("Speech: on (voice-message replies)");
     }
 
-    channel::install(Box::new(signal::Signal));
+    start_signal(&config);
     println!("Channel: {}", channel::active().name());
-    // A missing socket on a cold boot exits here; the service manager restarts us.
-    if let Err(e) = signal::connect(&config.signal_cli, TICK) {
-        eprintln!("{}", e);
-        std::process::exit(1);
-    }
-    match signal::subscribe() {
-        Ok(()) => println!("Subscribed to messages (manual receive mode)"),
-        Err(e) => println!("Not subscribing ({}); assuming --receive-mode=on-start", e),
-    }
 
     // Its name is the one on its own Signal profile (people see and tag that); BOT_NAME only
     // when the profile has none
@@ -2715,6 +2706,21 @@ fn drain_deferred_events(
         route_inbound(batch, messages, reactions, files, typing, changes);
     }
     Ok(())
+}
+
+/// Connect to the signal-cli daemon and make Signal the channel. Another service gets its
+/// own start function here.
+fn start_signal(config: &config::Config) {
+    channel::install(Box::new(signal::Signal));
+    // A missing socket on a cold boot exits here; the service manager restarts us.
+    if let Err(e) = signal::connect(&config.signal_cli, TICK) {
+        eprintln!("{}", e);
+        std::process::exit(1);
+    }
+    match signal::subscribe() {
+        Ok(()) => println!("Subscribed to messages (manual receive mode)"),
+        Err(e) => println!("Not subscribing ({}); assuming --receive-mode=on-start", e),
+    }
 }
 
 /// Sort what a service received into this round's lists.
