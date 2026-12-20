@@ -56,6 +56,7 @@ pub fn outgoing(raw: &str) -> Option<String> {
         || text.contains("media_in_available_posts")
         || text.contains("by_asker")
         || text.contains("local_time_now")
+        || text.contains("\"posted_at\"") && text.contains("\"sender\"")
         || text.contains("verified_titles")
         || text.contains("current_dm")
         || text.contains("recent_dm")
@@ -731,6 +732,7 @@ mod tests {
         assert!(outgoing(&raw.replace("you (Clanker)", "Other")).is_none());
         assert!(outgoing("[Signal: you at 3] private").is_none());
         assert!(outgoing("MsgRef2 supersedes MsgRef1 w=2.00 d=0.83").is_none());
+        assert!(outgoing(r#"[{"posted_at":"Thursday","sender":"you","videos":1}]"#).is_none());
         for leak in [
             "[thinking]\n```\n[thinking]\nnotes\n[/thinking]\n```\nanswer",
             "hello\n[THINKING] unfinished",
