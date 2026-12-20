@@ -229,7 +229,7 @@ mod compact_tests {
             assert_eq!(prompt.matches(text).count(), 1);
         }
         for (i, id) in [(1, 2), (2, 1)] {
-            let prefix = format!("#{i} ");
+            let prefix = format!("PickRef{i} ");
             let row = prompt
                 .lines()
                 .find_map(|s| s.strip_prefix(&prefix))

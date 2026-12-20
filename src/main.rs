@@ -1236,7 +1236,7 @@ fn main() {
                 }
                 let clean = |text: &str| {
                     let reply = persona.as_ref().map(|card| card.clean_reply(text));
-                    conversation::outgoing(reply.as_deref().unwrap_or(text))
+                    clean_chat_reply(reply.as_deref().unwrap_or(text))
                 };
                 let used_tools=std::cell::Cell::new(false);
                 let answer = agent::with_assignment(msg,||pages.complete(&model, &messages, chat, &archive.chats[chat],&used_tools)).and_then(|text| {
@@ -1724,16 +1724,25 @@ fn command_lines(text: &str, known: &[(String, String)]) -> Vec<String> {
 }
 
 const ANSWER_ACTIONS_HINT: &str = "Your message goes out as a swipe-reply to the message you're \
-     answering. To reply to a different one, start with [reply #N], N being the number shown \
-     before it. You can also react to messages with any emoji, like people do, when it fits: \
-     [react #N 😂] (without a number it reacts to the message you're answering). Reactions go \
+     answering. To reply to a different one, start with [reply PickRefN], using its PickRef label. \
+     You can also react to messages with any emoji, like people do, when it fits: \
+     [react PickRefN 😂] (without a number it reacts to the message you're answering). Reactions go \
      anywhere in your answer and several are fine; an answer can be just a reaction when that \
      says it all. Reactions others gave show as [reactions: ...] after a message.";
 
-const DM_REACT_HINT: &str = "New messages are numbered #N. Normally write one plain answer to \
-     the whole current conversation; to quote a specific message instead, start with [reply #N]. \
+const DM_REACT_HINT: &str = "New messages have PickRef labels. Normally write one plain answer to \
+     the whole current conversation; to quote a specific message instead, start with [reply PickRefN]. \
      You can react to their message with any emoji, like people do, when it fits: write [react 😂] \
      anywhere in your answer. An answer can be just a reaction when that says it all.";
+
+/// Translate private labels only inside complete routing controls. The normal
+/// output guard rejects any remaining label, including in an editor revision.
+fn clean_chat_reply(text: &str) -> Option<String> {
+    static CONTROL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\[(reply|react)\s+PickRef([0-9]+)(\s+[^\]\r\n]{1,30})?\]").unwrap()
+    });
+    conversation::outgoing(&CONTROL.replace_all(text, "[$1 #$2$3]"))
+}
 
 /// Only ordinary text can be revised. Preserve the selected reply target;
 /// commands, reactions, alternate branches and tool results are not edits.
@@ -2940,6 +2949,20 @@ mod answer_tests {
             timestamp: ts,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn private_selectors_are_actions_not_shared_message_numbers() {
+        use super::clean_chat_reply;
+        let c = [msg(1), msg(2)];
+        let raw = clean_chat_reply("[reply PickRef2] PR #1 [react PickRef1 😂]").unwrap();
+        let a = parse_answer(&raw, &c);
+        assert_eq!(a.text, "PR #1");
+        assert_eq!(a.reply_to.unwrap().timestamp, 2);
+        assert_eq!(a.reactions[0].0.unwrap().timestamp, 1);
+        assert!(clean_chat_reply("Compare PickRef5 and PickRef9").is_none());
+        assert!(clean_chat_reply("[reply PickRef1] PickRef18 failed").is_none());
+        assert!(clean_chat_reply("See #5 and #9 for the changes").is_some());
     }
 
     #[test]
