@@ -53,6 +53,10 @@ impl EncryptedStore {
         self.data.get(key).map(|s| s.as_str())
     }
 
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.data.keys().map(String::as_str)
+    }
+
     /// Set a key-value pair and persist to disk.
     pub fn set(&mut self, key: &str, value: &str) {
         self.data.insert(key.to_string(), value.to_string());

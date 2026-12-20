@@ -52,34 +52,29 @@ pub struct Settings {
     pub song_api_key: String,
     /// Music models in order; the next one is tried when one fails or refuses
     pub song_models: Vec<String>,
-    /// signal-cli's attachment directory: readable by signal-cli, for the profile picture
-    pub attachments_dir: String,
     /// Keys the per-chat session ids, so they reveal nothing about the chat
     pub session_key: String,
     /// Everyone ("*") or specific DMs for manual profile changes.
     pub admins: Vec<String>,
 }
 
-/// Owner DM keys learned at runtime: a DM is keyed by the number when Signal shares it, while
-/// BOT_ADMINS may list only the UUID.
+/// A configured number can identify an account even when the DM uses its UUID.
 static LEARNED_ADMINS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
-/// A DM from `sender` (with `uuid`): if the UUID is an admin's, its number counts too.
-pub fn note_dm_sender(sender: &str, uuid: Option<&str>) {
+pub fn note_dm_sender(chat: &str, sender: &str, uuid: Option<&str>) {
     let s = settings();
     let is_admin = |id: &str| s.admins.iter().any(|a| a.eq_ignore_ascii_case(id));
-    if !is_admin(sender) && uuid.is_some_and(is_admin) {
-        let mut learned = LEARNED_ADMINS.write().unwrap_or_else(|e| e.into_inner());
-        if !learned.iter().any(|l| l == sender) {
-            learned.push(sender.to_string());
-        }
+    let mut learned = LEARNED_ADMINS.write().unwrap_or_else(|e| e.into_inner());
+    learned.retain(|key| key != chat);
+    if is_admin(sender) || uuid.is_some_and(is_admin) {
+        learned.push(chat.to_owned());
     }
 }
 
 fn is_admin_chat(s: &Settings, to: &str) -> bool {
     s.admins
         .iter()
-        .any(|a| a == "*" || a.eq_ignore_ascii_case(to))
+        .any(|a| a == "*" || a.eq_ignore_ascii_case(signal::recipient(to)))
         || LEARNED_ADMINS
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -111,22 +106,77 @@ static SETTINGS: OnceLock<Settings> = OnceLock::new();
 static REGISTRY: RwLock<Option<Arc<Registry>>> = RwLock::new(None);
 static REFRESHING: AtomicBool = AtomicBool::new(false);
 /// The last image made in each chat, with the request it was made for. Memory only.
-type ImagesByChat = HashMap<String, (crate::crypto::Private, crate::crypto::Private)>;
+type ImagesByChat = HashMap<String, (Job, crate::crypto::Private, crate::crypto::Private)>;
 static LAST_IMAGE: Mutex<Option<ImagesByChat>> = Mutex::new(None);
 
-/// Vision answers for exactly the same model, image bytes and question. Memory only, bounded;
+/// A withdrawal during blocking work must remain effective *after* the
+/// notification has left the socket and the event loop has processed it.
+#[derive(Clone, Debug)]
+pub struct Job {
+    chat: String,
+    deadline: i64,
+    revoked: Arc<AtomicBool>,
+}
+
+static JOBS: Mutex<Vec<(String, std::sync::Weak<AtomicBool>)>> = Mutex::new(Vec::new());
+
+impl Job {
+    pub fn new(chat: &str, deadline: i64) -> Self {
+        Self::bound(chat, deadline, Arc::default())
+    }
+
+    pub fn bound(chat: &str, deadline: i64, revoked: Arc<AtomicBool>) -> Self {
+        crate::call::bind_transcript(chat, &revoked);
+        let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.retain(|(_, flag)| flag.strong_count() > 0);
+        jobs.push((chat.to_owned(), Arc::downgrade(&revoked)));
+        Self {
+            chat: chat.into(),
+            deadline,
+            revoked,
+        }
+    }
+    pub fn live(&self) -> bool {
+        !self.revoked.load(Ordering::Acquire) && self.deadline > crate::retention::now()
+    }
+    pub fn chat(&self) -> &str {
+        &self.chat
+    }
+    pub fn valid(&self) -> bool {
+        self.live() && !signal::pending_withdrawal(&[&self.chat]) && self.live()
+    }
+}
+
+pub fn revoke_jobs(chat: &str) {
+    JOBS.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(key, flag)| {
+            let Some(flag) = flag.upgrade() else {
+                return false;
+            };
+            if key != chat {
+                return true;
+            }
+            flag.store(true, Ordering::Release);
+            false
+        });
+}
+
+/// Vision answers for exactly the same chat, model, image bytes and question. Memory only, bounded;
 /// checking a generated image and then viewing it shouldn't buy the same description twice.
 #[derive(Default)]
 struct VisionCache {
-    answers: HashMap<[u8; 32], crate::crypto::Private>,
+    answers: HashMap<[u8; 32], (Job, crate::crypto::Private)>,
     order: VecDeque<[u8; 32]>,
 }
 static VISION_CACHE: Mutex<Option<VisionCache>> = Mutex::new(None);
 const VISION_CACHE_ENTRIES: usize = 32;
 
-fn vision_key(model: &str, image: &[u8], ask: &str) -> [u8; 32] {
+fn vision_key(chat: &str, model: &str, image: &[u8], ask: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::new()
+        .chain_update(chat.as_bytes())
+        .chain_update([0])
         .chain_update(model.as_bytes())
         .chain_update([0])
         .chain_update(ask.as_bytes())
@@ -143,18 +193,21 @@ fn cached_vision(key: &[u8; 32]) -> Option<String> {
         .as_ref()?
         .answers
         .get(key)
-        .map(crate::crypto::Private::read)
+        .and_then(|(job, data)| job.live().then(|| data.read()))
 }
 
-fn remember_vision(key: [u8; 32], answer: &str) {
+fn remember_vision(job: &Job, key: [u8; 32], answer: &str) {
     let mut guard = VISION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !job.live() {
+        return;
+    }
     let cache = guard.get_or_insert_with(VisionCache::default);
     if !cache.answers.contains_key(&key) {
         cache.order.push_back(key);
     }
     cache
         .answers
-        .insert(key, crate::crypto::Private::new(answer));
+        .insert(key, (job.clone(), crate::crypto::Private::new(answer)));
     while cache.order.len() > VISION_CACHE_ENTRIES {
         if let Some(old) = cache.order.pop_front() {
             cache.answers.remove(&old);
@@ -177,13 +230,13 @@ thread_local! {
 
 /// Things sent to a chat after the answer that promised them, as (chat, note for the
 /// conversation), for the main loop to add to the conversation.
-static DELIVERED: Mutex<Vec<crate::crypto::Private>> = Mutex::new(Vec::new());
+static DELIVERED: Mutex<Vec<(Job, crate::crypto::Private)>> = Mutex::new(Vec::new());
 
 /// What was sent to chats in the background since the last look, as (chat, note).
-pub fn take_delivered() -> impl Iterator<Item = (String, String)> {
+pub fn take_delivered() -> impl Iterator<Item = (String, String, i64)> {
     std::mem::take(&mut *DELIVERED.lock().unwrap_or_else(|e| e.into_inner()))
         .into_iter()
-        .map(|m| m.read())
+        .filter_map(|(job, m)| job.live().then(|| (job.chat, m.read(), job.deadline)))
 }
 
 thread_local! {
@@ -192,9 +245,13 @@ thread_local! {
     static ASSIGNMENT: std::cell::RefCell<Option<crate::crypto::Private>> = const {std::cell::RefCell::new(None)};
 }
 
-pub fn with_assignment<T>(msg: &signal::Message, f: impl FnOnce() -> T) -> T {
+pub fn with_assignment<T>(
+    msg: &signal::Message,
+    card_id: Option<String>,
+    f: impl FnOnce() -> T,
+) -> T {
     ASSIGNMENT.with(|slot| {
-        let previous = slot.replace(Some(crate::crypto::Private::new(msg)));
+        let previous = slot.replace(Some(crate::crypto::Private::new(&(msg, card_id))));
         let result = f();
         slot.replace(previous);
         result
@@ -212,7 +269,7 @@ fn is_dm_chat(chat: &str) -> bool {
 }
 
 /// The schedule_call tool: who, when, why.
-fn schedule_call(chat: &str, args: &Value) -> String {
+fn schedule_call_before(chat: &str, args: &Value, deadline: i64) -> String {
     use crate::call::{Planned, Target};
     let mut purpose = args["purpose"].as_str().unwrap_or("").trim().to_string();
     if purpose.is_empty() {
@@ -241,7 +298,7 @@ fn schedule_call(chat: &str, args: &Value) -> String {
     if due > now + 14 * 86400 {
         return "No call scheduled: that's more than two weeks away.".to_string();
     }
-    let (asker_id, asker_name) = asker(chat);
+    let (asker_id, mut asker_name) = asker(chat);
     let who = args["who"].as_str().unwrap_or("me");
     let mut assignment = None;
     let target = if !is_dm_chat(chat)
@@ -249,8 +306,11 @@ fn schedule_call(chat: &str, args: &Value) -> String {
             who.trim().to_lowercase().as_str(),
             "this group" | "the group" | "group" | "everyone" | "us" | "all"
         ) {
-        let Some(m) = ASSIGNMENT.with(|s| s.borrow().as_ref().map(|p| p.read::<signal::Message>()))
-        else {
+        let Some((mut m, card_id)) = ASSIGNMENT.with(|s| {
+            s.borrow()
+                .as_ref()
+                .map(|p| p.read::<(signal::Message, Option<String>)>())
+        }) else {
             return "No current tagged request.".into();
         };
         if m.group_id.as_deref() != Some(chat)
@@ -259,8 +319,11 @@ fn schedule_call(chat: &str, args: &Value) -> String {
         {
             return "No current tagged request.".into();
         }
+        if card_id.as_deref().is_some_and(crate::cards::generated) {
+            return "No call scheduled: this persona was learned from group history. Choose a supplied card or plain mode for a private assignment.".into();
+        }
         let bot = crate::bot_identity().0.as_str();
-        let target = if is_self_target(who) {
+        let mut target = if is_self_target(who) {
             // The authenticated sender is already identified by Signal. Never
             // redirect a failed third-party assignment to the sender.
             if !signal::is_aci(&asker_id)
@@ -286,16 +349,40 @@ fn schedule_call(chat: &str, args: &Value) -> String {
             }
             Target::Person {
                 id: tag.uuid.clone(),
-                name: tag.name.clone(),
+                name: crate::person_name(Some(&tag.name)).into(),
             }
         };
         // Never forward a model's reconstruction from the group history.
+        if m.group_revision.is_none() || m.restrict_to_original().is_none() {
+            return "No call scheduled: missing original request or membership revision.".into();
+        }
+        asker_name = crate::sender_label(&m).to_owned();
+        if let Target::Person { id, name } = &mut target {
+            *name = if *id == asker_id {
+                asker_name.clone()
+            } else {
+                crate::person_name(
+                    m.mentions
+                        .iter()
+                        .find(|t| t.uuid == *id)
+                        .map(|t| t.name.as_str()),
+                )
+                .into()
+            };
+        }
+        if m.text.trim().trim_matches('\u{fffc}').trim().is_empty() {
+            return "No call scheduled: the original request needs text.".into();
+        }
+        m.reactions.clear();
         purpose = crate::display_text(&m);
-        assignment = Some((
-            asker_id.clone(),
-            m.timestamp,
-            crate::retention::deadline(&m),
-        ));
+        assignment = Some(crate::call::Assignment {
+            requester: asker_id.clone(),
+            source: m.timestamp,
+            revision: m.group_revision,
+            until: crate::retention::deadline(&m),
+            card_id,
+            model: MODEL.with(|m| m.borrow().clone()),
+        });
         target
     } else {
         match resolve_who(chat, who) {
@@ -303,6 +390,12 @@ fn schedule_call(chat: &str, args: &Value) -> String {
             _ => return "No call scheduled: ask in a shared group with a Signal tag.".into(),
         }
     };
+    // The isolated assignment depends only on the actual request. An
+    // ordinary plan's model-written purpose can depend on the whole turn.
+    let until = assignment.as_ref().map_or(deadline, |a| a.until);
+    if until <= crate::retention::now() || due.saturating_mul(1000) >= until as u64 {
+        return "No call scheduled: the supporting context expires before the call.".into();
+    }
     // A new call replaces the one planned for them; only the total is capped
     if crate::call::planned().len() >= 20 {
         return "No call scheduled: there are already too many calls planned.".to_string();
@@ -311,7 +404,14 @@ fn schedule_call(chat: &str, args: &Value) -> String {
         Target::Person { id, name } if *id == asker_id => format!("{} (who asked)", name),
         Target::Person { name, .. } | Target::Group { name, .. } => name.clone(),
     };
+    if assignment.is_some() {
+        // A second tool round must not dial again after the first plan is taken.
+        ASSIGNMENT.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
     crate::call::plan(Planned {
+        until,
         revoked: Default::default(),
         assignment,
         due,
@@ -321,7 +421,6 @@ fn schedule_call(chat: &str, args: &Value) -> String {
         report_to: chat.to_string(),
         tries: 0,
     });
-    println!("Call scheduled");
     let when = if due <= now + 30 {
         "right now".to_string()
     } else {
@@ -329,7 +428,8 @@ fn schedule_call(chat: &str, args: &Value) -> String {
     };
     format!(
         "Call scheduled: you'll call {} {}, and start with the purpose. If nobody answers you \
-         try {} times in all. One report returns to this chat. \
+         try {} times in all. For a group-to-person call, only what they want passed back \
+         returns as one reply to the request. \
          It's not made yet: say when it will be, nothing more.",
         whom,
         when,
@@ -354,7 +454,6 @@ fn cancel_call(chat: &str, args: &Value) -> String {
     if names.is_empty() {
         "There were no calls planned from this chat.".to_string()
     } else {
-        println!("Planned calls called off");
         format!("Called off: no more calls to {}.", names.join(", "))
     }
 }
@@ -427,14 +526,19 @@ fn resolve_who(chat: &str, who: &str) -> Result<crate::call::Target, String> {
         }
     } else {
         let people = crate::call::people(chat);
-        let found = people
-            .iter()
-            .find(|(name, _)| name.to_lowercase() == lower)
-            .or_else(|| {
-                people.iter().find(|(name, _)| {
-                    name.to_lowercase().contains(&lower) || lower.contains(&name.to_lowercase())
-                })
-            });
+        let exact = people.iter().any(|(name, _)| name.to_lowercase() == lower);
+        let mut matches = people.iter().filter(|(name, _)| {
+            let name = name.to_lowercase();
+            if exact {
+                name == lower
+            } else {
+                name.contains(&lower) || lower.contains(&name)
+            }
+        });
+        let found = matches.next();
+        if matches.next().is_some() {
+            return Err("That name matches more than one person in this chat.".into());
+        }
         match found {
             Some((name, id)) => Target::Person {
                 id: id.clone(),
@@ -457,22 +561,28 @@ fn resolve_who(chat: &str, who: &str) -> Result<crate::call::Target, String> {
 }
 
 /// Note that something was (or wasn't) sent to `chat` after its answer.
-pub fn note_delivered(chat: &str, note: &str) {
+pub fn delivered(job: &Job, note: &str) {
     DELIVERED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(crate::crypto::Private::new(&(chat, note)));
+        .push((job.clone(), crate::crypto::Private::new(note)));
 }
 
 /// How many times a file is offered to signal-cli before giving up.
 const SEND_TRIES: u32 = 3;
 
 /// `send` until signal-cli takes it, up to SEND_TRIES times.
-fn send_with_retries(mut send: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+fn send_with_retries(
+    job: &Job,
+    mut send: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
     let mut last = String::new();
     for attempt in 0..SEND_TRIES {
         if attempt > 0 {
             std::thread::sleep(Duration::from_secs(5 * attempt as u64));
+        }
+        if !job.valid() {
+            return Err("Context expired".into());
         }
         match send() {
             Ok(()) => return Ok(()),
@@ -483,12 +593,12 @@ fn send_with_retries(mut send: impl FnMut() -> Result<(), String>) -> Result<(),
 }
 
 /// A song file sent to `chat` unchanged (WAV only repackaged as MP3), after retries.
-pub fn send_song(chat: &str, caption: &str, title: &str, song: Vec<u8>) -> Result<(), String> {
+pub fn send_song(job: &Job, caption: &str, title: &str, song: Vec<u8>) -> Result<(), String> {
     let (mime, ext, bytes) = audio::for_sending(song);
     let title = title.trim();
     let name = format!("{}.{}", if title.is_empty() { "song" } else { title }, ext);
-    let result = send_with_retries(|| {
-        signal::send_files(chat, caption, &[(name.clone(), mime, bytes.clone())])
+    let result = send_with_retries(job, || {
+        signal::send_files(job, caption, &[(name.clone(), mime, bytes.clone())])
     });
     match &result {
         Ok(()) => println!("Song sent"),
@@ -498,15 +608,19 @@ pub fn send_song(chat: &str, caption: &str, title: &str, song: Vec<u8>) -> Resul
 }
 
 /// An image sent to `chat` unchanged, after retries.
-pub fn send_image(chat: &str, caption: &str, png: &[u8]) -> Result<(), String> {
-    send_with_retries(|| signal::send_image(chat, caption, png))
+pub fn send_image(job: &Job, caption: &str, png: &[u8]) -> Result<(), String> {
+    send_with_retries(job, || signal::send_image(job, caption, png))
 }
 
-fn remember_image(chat: &str, png: &[u8], request: &str) {
+fn remember_image(job: &Job, png: &[u8], request: &str) {
     let mut last = LAST_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if !job.live() {
+        return;
+    }
     last.get_or_insert_with(HashMap::new).insert(
-        chat.to_string(),
+        job.chat.clone(),
         (
+            job.clone(),
             crate::crypto::Private::bytes(png),
             crate::crypto::Private::new(request),
         ),
@@ -514,16 +628,22 @@ fn remember_image(chat: &str, png: &[u8], request: &str) {
 }
 
 fn last_image(chat: &str) -> Option<(Vec<u8>, String)> {
-    let (png, request) = LAST_IMAGE
+    let (_, bytes, request) = image_source(chat)?;
+    Some((bytes, request))
+}
+
+fn image_source(chat: &str) -> Option<(Job, Vec<u8>, String)> {
+    let (job, png, request) = LAST_IMAGE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()?
         .get(chat)
         .cloned()?;
-    Some((png.open_bytes(), request.read()))
+    job.live().then(|| (job, png.open_bytes(), request.read()))
 }
 
 pub fn clear_media(chat: &str) {
+    revoke_jobs(chat);
     if let Some(map) = LAST_IMAGE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -531,8 +651,15 @@ pub fn clear_media(chat: &str) {
     {
         map.remove(chat);
     }
-    // Identical vision results can be shared across chats, so invalidate the cache.
-    *VISION_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // Drop even indirect observations of withdrawn images.
+    if let Some(cache) = VISION_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        cache.answers.retain(|_, (j, _)| j.live());
+        cache.order.retain(|k| cache.answers.contains_key(k));
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -959,7 +1086,8 @@ pub fn tools() -> Option<(Vec<Value>, String)> {
 
 /// Run one tool call for the chat `to`. Images go straight to the chat; the text goes back to
 /// the model.
-pub fn execute(name: &str, arguments: &str, to: &str) -> String {
+fn execute(name: &str, arguments: &str, job: &Job) -> String {
+    let to = job.chat.as_str();
     let Some(reg) = current() else {
         return "Tools are not ready yet.".to_string();
     };
@@ -968,8 +1096,13 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
     };
     let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
     let s = settings();
-    println!("Tool call: {}", name);
+    if !matches!(route, Route::ScheduleCall | Route::CancelCall) {
+        println!("Tool call: {}", name);
+    }
     signal::typing(to, false);
+    if !job.valid() {
+        return "Context expired.".into();
+    }
     let text = match route {
         Route::WebSearch => {
             let done = SEARCHES_THIS_ANSWER.with(|n| n.get());
@@ -1005,12 +1138,15 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                     .to_string()
             } else {
                 IMAGES_THIS_ANSWER.with(|n| n.set(made + 1));
-                match make_image(s, &args) {
+                match make_image(s, &args, job) {
                     Ok((_, png)) => {
                         let request = args["prompt"].as_str().unwrap_or("").to_string();
-                        remember_image(to, &png, &request);
-                        let check = look(s, &png, &request, "");
-                        match send_image(to, "", &png) {
+                        if !job.valid() {
+                            return "Context expired.".into();
+                        }
+                        remember_image(job, &png, &request);
+                        let check = look(s, job, &png, &request, "");
+                        match send_image(job, "", &png) {
                             Ok(()) => match check {
                                 Some(seen) => format!(
                                     "The image has been sent to the chat. A careful look at it: \
@@ -1049,29 +1185,33 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                     .then(|| last_image(to).map(|(img, _)| img))
                     .flatten();
                 let model = MODEL.with(|m| m.borrow().clone());
-                let chat = to.to_string();
-                std::thread::spawn(move || song_to_chat(&chat, &args, image.as_deref(), &model));
+                let job = job.clone();
+                std::thread::spawn(move || song_to_chat(&job, &args, image.as_deref(), &model));
                 "The song is being made in the background and is NOT in the chat yet. It will be \
                  sent there by itself once it is made and checked, which can take a few minutes. \
                  Tell them it's on its way; don't say it has been sent or that it's ready."
                     .to_string()
             }
         }
-        Route::ScheduleCall => schedule_call(to, &args),
+        Route::ScheduleCall => schedule_call_before(to, &args, job.deadline),
         Route::CancelCall => cancel_call(to, &args),
         Route::ViewImage => match last_image(to) {
-            Some((png, request)) => {
-                look(s, &png, &request, args["question"].as_str().unwrap_or(""))
-                    .unwrap_or_else(|| "Looking at the image failed.".to_string())
-            }
+            Some((png, request)) => look(
+                s,
+                job,
+                &png,
+                &request,
+                args["question"].as_str().unwrap_or(""),
+            )
+            .unwrap_or_else(|| "Looking at the image failed.".to_string()),
             None => "There's no image in this chat since the last restart.".to_string(),
         },
-        Route::ViewProfile => view_profile(s, to, &args),
+        Route::ViewProfile => view_profile(s, job, &args),
         Route::SetProfilePicture if !ADMIN_CHAT.with(|a| a.get()) => {
             "Only the bot's owner can change its profile picture, in a direct message.".to_string()
         }
-        Route::SetProfilePicture => match last_image(to) {
-            Some((png, _)) => set_profile_picture(s, &png),
+        Route::SetProfilePicture => match image_source(to) {
+            Some((source, png, _)) => set_profile_picture(job, &source, &png),
             None => "There's no image in this chat yet: generate one first.".to_string(),
         },
         Route::LoadSkill => {
@@ -1106,7 +1246,7 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
                 let delivery = if images.is_empty() {
                     String::new()
                 } else {
-                    match send_with_retries(|| signal::send_images(to, "", &images)) {
+                    match send_with_retries(job, || signal::send_images(job, "", &images)) {
                         Ok(()) => format!(
                             "\n\n[{} image(s) from the tool were sent to the chat.]",
                             images.len()
@@ -1135,30 +1275,36 @@ pub fn execute(name: &str, arguments: &str, to: &str) -> String {
 
 /// A tool call run away from the conversation (in the background during a call): links in
 /// `context` may be opened, like links in the conversation.
-pub fn execute_detached(name: &str, arguments: &str, to: &str, context: &str) -> String {
+pub fn execute_detached(name: &str, arguments: &str, job: &Job, context: &str) -> String {
     OPENABLE.with(|set| set.borrow_mut().clear());
     allow_links(context);
     IMAGES_THIS_ANSWER.with(|n| n.set(0));
     SEARCHES_THIS_ANSWER.with(|n| n.set(0));
     SONGS_THIS_ANSWER.with(|n| n.set(0));
-    ADMIN_CHAT.with(|a| a.set(is_admin_chat(settings(), to)));
-    execute(name, arguments, to)
+    ADMIN_CHAT.with(|a| a.set(is_admin_chat(settings(), &job.chat)));
+    execute(name, arguments, job)
 }
 
 /// An image made for chat `chat` from generate_image's arguments, remembered as its last
 /// image; with what the vision model sees in it, when it could look.
-pub fn create_image(chat: &str, args: &Value) -> Result<(Vec<u8>, Option<String>), String> {
+pub fn create_image(job: &Job, args: &Value) -> Result<(Vec<u8>, Option<String>), String> {
     let s = settings();
-    let (_, png) = make_image(s, args)?;
+    let (_, png) = make_image(s, args, job)?;
+    if !job.valid() {
+        return Err("Context expired".into());
+    }
     let request = args["prompt"].as_str().unwrap_or("").to_string();
-    remember_image(chat, &png, &request);
-    let seen = look(s, &png, &request, "");
+    let seen = look(s, job, &png, &request, "");
+    if !job.valid() {
+        return Err("Context expired".into());
+    }
+    remember_image(job, &png, &request);
     Ok((png, seen))
 }
 
 /// A song for chat `chat` from generate_song's arguments, checked to be playable; retried
 /// until one is made. `model` rewrites a request the music models keep refusing.
-pub fn create_song(chat: &str, args: &Value, model: &str) -> Result<Vec<u8>, String> {
+pub fn create_song(job: &Job, args: &Value, model: &str) -> Result<Vec<u8>, String> {
     let s = settings();
     if s.song_api_url.is_empty() || s.song_api_key.is_empty() {
         return Err("songs are off on this host".to_string());
@@ -1166,26 +1312,30 @@ pub fn create_song(chat: &str, args: &Value, model: &str) -> Result<Vec<u8>, Str
     let image = args["with_image"]
         .as_bool()
         .unwrap_or(false)
-        .then(|| last_image(chat).map(|(img, _)| img))
+        .then(|| last_image(&job.chat).map(|(img, _)| img))
         .flatten();
-    generate_song(s, args, image.as_deref(), model)
+    generate_song(s, args, image.as_deref(), model, job)
 }
 
 /// A song made in the background and sent to `chat` when it's ready.
-fn song_to_chat(chat: &str, args: &Value, image: Option<&[u8]>, model: &str) {
+fn song_to_chat(job: &Job, args: &Value, image: Option<&[u8]>, model: &str) {
+    let chat = &job.chat;
     let title = args["title"].as_str().unwrap_or("").trim().to_string();
     let named = if title.is_empty() {
         "the song".to_string()
     } else {
         format!("the song \"{}\"", title)
     };
-    let note = match generate_song(settings(), args, image, model) {
-        Ok(song) => match send_song(chat, "", &title, song) {
+    let note = match generate_song(settings(), args, image, model, job) {
+        _ if !job.valid() => return,
+        Ok(song) => match send_song(job, "", &title, song) {
             Ok(()) => format!("(You sent {} you made to the chat.)", named),
+            Err(_) if !job.valid() => return,
             Err(_) => {
-                let _ = signal::send_message(
+                let _ = signal::send_message_when(
                     chat,
                     "The song is made, but Signal didn't accept the file, so it isn't here.",
+                    || job.live(),
                 );
                 format!(
                     "({} was made, but sending the file failed: it is not in the chat.)",
@@ -1193,13 +1343,13 @@ fn song_to_chat(chat: &str, args: &Value, image: Option<&[u8]>, model: &str) {
                 )
             }
         },
-        Err(e) => {
-            eprintln!("No song: {}", e);
-            let _ = signal::send_message(chat, "I couldn't make the song.");
+        Err(_) => {
+            eprintln!("Song generation failed");
+            let _ = signal::send_message_when(chat, "I couldn't make the song.", || job.live());
             format!("(Making {} failed: it is not in the chat.)", named)
         }
     };
-    note_delivered(chat, &note);
+    delivered(job, &note);
 }
 
 /// The last image in chat `chat`.
@@ -1209,7 +1359,7 @@ pub fn chat_image(chat: &str) -> Option<Vec<u8>> {
 
 /// The vision model's answer about `image` (PNG, JPEG, WebP or GIF).
 pub fn describe(image: &[u8], ask: &str) -> Option<String> {
-    ask_vision(settings(), image, ask)
+    ask_vision(settings(), None, image, ask)
 }
 
 /// Whether `bytes` really is an image: a known format that ffmpeg (when installed) decodes.
@@ -1272,14 +1422,17 @@ pub fn image_kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
 }
 
 /// One question about an image to the vision model.
-fn ask_vision(s: &Settings, image: &[u8], ask: &str) -> Option<String> {
+fn ask_vision(s: &Settings, job: Option<&Job>, image: &[u8], ask: &str) -> Option<String> {
     use base64::prelude::*;
     if s.vision_model.is_empty() {
         return None;
     }
     let (mime, _) = image_kind(image)?;
-    let key = vision_key(&s.vision_model, image, ask);
-    if let Some(answer) = cached_vision(&key) {
+    if job.is_some_and(|j| !j.valid()) {
+        return None;
+    }
+    let key = job.map(|j| vision_key(&j.chat, &s.vision_model, image, ask));
+    if let Some(answer) = key.as_ref().and_then(cached_vision) {
         if std::env::var("CALL_TRACE").is_ok() {
             eprintln!("Vision cache: hit");
         }
@@ -1313,15 +1466,28 @@ fn ask_vision(s: &Settings, image: &[u8], ask: &str) -> Option<String> {
     if std::env::var("CALL_TRACE").is_ok() {
         eprintln!("Vision timing: {:?}, hit=false", started.elapsed());
     }
-    if let Some(text) = answer.as_deref() {
-        remember_vision(key, text);
+    if let (Some(job), Some(key), Some(text)) = (job, key, answer.as_deref()) {
+        if !job.valid() {
+            return None;
+        }
+        remember_vision(job, key, text);
     }
     answer
 }
 
 /// An image someone sent: remembered for this chat (for view_image and set_profile_picture)
 /// and described, so any conversation model can take it in. Returns a note for the message.
-pub fn view_sent_image(chat: &str, image: &[u8], file_name: &str, caption: &str) -> String {
+pub fn view_sent_image(
+    chat: &str,
+    image: &[u8],
+    file_name: &str,
+    caption: &str,
+    deadline: i64,
+) -> String {
+    let job = Job::new(chat, deadline);
+    if !job.valid() {
+        return String::new();
+    }
     let s = settings();
     let label = if file_name.is_empty() {
         "an image".to_string()
@@ -1333,7 +1499,7 @@ pub fn view_sent_image(chat: &str, image: &[u8], file_name: &str, caption: &str)
     if image_kind(image).is_none() {
         return format!("[They sent {}, in a format you can't open.]", label);
     }
-    remember_image(chat, image, &format!("{} they sent", label));
+    remember_image(&job, image, &format!("{} they sent", label));
     let mut ask = String::from(
         "Someone sent this image in a chat. Describe it in detail: what and who is in it, any \
          text (quote it exactly), style, setting and anything notable. If it is a screenshot, \
@@ -1348,7 +1514,7 @@ pub fn view_sent_image(chat: &str, image: &[u8], file_name: &str, caption: &str)
     if !caption.trim().is_empty() {
         ask.push_str(&format!("\n\nThey wrote with it: {}", caption.trim()));
     }
-    match ask_vision(s, image, &ask) {
+    match ask_vision(s, Some(&job), image, &ask) {
         Some(seen) => format!(
             "[They sent {}. You can see it; it shows: {}]\n(Use the file name and their words to \
              work out what they want with it.)",
@@ -1441,6 +1607,7 @@ fn generate_song(
     args: &Value,
     image: Option<&[u8]>,
     model: &str,
+    job: &Job,
 ) -> Result<Vec<u8>, String> {
     let mut prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
     if prompt.is_empty() {
@@ -1458,6 +1625,9 @@ fn generate_song(
     let mut last = String::new();
     for round in 0u32.. {
         for (i, m) in s.song_models.iter().enumerate() {
+            if !job.valid() {
+                return Err("Context expired".into());
+            }
             match song_from_model(s, m, &prompt, lyrics.as_deref(), image)
                 .and_then(|(song, _)| audio::check(&song).map(|_| song))
             {
@@ -1474,6 +1644,9 @@ fn generate_song(
         }
         if started.elapsed() > SONG_PATIENCE {
             break;
+        }
+        if !job.valid() {
+            return Err("Context expired".into());
         }
         if round % 2 == 1 && !model.is_empty() {
             if let Some((p, l)) = rewrite_song_request(model, &prompt, lyrics.as_deref(), &last) {
@@ -1511,7 +1684,7 @@ fn rewrite_song_request(
         &user,
     )
     .ok()?;
-    let json_part = &out[out.find('{')?..=out.rfind('}')?];
+    let json_part = out.get(out.find('{')?..=out.rfind('}')?)?;
     let v: Value = serde_json::from_str(json_part).ok()?;
     let p = v["prompt"].as_str()?.trim().to_string();
     if p.is_empty() {
@@ -1569,13 +1742,7 @@ fn song_from_model(
         .or(v["result"]["audio"].as_str())
         .filter(|u| u.starts_with("https://"));
     let Some(url) = url.filter(|_| status == 200) else {
-        let msg = v["errors"][0]["message"]
-            .as_str()
-            .or(v["error"]["message"].as_str())
-            .or(v["error"].as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("no song in the answer (state: {})", v["result"]["state"]));
-        return Err(format!("HTTP {}: {}", status, msg));
+        return Err(format!("No song in the response (HTTP {status})"));
     };
     let mut audio = agent.get(url).call().map_err(|e| e.to_string())?;
     let bytes = audio
@@ -1610,7 +1777,7 @@ fn song_input(model: &str, prompt: &str, lyrics: Option<&str>) -> Value {
 }
 
 /// What the vision model sees in an image, judged against the `request` it was made for.
-fn look(s: &Settings, png: &[u8], request: &str, question: &str) -> Option<String> {
+fn look(s: &Settings, job: &Job, png: &[u8], request: &str, question: &str) -> Option<String> {
     let mut ask = String::from(
         "Describe this image precisely and critically. Count body parts and limbs \
          exactly (arms, legs, hands, fingers, eyes), and point out anatomy errors, deformed or \
@@ -1623,18 +1790,20 @@ fn look(s: &Settings, png: &[u8], request: &str, question: &str) -> Option<Strin
     if !question.trim().is_empty() {
         ask.push_str(&format!("\n\nAlso answer: {}", question.trim()));
     }
-    ask_vision(s, png, &ask)
+    ask_vision(s, Some(job), png, &ask)
 }
 
 /// A member's or the group's Signal profile: what they filled in, and their picture as the
 /// vision model sees it.
-fn view_profile(s: &Settings, chat: &str, args: &Value) -> String {
+fn view_profile(s: &Settings, job: &Job, args: &Value) -> String {
+    let chat = job.chat.as_str();
     use crate::call::Target;
     // The picture first: fetching it refreshes a stale profile
     let (whose, picture, details) = match resolve_who(chat, args["who"].as_str().unwrap_or("me")) {
         Ok(Target::Person { id, name }) => {
-            let picture = signal::avatar(Some(&id), None);
-            (name, picture, signal::profile_details(&id))
+            let person = signal::recipient(&id);
+            let picture = signal::avatar(Some(person), None);
+            (name, picture, signal::profile_details(person))
         }
         Ok(Target::Group { id, name }) => {
             let picture = signal::avatar(None, Some(&id));
@@ -1652,7 +1821,7 @@ fn view_profile(s: &Settings, chat: &str, args: &Value) -> String {
     out.push_str("Picture: ");
     out.push_str(&match picture {
         Ok(image) if !s.vision_model.is_empty() => {
-            describe_profile_picture(s, chat, &whose, &image, args)
+            describe_profile_picture(s, job, &whose, &image, args)
         }
         Ok(_) => "set (no vision model to look at it)".to_string(),
         Err(_) => "none".to_string(),
@@ -1662,7 +1831,7 @@ fn view_profile(s: &Settings, chat: &str, args: &Value) -> String {
 
 fn describe_profile_picture(
     s: &Settings,
-    chat: &str,
+    job: &Job,
     whose: &str,
     image: &[u8],
     args: &Value,
@@ -1670,7 +1839,7 @@ fn describe_profile_picture(
     if image_kind(image).is_none() {
         return "in a format you can't open".to_string();
     }
-    remember_image(chat, image, &format!("{}'s Signal picture", whose));
+    remember_image(job, image, &format!("{}'s Signal picture", whose));
     let mut ask = format!(
         "This is {}'s Signal profile picture. Describe it in detail: who and what is in it, \
          any text (quote it exactly), style and setting.",
@@ -1679,20 +1848,21 @@ fn describe_profile_picture(
     if let Some(q) = args["question"].as_str().filter(|q| !q.trim().is_empty()) {
         ask.push_str(&format!("\n\nAlso answer: {}", q.trim()));
     }
-    ask_vision(s, image, &ask).unwrap_or_else(|| "Looking at the picture failed.".to_string())
+    ask_vision(s, Some(job), image, &ask)
+        .unwrap_or_else(|| "Looking at the picture failed.".to_string())
 }
 
-/// The bot's Signal avatar from `png`. The file goes where signal-cli can read it, and is
-/// deleted right after.
-fn set_profile_picture(s: &Settings, png: &[u8]) -> String {
-    let path =
-        std::path::Path::new(&s.attachments_dir).join(format!("avatar-{}.png", std::process::id()));
-    if let Err(e) = std::fs::write(&path, png) {
-        return format!("Could not prepare the picture: {}", e.kind());
-    }
-    let result = signal::set_avatar(&path.to_string_lossy());
-    let _ = std::fs::remove_file(&path);
-    match result {
+/// Send bytes directly. Concurrent requests must never share a staging file.
+fn set_profile_picture(job: &Job, source: &Job, png: &[u8]) -> String {
+    use base64::prelude::*;
+    let Some((mime, ext)) = image_kind(png) else {
+        return "Unknown image format.".into();
+    };
+    let data = format!(
+        "data:{mime};filename=avatar.{ext};base64,{}",
+        BASE64_STANDARD.encode(png)
+    );
+    match signal::set_avatar(job, source, &data) {
         Ok(()) => {
             println!("Profile picture changed");
             "Done: that image is now your Signal profile picture.".to_string()
@@ -1765,7 +1935,7 @@ fn read_skill_file(s: &Settings, skill: &Skill, file: &str) -> Result<String, St
 
 /// A checked image: a blank or broken result is retried once on the same model, then on
 /// each other allowed model, before giving up.
-fn make_image(s: &Settings, args: &Value) -> Result<(String, Vec<u8>), String> {
+fn make_image(s: &Settings, args: &Value, job: &Job) -> Result<(String, Vec<u8>), String> {
     let first = args["model"]
         .as_str()
         .filter(|m| !m.is_empty())
@@ -1780,6 +1950,9 @@ fn make_image(s: &Settings, args: &Value) -> Result<(String, Vec<u8>), String> {
     }
     let mut last = String::new();
     for model in models {
+        if !job.valid() {
+            return Err("Context expired".into());
+        }
         let mut try_args = args.clone();
         try_args["model"] = json!(model);
         match generate_image(s, &try_args).and_then(|(m, png)| check_image(&png).map(|_| (m, png)))
@@ -2043,7 +2216,9 @@ pub fn complete_with(
     let mut call_scheduled = false;
     let mut rejected_call = None;
     for round in 0..=MAX_ROUNDS {
-        if crate::retention::now() >= hooks.deadline {
+        if (!streaming && signal::pending_withdrawal(&[to]))
+            || crate::retention::now() >= hooks.deadline
+        {
             return Err("Chat context expired".into());
         }
         let offer = round + 1 < MAX_ROUNDS && !must_answer;
@@ -2114,14 +2289,14 @@ pub fn complete_with(
                           "tool_calls": calls}),
         );
         for call in &calls {
-            if crate::retention::now() >= hooks.deadline {
+            if signal::pending_withdrawal(&[to]) || crate::retention::now() >= hooks.deadline {
                 return Err("Chat context expired".into());
             }
             let name = call["function"]["name"].as_str().unwrap_or("");
             let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
             let result = match (hooks.run)(name, arguments) {
                 Some(result) => result,
-                None => execute(name, arguments, to),
+                None => execute(name, arguments, &Job::new(to, hooks.deadline)),
             };
             if name == "schedule_call" {
                 if result.starts_with("Call scheduled:") {
@@ -2150,6 +2325,10 @@ pub fn complete_with(
 mod tests {
     use super::*;
 
+    fn schedule_call(chat: &str, args: &Value) -> String {
+        schedule_call_before(chat, args, i64::MAX)
+    }
+
     #[test]
     fn group_call_me_uses_the_current_sender_not_a_previous_recipient() {
         let group = "c2VsZi1jYWxs";
@@ -2159,12 +2338,18 @@ mod tests {
             sender_uuid: Some(id.into()),
             group_id: Some(group.into()),
             text: "tak zkus zavolat mne".into(),
+            group_revision: Some(1),
+            original: Some(signal::Original {
+                bytes: "tak zkus zavolat mne".len(),
+                named: false,
+                named_tags: vec![],
+            }),
             mentions_bot: true,
             timestamp: 123,
             ..Default::default()
         };
         let schedule = |msg: &signal::Message, who: &str| {
-            with_assignment(msg, || {
+            with_assignment(msg, None, || {
                 schedule_call(group, &json!({"who":who,"purpose":"old assignment"}))
             })
             .starts_with("Call scheduled:")
@@ -2179,7 +2364,7 @@ mod tests {
         let call = planned.iter().find(|p| p.report_to == group).unwrap();
         assert_eq!(call.target.id(), id);
         assert_eq!(call.purpose, m.text);
-        assert_eq!(call.assignment.as_ref().unwrap().1, 123);
+        assert_eq!(call.assignment.as_ref().unwrap().source, 123);
         crate::call::cancel(group, None);
         m.mentions.push(signal::Mention {
             uuid: other.into(),
@@ -2203,6 +2388,14 @@ mod tests {
             mentions_bot: true,
             sender_uuid: Some("uuid-adam".into()),
             text: "Call \u{fffc} about the button".into(),
+            sender_name: Some("Adam".into()),
+            original: Some(signal::Original {
+                bytes: "Call \u{fffc} about the button".len(),
+                named: true,
+                named_tags: vec![true],
+            }),
+            reactions: vec![("other".into(), Some("Private".into()), "👍".into())],
+            group_revision: Some(12),
             mentions: vec![signal::Mention {
                 name: "Petr".into(),
                 uuid: recipient.into(),
@@ -2210,11 +2403,23 @@ mod tests {
             ..Default::default()
         };
         let now = crate::scheduler::now_timestamp();
-        let out = with_assignment(&request, || {
-            schedule_call(
+        assert!(schedule_call_before(
+            "+15550009999",
+            &json!({"who":"me","purpose":"wake up","in_minutes":10}),
+            crate::retention::now() + 60_000
+        )
+        .starts_with("No call scheduled"));
+        MODEL.with(|m| m.replace("group-model".into()));
+        let out = with_assignment(&request, Some("group-card".into()), || {
+            let scheduled = schedule_call(
                 group,
                 &json!({"who": "@Petr", "in_minutes": 10, "purpose": "unrelated group history"}),
-            )
+            );
+            assert!(
+                !schedule_call(group, &json!({"who":"Petr","purpose":"again"}))
+                    .starts_with("Call scheduled")
+            );
+            scheduled
         });
         assert!(out.starts_with("Call scheduled"), "{}", out);
         let out = schedule_call(
@@ -2248,7 +2453,7 @@ mod tests {
         );
         assert!(!schedule_call(group, &json!({"who":"Petr","purpose":"x"}))
             .starts_with("Call scheduled"));
-        assert!(!with_assignment(&request, || schedule_call(
+        assert!(!with_assignment(&request, None, || schedule_call(
             "another-group",
             &json!({"who":"Petr","purpose":"x"})
         ))
@@ -2262,11 +2467,15 @@ mod tests {
         assert_eq!(petr.asked_by, "Adam");
         assert_eq!(petr.report_to, group);
         assert_eq!(petr.purpose, "Call @Petr about the button");
+        let assignment = petr.assignment.as_ref().unwrap();
+        assert_eq!(assignment.card_id.as_deref(), Some("group-card"));
+        assert_eq!(assignment.model, "group-model");
+        assert_eq!(assignment.revision, Some(12));
         assert!(planned
             .iter()
             .any(|p| matches!(&p.target, Target::Person { id, .. } if id == "+15550009999")));
         // Asking again replaces Petr's call, and "stop calling" calls them all off
-        with_assignment(&request, || {
+        with_assignment(&request, None, || {
             schedule_call(
                 group,
                 &json!({"who": "Petr", "in_minutes": 30, "purpose": "again"}),
@@ -2277,6 +2486,7 @@ mod tests {
             .filter(|p| p.target.id() == recipient)
             .collect();
         assert_eq!(petr.len(), 1);
+        assert!(petr[0].assignment.as_ref().unwrap().card_id.is_none());
         assert!(petr[0].due >= now + 1800);
         assert!(cancel_call(group, &json!({"who": "Petr"})).contains("Petr"));
         assert!(!crate::call::planned()
@@ -2348,7 +2558,6 @@ mod tests {
                 .split(',')
                 .map(str::to_string)
                 .collect(),
-            attachments_dir: String::new(),
             session_key: String::new(),
             admins: Vec::new(),
         };
@@ -2382,13 +2591,14 @@ mod tests {
                 &args,
                 None,
                 "deepseek/deepseek-v4.1-flash-abliterated:floor",
+                &Job::new("test", i64::MAX),
             )
             .unwrap();
             assert!(audio::check(&song).is_ok());
             eprintln!("edgy song: {} bytes", song.len());
             return;
         }
-        let song = generate_song(&s, &args, None, "").unwrap();
+        let song = generate_song(&s, &args, None, "", &Job::new("test", i64::MAX)).unwrap();
         eprintln!("song: {} bytes, {:?}", song.len(), audio::kind(&song));
         assert!(audio::check(&song).is_ok());
     }
@@ -2473,20 +2683,55 @@ mod tests {
     }
 
     #[test]
+    fn delayed_work_is_scoped_and_cannot_repopulate_withdrawn_context() {
+        let job = Job::new("media-job", i64::MAX);
+        let key = vision_key("media-job", "model", b"pic", "question");
+        let other = Job::new("independent-job", i64::MAX);
+        remember_image(&job, b"before", "caption");
+        clear_media("media-job");
+        remember_image(&job, b"after", "late result");
+        remember_vision(&job, key, "late result");
+        assert!(last_image("media-job").is_none() && cached_vision(&key).is_none());
+        assert!(send_with_retries(&job, || panic!("stale send")).is_err());
+        assert!(send_with_retries(&Job::new("timeout", 0), || panic!("expired send")).is_err());
+        assert!(other.valid() && Job::new("media-job", i64::MAX).valid());
+    }
+
+    #[test]
     fn test_vision_cache_is_exact_and_bounded() {
-        let key = vision_key("vision-test", b"unique image bytes", "what is shown?");
-        assert_ne!(
-            key,
-            vision_key("vision-test", b"unique image bytes", "other question")
+        let job = Job::new("one", i64::MAX);
+        let key = vision_key(
+            "one",
+            "vision-test",
+            b"unique image bytes",
+            "what is shown?",
         );
         assert_ne!(
             key,
-            vision_key("vision-test", b"other image", "what is shown?")
+            vision_key(
+                "two",
+                "vision-test",
+                b"unique image bytes",
+                "what is shown?"
+            )
         );
-        remember_vision(key, "a cached description");
+        assert_ne!(
+            key,
+            vision_key(
+                "one",
+                "vision-test",
+                b"unique image bytes",
+                "other question"
+            )
+        );
+        assert_ne!(
+            key,
+            vision_key("one", "vision-test", b"other image", "what is shown?")
+        );
+        remember_vision(&job, key, "a cached description");
         assert_eq!(cached_vision(&key).as_deref(), Some("a cached description"));
         for i in 0..VISION_CACHE_ENTRIES {
-            remember_vision([i as u8; 32], "eviction test");
+            remember_vision(&job, [i as u8; 32], "eviction test");
         }
         assert_eq!(cached_vision(&key), None);
     }

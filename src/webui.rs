@@ -13,7 +13,7 @@ pub fn set_require_zdr(on: bool) {
 /// Sent with every LLM request. OpenRouter and allmodels.io then route only to providers with
 /// zero data retention (`zdr`) that don't collect data for training (`data_collection`), and fail
 /// rather than fall back to one that does. Open WebUI passes the field through unchanged.
-/// OpenUncensored has no such option yet and ignores it.
+/// OpenUncensored additionally needs X-OU-Compliance: zdr on its gateway connection.
 fn privacy_routing() -> serde_json::Value {
     serde_json::json!({ "zdr": true, "data_collection": "deny" })
 }
@@ -28,26 +28,8 @@ pub fn redact_phone_numbers(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// The JSON body of a chat completion request.
 pub fn completion_body(model: &str, messages: &[ChatMessage], temperature: Option<f64>) -> String {
-    let messages: Vec<ChatMessage> = messages
-        .iter()
-        .map(|m| ChatMessage {
-            role: m.role.clone(),
-            content: redact_phone_numbers(&m.content).into_owned(),
-            node: None,
-        })
-        .collect();
-    let mut body = serde_json::json!({
-        "model": model,
-        "messages": messages,
-        "stream": false,
-    });
-    if REQUIRE_ZDR.load(std::sync::atomic::Ordering::Relaxed) {
-        body["provider"] = privacy_routing();
-    }
-    if let Some(t) = temperature {
-        body["temperature"] = serde_json::json!(t);
-    }
-    body.to_string()
+    let rows: Vec<_> = messages.iter().map(|m| serde_json::json!(m)).collect();
+    message_body(model, &rows, temperature, None, false, None).to_string()
 }
 
 /// How long a model that just failed is skipped, so an offline backend doesn't slow every
@@ -285,15 +267,12 @@ pub fn complete_message(
     with_fallback(model, |m| {
         let body = message_body(m, messages, temperature, tools, allow_calls, session);
         let raw = post_completion(host, port, api_key, &body.to_string())?;
-        let value: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("Invalid chat response ({}): {}", e, truncate(&raw, 200)))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|_| "Invalid chat response".to_string())?;
         log_usage(m, &value["usage"]);
         let message = value["choices"][0]["message"].clone();
         if message.is_null() {
-            return Err(format!(
-                "No message in chat response: {}",
-                truncate(&raw, 200)
-            ));
+            return Err("No message in chat response".into());
         }
         Ok(message)
     })
@@ -394,14 +373,7 @@ fn stream_once(
     let status = resp.status().as_u16();
     let mut reader = std::io::BufReader::new(resp.into_body().into_reader());
     if status != 200 {
-        let mut text = String::new();
-        let _ =
-            std::io::Read::read_to_string(&mut std::io::Read::take(&mut reader, 4096), &mut text);
-        return Err(format!(
-            "Chat failed (HTTP {}): {}",
-            status,
-            truncate(&text, 300)
-        ));
+        return Err(format!("Chat failed (HTTP {status})"));
     }
     let mut content = String::new();
     // Tool calls arrive in pieces, by index
@@ -429,8 +401,8 @@ fn stream_once(
         if chunk["usage"].is_object() {
             usage = chunk["usage"].clone();
         }
-        if let Some(err) = chunk.get("error") {
-            return Err(format!("Chat failed: {}", truncate(&err.to_string(), 300)));
+        if chunk.get("error").is_some() {
+            return Err("Chat stream returned an error".into());
         }
         let delta = &chunk["choices"][0]["delta"];
         if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
@@ -480,17 +452,34 @@ fn message_body(
     allow_calls: bool,
     session: Option<&str>,
 ) -> serde_json::Value {
-    let messages: Vec<serde_json::Value> = messages
-        .iter()
-        .map(|m| {
-            let mut m = m.clone();
-            if let Some(text) = m["content"].as_str() {
-                m["content"] = serde_json::json!(redact_phone_numbers(text));
+    // Keep distinct pins and message IDs until serialization. Strict chat
+    // templates require a single user turn even with several Signal speakers,
+    // an extractive summary and a trailing focus block. Never join tool or
+    // multimodal messages, named roles or post-history card instructions.
+    let plain_user = |m: &serde_json::Value| {
+        m["role"] == "user"
+            && m["content"].is_string()
+            && m.as_object().is_some_and(|o| o.len() == 2)
+    };
+    let mut wire: Vec<serde_json::Value> = Vec::with_capacity(messages.len());
+    for m in messages {
+        let mut row = m.clone();
+        if let Some(text) = m["content"].as_str() {
+            let safe = redact_phone_numbers(text);
+            if plain_user(m) {
+                if let Some(last) = wire.last_mut().filter(|r| plain_user(r)) {
+                    if let serde_json::Value::String(content) = &mut last["content"] {
+                        content.push('\n');
+                        content.push_str(&safe);
+                        continue;
+                    }
+                }
             }
-            m
-        })
-        .collect();
-    let mut body = serde_json::json!({"model": model, "messages": messages, "stream": false});
+            row["content"] = serde_json::json!(safe);
+        }
+        wire.push(row);
+    }
+    let mut body = serde_json::json!({"model": model, "messages": wire, "stream": false});
     if REQUIRE_ZDR.load(std::sync::atomic::Ordering::Relaxed) {
         body["provider"] = privacy_routing();
     }
@@ -531,31 +520,19 @@ fn post_completion(
         } else {
             ""
         };
-        return Err(format!(
-            "Chat failed (HTTP {}): {}{}",
-            status,
-            truncate(&body, 300),
-            hint
-        ));
+        return Err(format!("Chat failed (HTTP {status}){hint}"));
     }
     Ok(body)
 }
 
 /// The assistant text from an OpenAI-format chat completion response.
 pub fn extract_reply(body: &str) -> Result<String, String> {
-    let value: serde_json::Value = serde_json::from_str(body)
-        .map_err(|e| format!("Invalid chat response ({}): {}", e, truncate(body, 200)))?;
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| "Invalid chat response".to_string())?;
     value["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.trim().to_string())
-        .ok_or_else(|| format!("No content in chat response: {}", truncate(body, 200)))
-}
-
-fn truncate(s: &str, max: usize) -> &str {
-    match s.char_indices().nth(max) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
+        .ok_or_else(|| "No content in chat response".to_owned())
 }
 
 /// One-shot chat: a system prompt and a single user message.
@@ -592,7 +569,7 @@ pub fn web_search(host: &str, port: u16, api_key: &str, query: &str) -> Result<S
     )?;
 
     if status != 200 {
-        return Err(format!("Web search failed (HTTP {}): {}", status, body));
+        return Err(format!("Web search failed (HTTP {status})"));
     }
 
     // The response contains search results — extract and format them
@@ -621,15 +598,11 @@ pub fn generate_image(
     )?;
 
     if status != 200 {
-        return Err(format!(
-            "Image generation failed (HTTP {}): {}",
-            status, body
-        ));
+        return Err(format!("Image generation failed (HTTP {status})"));
     }
 
     // Response contains an array of image objects with "url" fields
-    json::extract_string(&body, "url")
-        .ok_or_else(|| format!("Failed to extract image URL from response: {}", body))
+    json::extract_string(&body, "url").ok_or_else(|| "Missing generated image URL".to_string())
 }
 
 /// Download image data from a URL path on the Open WebUI server.

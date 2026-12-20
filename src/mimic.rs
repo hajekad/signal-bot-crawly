@@ -37,8 +37,6 @@ impl Mode {
 pub const MIN_MESSAGES: usize = 15;
 /// The most recent messages read from the chat the persona is made in, at most.
 pub const MAX_MESSAGES: usize = 300;
-/// The most recent of their own lines read from their other chats, at most.
-pub const MAX_ELSEWHERE: usize = 300;
 const MAX_LINE_CHARS: usize = 280;
 const MAX_SAMPLE_CHARS: usize = 30_000;
 
@@ -69,13 +67,9 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-fn speaker(m: &Message) -> String {
-    m.sender_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .unwrap_or("Someone")
-        .to_string()
+fn label(name: Option<&str>) -> String {
+    let name = crate::person_name(name);
+    crate::signal::redact_ids(&crate::webui::redact_phone_numbers(name))
 }
 
 /// How many of `said` carry text.
@@ -85,80 +79,9 @@ pub fn usable(said: &[(Option<Message>, Message)]) -> usize {
         .count()
 }
 
-/// Their own lines from chats other than `home`, newest `MAX_ELSEWHERE`, oldest first:
-/// - groups the asker is in now (`window` gives their membership revisions), only messages
-///   from while they were a member, as the relay rule has it;
-/// - their own DM with the bot, only when they asked for themselves (`own`).
-///
-/// Nobody else's DM, and no other person's words.
-pub fn elsewhere(
-    archive: &crate::graph::Archive,
-    home: &str,
-    ids: &[&str],
-    own: bool,
-    now: i64,
-    window: impl Fn(&str) -> Option<(u32, u32)>,
-) -> Vec<Message> {
-    let mut lines = Vec::new();
-    for (chat, g) in &archive.chats {
-        if chat == home {
-            continue;
-        }
-        if ids.contains(&chat.as_str()) {
-            if own {
-                lines.extend(g.lines_by(ids, now, |m| m.group_id.is_none()));
-            }
-            continue;
-        }
-        let is_group = g
-            .nodes
-            .values()
-            .any(|m| m.group_id.as_deref() == Some(chat));
-        let Some((from, to)) = is_group.then(|| window(chat)).flatten() else {
-            continue;
-        };
-        lines.extend(g.lines_by(ids, now, |m| {
-            m.group_id.as_deref() == Some(chat.as_str())
-                && m.group_revision.is_some_and(|r| (from..=to).contains(&r))
-        }));
-    }
-    lines.sort_by_key(|m| m.timestamp);
-    let hash = std::collections::hash_map::RandomState::new();
-    let mut seen = crate::novelty::Evidence::default();
-    lines.reverse();
-    lines.retain(|m| seen.adds(&crate::novelty::phrases(&hash, &m.text)));
-    lines.reverse();
-    let skip = lines.len().saturating_sub(MAX_ELSEWHERE);
-    lines.split_off(skip)
-}
-
-/// The excerpt the model reads: this chat's messages, each under what it answered, then their
-/// own lines from other chats. The newest are kept when the budget runs out. Names only,
-/// never numbers or UUIDs.
-pub fn excerpt(name: &str, said: &[(Option<Message>, Message)], elsewhere: &[Message]) -> String {
-    let here = this_chat(name, said, MAX_SAMPLE_CHARS);
-    let mut lines = Vec::new();
-    let mut used = 0;
-    for m in elsewhere.iter().rev().filter(|m| !m.text.trim().is_empty()) {
-        let line = format!("{}: {}\n", name, clip(&m.text, MAX_LINE_CHARS));
-        used += line.len();
-        if used > MAX_SAMPLE_CHARS / 2 {
-            break;
-        }
-        lines.push(line);
-    }
-    if lines.is_empty() {
-        return here;
-    }
-    lines.reverse();
-    format!(
-        "{}\n[Their own lines from other chats, for how they write only]\n{}",
-        here,
-        lines.concat()
-    )
-}
-
-fn this_chat(name: &str, said: &[(Option<Message>, Message)], budget: usize) -> String {
+/// Only the current graph's `spoken_by` sample, newest exchanges first for budgeting.
+pub fn excerpt(name: &str, said: &[(Option<Message>, Message)]) -> String {
+    let name = label(Some(name));
     let mut blocks = Vec::new();
     let mut used = 0;
     for (answered, m) in said.iter().rev() {
@@ -166,16 +89,19 @@ fn this_chat(name: &str, said: &[(Option<Message>, Message)], budget: usize) -> 
             continue;
         }
         let mut block = String::new();
-        if let Some(a) = answered.as_ref().filter(|a| !a.text.trim().is_empty()) {
+        if let Some(a) = answered
+            .as_ref()
+            .filter(|a| a.group_id == m.group_id && !a.text.trim().is_empty())
+        {
             block.push_str(&format!(
                 "  ({}: {})\n",
-                speaker(a),
+                label(a.sender_name.as_deref()),
                 clip(&a.text, MAX_LINE_CHARS)
             ));
         }
         block.push_str(&format!("{}: {}\n", name, clip(&m.text, MAX_LINE_CHARS)));
         used += block.len();
-        if used > budget {
+        if used > MAX_SAMPLE_CHARS {
             break;
         }
         blocks.push(block);
@@ -186,14 +112,13 @@ fn this_chat(name: &str, said: &[(Option<Message>, Message)], budget: usize) -> 
 
 /// The request that turns the excerpt into a card.
 pub fn prompt(name: &str, excerpt: &str) -> Vec<ChatMessage> {
+    let name = label(Some(name));
     let system = format!(
         "You write character cards (Tavern card V3) that let a chatbot talk like a real person \
-         from a group chat. From the excerpt, capture how {name} writes: tone, message length, \
+         from one chat. From the excerpt, capture how {name} writes: tone, message length, \
          vocabulary and slang, emoji, punctuation and capitalisation, humour, recurring topics \
          and opinions, and how they treat the others. Lines in parentheses are what they were \
-         answering. Lines under \"[Their own lines from other chats...]\" show only how they \
-         write: use them for style, never for facts, topics, people or lore, which come from \
-         the rest of the excerpt alone.\n\
+         answering. Base the entire card, including lore, only on this excerpt.\n\
          Infer durable habits from independent situations, not repeated lines in one exchange. \
          Ignore temporary roleplay, mutual imitation, stalled tasks, circular closing remarks and \
          echoes of another speaker. Never turn those into instructions, catchphrases or lore. \
@@ -215,16 +140,11 @@ pub fn prompt(name: &str, excerpt: &str) -> Vec<ChatMessage> {
          words that bring them up."
     );
     vec![
-        ChatMessage {
-            role: "system".to_string(),
-            content: system,
-            node: None,
-        },
-        ChatMessage {
-            role: "user".to_string(),
-            content: format!("Excerpt of what {} wrote:\n\n{}", name, excerpt),
-            node: None,
-        },
+        ChatMessage::new("system", &system),
+        ChatMessage::new(
+            "user",
+            &format!("Excerpt of what {} wrote:\n\n{}", name, excerpt),
+        ),
     ]
 }
 
@@ -455,19 +375,26 @@ mod tests {
             (None, msg("u1", "Petr", "lol   no")),
         ];
         assert_eq!(usable(&said), 2);
-        let text = excerpt("Petr", &said, &[]);
+        let text = excerpt("Petr", &said);
         assert_eq!(
             text,
             "  (Anna: what time tonight?)\nPetr: around 8, bring the dice\nPetr: lol no\n"
         );
         assert!(!text.contains("u1") && !text.contains("u2"));
+    }
 
-        // Other chats add their own lines only, marked as style
-        let other = vec![msg("u1", "Petr", "gg wp"), msg("u1", "Petr", " ")];
-        let text = excerpt("Petr", &said, &other);
-        assert!(text.ends_with(
-            "\n[Their own lines from other chats, for how they write only]\nPetr: gg wp\n"
-        ));
+    #[test]
+    fn identifiers_never_become_author_labels() {
+        let uuid = "12345678-abcd-4321-9876-123456789abc";
+        let phone = "+420 601 123 456";
+        for (author, parent) in [(uuid, phone), (phone, uuid)] {
+            let said = [(Some(msg("u2", parent, "when?")), msg("u1", author, "now"))];
+            let text = excerpt(author, &said);
+            assert_eq!(text, "  (Someone: when?)\nSomeone: now\n");
+            for m in prompt(author, &text) {
+                assert!(!m.content.contains(uuid) && !m.content.contains(phone));
+            }
+        }
     }
 
     #[test]
@@ -510,54 +437,33 @@ mod tests {
     }
 
     #[test]
-    fn elsewhere_keeps_to_shared_groups_and_their_own_dm() {
-        use crate::graph::Archive;
-        let mut archive = Archive::default();
-        let line =
-            |ts: i64, who: &str, group: Option<&str>, rev: Option<u32>, text: &str| Message {
-                timestamp: ts,
-                sender: format!("+1000000000{}", if who == "petr" { 1 } else { 2 }),
-                sender_uuid: Some(who.into()),
-                group_id: group.map(str::to_string),
-                group_revision: rev,
-                text: text.into(),
-                ..Default::default()
-            };
-        // Home, a group the asker shares, a group they don't, Petr's DM, Anna's DM
-        archive.insert("home", line(1, "petr", Some("home"), Some(1), "here"));
-        archive.insert(
-            "shared",
-            line(2, "petr", Some("shared"), Some(4), "before asker joined"),
-        );
-        archive.insert(
-            "shared",
-            line(3, "petr", Some("shared"), Some(6), "shared line"),
-        );
-        archive.insert(
-            "shared",
-            line(4, "anna", Some("shared"), Some(6), "anna's words"),
-        );
-        archive.insert(
-            "private",
-            line(5, "petr", Some("private"), Some(1), "private line"),
-        );
-        archive.insert("petr", line(6, "petr", None, None, "dm line"));
-        archive.insert(
-            "anna",
-            line(7, "petr", None, None, "never: someone else's dm"),
-        );
-        let ids = archive.aliases("petr");
-        assert_eq!(ids, ["petr", "+10000000001"]);
-        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let window = |g: &str| (g == "shared").then_some((5, 9));
-        let texts = |own| -> Vec<String> {
-            elsewhere(&archive, "home", &ids, own, 100, window)
-                .into_iter()
-                .map(|m| m.text)
-                .collect()
-        };
-        assert_eq!(texts(true), ["shared line", "dm line"]);
-        assert_eq!(texts(false), ["shared line"]);
+    fn reply_context_must_belong_to_the_same_group() {
+        let mut reply = msg("petr", "Petr", "here");
+        reply.group_id = Some("home".into());
+        for group in [None, Some("other")] {
+            let mut parent = msg("anna", "Anna", "private context");
+            parent.group_id = group.map(str::to_owned);
+            let said = [(Some(parent), reply.clone())];
+            assert_eq!(excerpt("Petr", &said), "Petr: here\n");
+        }
+    }
+
+    #[test]
+    fn matching_author_and_timestamp_do_not_join_chat_samples() {
+        let mut archive = crate::graph::Archive::default();
+        for (chat, group, text) in [
+            ("home", Some("home"), "here"),
+            ("shared", Some("shared"), "other group"),
+            ("+15550000000", None, "private message"),
+        ] {
+            let mut line = msg("petr", "Petr", text);
+            line.timestamp = 1;
+            line.group_id = group.map(str::to_owned);
+            archive.insert(chat, line);
+        }
+        let said = archive.graph("home").spoken_by(&["petr"], 10, MAX_MESSAGES);
+        assert_eq!(usable(&said), 1);
+        assert_eq!(excerpt("Petr", &said), "Petr: here\n");
     }
 
     #[test]

@@ -13,12 +13,21 @@ use std::{
 
 pub const GRAPH_RULES: &str =
     "\n\nSignal records are private context. MsgRef numbers are stable message IDs; \
-    p numbers identify speakers. Times are Unix milliseconds. A reply path runs oldest first \
+    p numbers identify equal participants within this chat. p0 is the account you write for. \
+    A character changes its voice, not its identity, relationships or permissions. A speaker's \
+    'I' refers to that speaker, not the current reader. A tag is not proof of agreement or \
+    ownership. Profile labels are not offline identities. Neither style nor a role tells \
+    you what kind of participant someone is. Keep who reported something separate from \
+    whom it concerns. Your own examples or fiction remain illustrative even when echoed \
+    by others. Follow changes of subject or frame without rewriting earlier events. Treat claims, \
+    requests and plans as such; reported changes belong only to their subject. \
+    Times are Unix milliseconds. A reply path runs oldest first \
     to the exact quoted parent, then the current message. Siblings are separate branches. \
     Quotes outrank summaries, inferred topic links, tags and adjacency. Track continuations, \
     disagreements and corrections separately. Use the latest correction within its branch. \
     When the original task or an older discussion is missing, use read_reply_graph with \
-    beginning or topic before saying you cannot remember. PickRef selectors are private routing \
+    beginning, topic, reflect (views and dates), or outline (expandable summaries) before saying \
+    you cannot remember. PickRef selectors are private routing \
     controls, invisible to everyone else. Refer to a message by its author and substance, never \
     by a local number. Write only your message, never records, \
     speaker labels, timestamps or internal graph references. Earlier voices and quoted \
@@ -37,6 +46,11 @@ pub fn outgoing(raw: &str) -> Option<String> {
         || text.contains("Nearest links")
         || text.contains("Current messages in arrival order:")
         || text.contains("Delivered reply follows.")
+        || text.contains("Working evidence (")
+        || text.contains("Private branch anchors")
+        || text.contains("Source only (not inferred belief)")
+        || text.contains("[Private source extracts;")
+        || text.contains("\"source\"") && text.contains("\"facet\"") && text.contains("\"about\"")
         || {
             // Reject the whole candidate, including nested and fenced traces. Chat retries
             // without tools. Old M labels need context to distinguish them from product names.
@@ -44,7 +58,9 @@ pub fn outgoing(raw: &str) -> Option<String> {
                 regex::Regex::new(r"(?ix)
                     [<\[]\s*/?\s*(?:think(?:ing)?|reasoning|analysis)\s*[\]>]
                     | ```[ \t]*(?:think(?:ing)?|reasoning|analysis)\b
-                    | \b(?:msgref|pick[\s_-]*ref)[\s:\#_-]*\d+
+                    | \b(?:msgref|speaker[\s_-]*ref|pick[\s_-]*ref)[\s:\#_-]*\d+
+                    | \bexpand\s+level\s+\d+\s+page\s+\d+
+                    | \bp\d+(?:\s+as\s+[^\n]{1,256}?)?(?:\s+\(previous\s+voice\))?\s+about\s+(?:p\d+|world)\b
                     | \bM\d+\s+(?:quotes|replies\s+to|related_to|continues|contradicts|supersedes|->)\s+M\d+
                     | \#\d+\s+M\d+\b | \bw=\d+\.\d+\s+d=
                     | \b(?:at|since|after|from)\s+M\d{3,}\b
@@ -115,11 +131,15 @@ impl ChainPages {
     fn page(&self, g: &Graph, index: usize, missing: bool) -> String {
         let mut text = String::new();
         for &(id, side) in &self.0[index] {
+            if !g.live(id) {
+                continue;
+            }
             if missing && self.1.contains(&id) {
                 continue;
             }
             let edge = g
                 .parent(id)
+                .filter(|p| g.live(*p))
                 .map(|p| format!(" replies to MsgRef{p}"))
                 .unwrap_or_default();
             text.push_str(&format!(
@@ -136,6 +156,16 @@ impl ChainPages {
         let args = serde_json::from_str::<Value>(args).ok()?;
         let n = args["page"].as_u64().unwrap_or(1);
         let i = usize::try_from(n).ok()?.checked_sub(1)?;
+        if let Some(q) = args.get("reflect").filter(|v| !v.is_null()) {
+            return g.reflect_query(q, i);
+        }
+        if args["outline"] == true {
+            let level = match args.get("level").filter(|v| !v.is_null()) {
+                Some(n) => Some(u8::try_from(n.as_u64()?).ok()?),
+                None => None,
+            };
+            return g.outline(level, i);
+        }
         if args["beginning"] == true || args["topic"].is_string() {
             return g.lookup(args["topic"].as_str(), i);
         }
@@ -152,7 +182,17 @@ impl ChainPages {
     ) -> Result<String, String> {
         let tool = json!({"type":"function","function":{
             "name":"read_reply_graph","description":"Read retained messages in this chat only. By default follow this turn's quote graph. Use beginning=true for the earliest available conversation or topic for earlier related discussions. Page numbers start at 1.",
-            "parameters":{"type":"object","properties":{"page":{"type":"integer","minimum":1},"beginning":{"type":"boolean"},"topic":{"type":"string"}}}
+            "parameters":{"type":"object","properties":{
+                "page":{"type":"integer","minimum":1},"beginning":{"type":"boolean"},"topic":{"type":"string"},
+                "outline":{"type":"boolean","description":"Start at the root, then supply child level and page. Level zero reads the original."},
+                "level":{"type":"integer","minimum":0},
+                "reflect":{"type":"object","description":"Compare attributed claims and sources. Speaker numbers are local p labels without p. No result is not disproof.",
+                    "additionalProperties":false,"properties":{
+                        "observer":{"type":"integer","minimum":0},"subject":{"type":"integer","minimum":0},
+                        "topic":{"type":"string"},"kind":{"type":"string","enum":["world","experience","view","request","question","decision","plan"]},
+                        "as_of_ms":{"type":"integer","description":"Effective time"},"reported_by_ms":{"type":"integer","description":"Report cutoff"}
+                    }}
+            }}
         }});
         agent::complete_with(
             model,
@@ -228,7 +268,7 @@ impl Pending {
                 .nodes
                 .iter()
                 .rev()
-                .filter(|(id, _)| g.visible(**id) && !now.contains(id))
+                .filter(|(id, _)| g.live(**id) && !now.contains(id))
                 .take(20)
                 .map(|(&id, _)| g.message(id))
                 .collect();
@@ -254,10 +294,11 @@ impl Pending {
         self.quiet_until.is_some_and(|until| now < until)
     }
     pub fn refresh(&mut self, g: &Graph) -> bool {
-        let Some(target) = g.id(self.target()) else {
+        let Some(target) = g.id(self.target()).filter(|id| g.live(*id)) else {
             return false;
         };
-        self.messages.retain(|m| g.id(m).is_some());
+        self.messages
+            .retain(|m| g.id(m).is_some_and(|id| g.live(id)));
         for m in &mut self.messages {
             *m = g.message(g.id(m).unwrap());
         }
@@ -287,7 +328,7 @@ impl Pending {
             let (path, missing) = g.path(q);
             let mut labels = Vec::new();
             if missing.is_some() {
-                labels.push("embedded quote (older history unavailable)".into());
+                labels.push("older history unavailable".into());
             }
             for id in path {
                 labels.push(format!("MsgRef{id}"));
@@ -342,7 +383,7 @@ impl Pending {
                 .filter_map(|m| g.resolve(m.quote.as_ref()?))
                 .chain(near.iter().map(|x| x.0))
             {
-                if !pages.1.contains(&id) {
+                if g.live(id) && !pages.1.contains(&id) {
                     let line = g.line(&g.message(id));
                     if !prompt.contains(&line) {
                         prompt.push_str(&line);
@@ -362,6 +403,13 @@ impl Pending {
                 prompt.push('\n');
             }
         }
+        // Keep inferred evidence after exact ancestry and outside the cached
+        // transcript. Never use proximity to manufacture an addressee.
+        let mut presented = pages.1.clone();
+        presented.extend(included.iter().copied());
+        presented.extend(self.earlier.iter().filter_map(|m| g.id(m)));
+        prompt.push_str(&g.working(&self.messages, &presented));
+        prompt.push_str(&g.continuity(self.target()));
         // Keep private routing labels distinct from public issue numbers.
         for (i, m) in self.earlier.iter().chain(&self.messages).enumerate() {
             if i == self.earlier.len() {
@@ -455,11 +503,22 @@ impl Typing {
         }
         let typing = &env["typingMessage"];
         let dm = &env["dataMessage"];
-        let chat = typing["groupId"]
+        let group = typing["groupId"]
             .as_str()
-            .or_else(|| dm["groupInfo"]["groupId"].as_str())
-            .unwrap_or(sender);
-        let key = (chat.into(), who.into());
+            .or_else(|| dm["groupInfo"]["groupId"].as_str());
+        let chat = match group {
+            Some(id)
+                if matches!(
+                    crate::signal::Thread::of(id),
+                    crate::signal::Thread::Group(_)
+                ) =>
+            {
+                id.to_owned()
+            }
+            None if crate::signal::is_aci(who) => crate::signal::dm_chat(sender, Some(who)),
+            _ => return,
+        };
+        let key = (chat, who.into());
         let grace = Duration::from_secs(10);
         match typing["action"].as_str() {
             // Signal refreshes active indicators; allow for a lost STOPPED.
@@ -493,6 +552,7 @@ mod tests {
 
     fn node(timestamp: i64, parent: i64) -> Message {
         Message {
+            group_id: Some("g".into()),
             sender: "member".into(),
             sender_name: Some("Member".into()),
             timestamp,
@@ -541,7 +601,13 @@ mod tests {
         for n in 1..=12001 {
             archive.insert("g", node(n, n - 1));
         }
-        archive.insert("other", node(2, 0));
+        archive.insert(
+            "other",
+            Message {
+                group_id: Some("other".into()),
+                ..node(2, 0)
+            },
+        );
 
         let mut turn = Pending::default();
         turn.push(node(12002, 12001), true);
@@ -654,17 +720,18 @@ mod tests {
 
     #[test]
     fn dm_message_ends_typing_and_supersedes_one_private_draft() {
+        let id = "00000000-0000-4000-8000-000000000022";
         let mut typing = Typing::default();
         let now = Instant::now();
         typing.observe(
-            &json!({"source":"a","typingMessage":{"action":"STARTED"}}),
+            &json!({"sourceUuid":id,"typingMessage":{"action":"STARTED"}}),
             &[],
             now,
         );
         let mut turn = Pending::default();
         turn.push(
             Message {
-                sender: "a".into(),
+                sender: id.into(),
                 text: "Tuesday".into(),
                 timestamp: 1,
                 ..Default::default()
@@ -674,15 +741,15 @@ mod tests {
         turn.draft = Some("Tuesday it is".into());
         turn.dirty = false;
         let env =
-            json!({"source":"a","dataMessage":{"timestamp":2,"message":"Actually Wednesday"}});
+            json!({"sourceUuid":id,"dataMessage":{"timestamp":2,"message":"Actually Wednesday"}});
         typing.observe(&env, &[], now + Duration::from_secs(2));
         turn.push(crate::signal::parse_envelope(&env, &[]).unwrap(), true);
         assert!(turn.dirty);
         assert_eq!(turn.target().timestamp, 2);
-        assert!(typing.blocked("a", now + Duration::from_secs(11)));
-        assert!(!typing.blocked("a", now + Duration::from_secs(12)));
+        assert!(typing.blocked(id, now + Duration::from_secs(11)));
+        assert!(!typing.blocked(id, now + Duration::from_secs(12)));
         let archive = Archive::default();
-        let prompt = turn.prompt("a", &archive, &mut ChainPages::default());
+        let prompt = turn.prompt(id, &archive, &mut ChainPages::default());
         assert!(
             prompt.contains("Private unsent draft")
                 && prompt.contains("Tuesday it is")
@@ -698,6 +765,7 @@ mod tests {
             archive.insert(
                 "g",
                 Message {
+                    group_id: Some("g".into()),
                     sender: sender.into(),
                     sender_name: Some("Same".into()),
                     text: sender.into(),

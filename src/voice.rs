@@ -214,17 +214,23 @@ pub fn catalog() -> String {
 }
 
 /// Where a chat's chosen voice is kept in the settings store: one per persona, one without.
-pub fn key(chat: &str, persona: Option<&str>) -> String {
-    format!("voice:{}:{}", chat, persona.unwrap_or(""))
+pub fn key(chat: &str, card_id: Option<&str>) -> String {
+    match card_id {
+        Some(id) => format!("card-voice:{chat}:{id}"),
+        None => format!("voice:{chat}:"),
+    }
 }
 
-/// Voices the model picked for personas, by (chat, persona name).
-static PICKED: Mutex<Option<HashMap<(String, String), &'static str>>> = Mutex::new(None);
+/// One pick per chat and immutable card ID. A removed card or a second
+/// character with the same name must not transfer its inferred voice.
+type Picks = HashMap<(String, String), (crate::agent::Job, &'static str)>;
+static PICKED: Mutex<Option<Picks>> = Mutex::new(None);
 
 /// The voice for a chat: the one they chose (`chosen`), else with a persona the voice that
 /// fits the character, picked once by `model` from its card, else the default.
 pub fn choose(
-    chat: &str,
+    job: &crate::agent::Job,
+    card_id: Option<&str>,
     chosen: Option<&str>,
     persona: Option<&crate::tavern::Card>,
     model: &str,
@@ -235,21 +241,30 @@ pub fn choose(
     let Some(card) = persona else {
         return default_voice();
     };
-    let key = (chat.to_string(), card.name.clone());
+    let Some(id) = card_id else {
+        return default_voice();
+    };
+    if !job.valid() {
+        return default_voice();
+    }
+    let key = (job.chat().to_string(), id.to_owned());
     if let Some(v) = PICKED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
         .get(&key)
+        .and_then(|(old, v)| old.live().then_some(*v))
     {
         return find(v).unwrap_or(default_voice());
     }
     let picked = pick_for(card, model).unwrap_or(default_voice());
-    PICKED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(key, picked.name);
+    if !job.valid() {
+        return default_voice();
+    }
+    let mut guard = PICKED.lock().unwrap_or_else(|e| e.into_inner());
+    let picks = guard.get_or_insert_with(HashMap::new);
+    picks.retain(|_, (j, _)| j.live());
+    picks.insert(key, (job.clone(), picked.name));
     picked
 }
 
@@ -340,12 +355,6 @@ pub fn enabled() -> bool {
 /// Only providers that keep nothing and train on nothing; requests fail rather than fall back.
 fn private() -> Value {
     json!({"zdr": true, "data_collection": "deny"})
-}
-
-fn error_text(status: u16, body: &[u8]) -> String {
-    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let msg = v["error"]["message"].as_str().unwrap_or("error");
-    format!("HTTP {}: {}", status, msg)
 }
 
 /// What was said in a WAV clip.
@@ -462,20 +471,14 @@ fn speech_request(
         "response_format": "mp3",
         "provider": private(),
     });
-    let mut resp = mcp::http_agent(Duration::from_secs(120))
+    let resp = mcp::http_agent(Duration::from_secs(120))
         .post(&format!("{}/audio/speech", s.api_url))
         .header("Authorization", &format!("Bearer {}", s.api_key))
         .send_json(&body)
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
     if status != 200 {
-        let bytes = resp
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024)
-            .read_to_vec()
-            .unwrap_or_default();
-        return Err(error_text(status, &bytes));
+        return Err(format!("Speech synthesis failed (HTTP {status})"));
     }
     Ok(resp)
 }
@@ -694,7 +697,6 @@ mod tests {
             song_api_url: String::new(),
             song_api_key: String::new(),
             song_models: Vec::new(),
-            attachments_dir: String::new(),
             session_key: String::new(),
             admins: Vec::new(),
         });
@@ -710,7 +712,7 @@ mod tests {
                 description: desc.to_string(),
                 ..Default::default()
             };
-            let v = choose(desc, None, Some(&card), model);
+            let v = choose(&crate::agent::Job::new("test",i64::MAX),Some(desc),None, Some(&card), model);
             eprintln!("{} -> {} ({})", desc, v.name, v.about);
             assert_eq!(v.female, female, "{}", desc);
             assert_eq!(v.about.starts_with("young"), young, "{}", desc);
@@ -732,9 +734,10 @@ mod tests {
         assert_eq!(able(harper, "Ahoj, jak se máš?").name, "harper");
         assert_eq!(able(harper, "Hey there, what's up?").name, "jessica");
         assert_eq!(able(find("will").unwrap(), "Čau").name, "will");
-        assert_eq!(choose("c", Some("delia"), None, "m").name, "delia");
+        let job = crate::agent::Job::new("c", i64::MAX);
+        assert_eq!(choose(&job, None, Some("delia"), None, "m").name, "delia");
         assert_eq!(
-            choose("c", Some("nobody"), None, "m").name,
+            choose(&job, None, Some("nobody"), None, "m").name,
             default_voice().name
         );
     }

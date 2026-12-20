@@ -7,7 +7,7 @@
 //! signal-cli runs one `signal-call-tunnel` per call, which exchanges 48 kHz mono PCM over a
 //! Unix socket (`unix:<path>` in the call events) and video over `<path>.video` (see the
 //! tunnel's `video.rs`). Everything stays in memory; the call's transcript goes into the DM
-//! conversation afterwards, like the rest of it.
+//! conversation afterwards, except for delegated calls, which have no shared history.
 
 use crate::memory::ChatMessage;
 use crate::{agent, audio, cards, rpc, signal, store, tavern, voice};
@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -72,50 +72,174 @@ pub struct Settings {
     pub state_key: String,
 }
 
-/// Each DM's conversation as the main loop last left it: (their name, messages).
-type Histories = HashMap<String, (i64, crate::crypto::Private)>;
+/// Each chat's conversation as the main loop last left it: (their name, messages).
+type Histories = HashMap<String, (HistoryLease, crate::crypto::Private)>;
+
+#[derive(Clone)]
+pub(crate) struct HistoryLease {
+    until: i64,
+    revoked: Arc<AtomicBool>,
+}
+
+impl HistoryLease {
+    fn empty() -> Self {
+        Self {
+            until: i64::MAX,
+            revoked: Arc::default(),
+        }
+    }
+    pub(crate) fn live(&self) -> bool {
+        !self.revoked.load(Ordering::Acquire) && self.until > crate::retention::now()
+    }
+
+    pub(crate) fn deadline(&self) -> i64 {
+        if self.live() {
+            self.until
+        } else {
+            0
+        }
+    }
+}
 static HISTORIES: Mutex<Option<Histories>> = Mutex::new(None);
 /// Calls that ended, as (chat, transcript), for the main loop to add to the conversation.
-static FINISHED: Mutex<Vec<crate::crypto::Private>> = Mutex::new(Vec::new());
+static FINISHED: Mutex<Vec<(Arc<CallGuard>, crate::crypto::Private)>> = Mutex::new(Vec::new());
 
-/// The main loop's latest copy of a DM conversation, so a call can pick it up.
+// Keep the guard registered through the queue handoff, even for calls that
+// started with no history entry. A later fresh history cannot revive a call.
+struct CallGuard {
+    lease: HistoryLease,
+    history_until: AtomicI64,
+    origin: Option<String>,
+}
+static CALL_GUARDS: Mutex<Vec<(String, std::sync::Weak<CallGuard>)>> = Mutex::new(Vec::new());
+
+pub fn active() -> bool {
+    CALL_GUARDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(_, g)| g.strong_count() > 0)
+}
+
+impl CallGuard {
+    fn register(chat: &str, planned: Option<&Planned>) -> Arc<Self> {
+        let assignment = planned.and_then(|p| p.assignment.as_ref());
+        let h = HISTORIES.lock().unwrap_or_else(|e| e.into_inner());
+        let until = if assignment.is_some() {
+            i64::MAX
+        } else {
+            h.as_ref()
+                .and_then(|m| m.get(chat))
+                .filter(|(l, _)| l.live())
+                .map_or(i64::MAX, |(l, _)| l.until)
+        };
+        let guard = Arc::new(Self {
+            lease: HistoryLease {
+                until: planned.map_or(i64::MAX, |p| p.until),
+                revoked: planned.map(|p| p.revoked.clone()).unwrap_or_default(),
+            },
+            history_until: AtomicI64::new(until),
+            origin: planned
+                .filter(|p| p.assignment.is_some())
+                .map(|p| p.report_to.clone()),
+        });
+        if assignment.is_none() {
+            bind_transcript(chat, &guard.lease.revoked);
+        }
+        let mut guards = CALL_GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+        guards.retain(|(_, g)| g.strong_count() > 0);
+        guards.push((chat.into(), Arc::downgrade(&guard)));
+        guard
+    }
+
+    fn update(chat: &str, until: Option<i64>) {
+        CALL_GUARDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(key, weak)| {
+                let Some(g) = weak.upgrade() else {
+                    return false;
+                };
+                if key == chat {
+                    match until {
+                        None => g.lease.revoked.store(true, Ordering::Release),
+                        Some(deadline) if g.origin.is_none() => {
+                            g.history_until.fetch_min(deadline, Ordering::AcqRel);
+                        }
+                        _ => {}
+                    }
+                }
+                true
+            });
+    }
+
+    fn snapshot(&self) -> HistoryLease {
+        HistoryLease {
+            until: self
+                .lease
+                .until
+                .min(self.history_until.load(Ordering::Acquire)),
+            revoked: self.lease.revoked.clone(),
+        }
+    }
+
+    fn live(&self) -> bool {
+        self.lease.live() && self.history_until.load(Ordering::Acquire) > crate::retention::now()
+    }
+}
+
+/// The main loop's latest copy of a conversation, so a call can pick it up.
 pub fn note_history(chat: &str, name: &str, messages: &[ChatMessage], deadline: i64) {
     let mut h = HISTORIES.lock().unwrap_or_else(|e| e.into_inner());
+    CallGuard::update(chat, (!messages.is_empty()).then_some(deadline));
     let map = h.get_or_insert_with(HashMap::new);
+    let mut lease = map
+        .remove(chat)
+        .map(|(lease, _)| lease)
+        .unwrap_or_else(HistoryLease::empty);
     if messages.is_empty() {
-        map.remove(chat);
+        lease.revoked.store(true, Ordering::Release);
         return;
     }
+    lease.until = deadline;
     let rows: Vec<_> = messages
         .iter()
-        .map(|m| (&m.role, &m.content, m.node))
+        .map(|m| (&m.role, &m.content, m.node, &m.pins))
         .collect();
     map.insert(
         chat.into(),
-        (deadline, crate::crypto::Private::new(&(name, rows))),
+        (lease, crate::crypto::Private::new(&(name, rows))),
     );
 }
 
 pub fn history(chat: &str) -> (String, Vec<ChatMessage>) {
+    history_snapshot(chat).0
+}
+
+fn history_snapshot(chat: &str) -> ((String, Vec<ChatMessage>), HistoryLease) {
     let h = HISTORIES.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((_, sealed)) = h
+    let Some((lease, sealed)) = h
         .as_ref()
         .and_then(|h| h.get(chat))
-        .filter(|(t, _)| *t > crate::retention::now())
+        .filter(|(lease, _)| lease.live())
     else {
-        return Default::default();
+        return (Default::default(), HistoryLease::empty());
     };
-    type Row = (String, String, Option<usize>);
+    type Row = (String, String, Option<usize>, Vec<usize>);
     let (name, rows): (String, Vec<Row>) = sealed.read();
     (
-        name,
-        rows.into_iter()
-            .map(|(role, content, node)| ChatMessage {
-                role,
-                content,
-                node,
-            })
-            .collect(),
+        (
+            name,
+            rows.into_iter()
+                .map(|(role, content, node, pins)| ChatMessage {
+                    role,
+                    content,
+                    node,
+                    pins,
+                })
+                .collect(),
+        ),
+        lease.clone(),
     )
 }
 
@@ -128,11 +252,79 @@ pub enum Target {
     Group { id: String, name: String },
 }
 
+/// The request-time scope of a group-to-person call, including the group's
+/// resolved model list (which respects its connection pin).
+#[derive(Clone, Debug)]
+pub struct Assignment {
+    pub requester: String,
+    pub source: i64,
+    pub revision: Option<u32>,
+    pub until: i64,
+    pub card_id: Option<String>,
+    pub model: String,
+}
+
+impl Assignment {
+    fn within_membership(&self, window: Option<(u32, u32)>) -> bool {
+        window.is_some_and(|(start, end)| self.revision.is_some_and(|r| (start..=end).contains(&r)))
+    }
+
+    fn authorized(&self, p: &Planned) -> bool {
+        !is_cancelled(p)
+            && self.within_membership(signal::membership(&p.report_to, &self.requester))
+            && self.within_membership(signal::membership(&p.report_to, p.target.id()))
+            && !signal::pending_withdrawal(&[&p.report_to, p.target.id(), &self.requester])
+            && !is_cancelled(p)
+    }
+
+    fn card_available(&self, s: &Settings, group: &str) -> bool {
+        self.card_id.as_ref().is_none_or(|id| {
+            cards::CardStore::open_migrating(&s.cards_dir, &s.state_key, &s.state_key)
+                .selected_card(group, id)
+                .is_some()
+        })
+    }
+
+    fn send_report(&self, s: &Settings, p: &Planned, text: &str) {
+        if !self.authorized(p) {
+            return;
+        }
+        let character = match &self.card_id {
+            Some(id) => {
+                let Some(card) =
+                    cards::CardStore::open_migrating(&s.cards_dir, &s.state_key, &s.state_key)
+                        .selected_card(&p.report_to, id)
+                else {
+                    return;
+                };
+                Some(card.display_name().to_owned())
+            }
+            None => None,
+        };
+        let source = signal::Message {
+            group_id: Some(p.report_to.clone()),
+            sender_uuid: Some(self.requester.clone()),
+            timestamp: self.source,
+            text: p.purpose.clone(),
+            ..Default::default()
+        };
+        let _ = signal::send_report(
+            &p.report_to,
+            text,
+            &source,
+            character.as_deref(),
+            p.target.id(),
+            || !is_cancelled(p) && self.card_available(s, &p.report_to),
+        );
+    }
+}
+
 /// A call to place later.
 #[derive(Clone, Debug)]
 pub struct Planned {
+    pub until: i64,
     /// Originating ACI, Signal message and expiry for a group-to-person call.
-    pub assignment: Option<(String, i64, i64)>,
+    pub assignment: Option<Assignment>,
     pub revoked: Arc<AtomicBool>,
     /// UNIX seconds
     pub due: u64,
@@ -147,7 +339,7 @@ pub struct Planned {
 
 /// Calls to place, soonest first. In memory only, like the conversations.
 static PLANNED: Mutex<Vec<Planned>> = Mutex::new(Vec::new());
-type InFlight = (String, i64, std::sync::Weak<AtomicBool>);
+type InFlight = (String, Option<i64>, String, std::sync::Weak<AtomicBool>);
 static IN_FLIGHT: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -175,7 +367,19 @@ static CANCELLED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// Place a call later. One planned call per person or group: a new one replaces the old.
 pub fn plan(call: Planned) {
+    if call.tries == 0 && call.assignment.is_none() {
+        bind_transcript(&call.report_to, &call.revoked);
+    }
     let mut planned = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
+    // A retry can race a withdrawal or a newer request while the old call ends.
+    if call.tries > 0
+        && (is_cancelled(&call)
+            || planned
+                .iter()
+                .any(|p| p.target.id() == call.target.id() && p.report_to == call.report_to))
+    {
+        return;
+    }
     planned.retain(|p| p.target.id() != call.target.id() || p.report_to != call.report_to);
     CANCELLED
         .lock()
@@ -189,6 +393,13 @@ pub fn plan(call: Planned) {
 /// ringing now. Returns the names of whom they'd have called.
 pub fn cancel(chat: &str, target: Option<&str>) -> Vec<String> {
     let mut planned = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
+    for (origin, _, id, token) in IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if origin == chat && target.is_none_or(|t| t == id) {
+            if let Some(token) = token.upgrade() {
+                token.store(true, Ordering::Release);
+            }
+        }
+    }
     let mut names = Vec::new();
     let mut cancelled = CANCELLED.lock().unwrap_or_else(|e| e.into_inner());
     planned.retain(|p| {
@@ -203,8 +414,9 @@ pub fn cancel(chat: &str, target: Option<&str>) -> Vec<String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if let Some((report_to, id, name)) = ringing {
+    if let Some((report_to, id, name, revoked)) = ringing {
         if report_to == chat && target.is_none_or(|t| t == id) {
+            revoked.store(true, Ordering::Release);
             cancelled.push((chat.into(), id));
             if !names.contains(&name) {
                 names.push(name);
@@ -214,11 +426,13 @@ pub fn cancel(chat: &str, target: Option<&str>) -> Vec<String> {
     names
 }
 
-/// The planned call ringing right now: (chat it was asked in, target id, target name).
-static RINGING_NOW: Mutex<Option<(String, String, String)>> = Mutex::new(None);
+/// The planned call ringing right now: origin, target, name, cancellation token.
+type RingingTarget = (String, String, String, Arc<AtomicBool>);
+static RINGING_NOW: Mutex<Option<RingingTarget>> = Mutex::new(None);
 
 fn is_cancelled(p: &Planned) -> bool {
-    p.revoked.load(Ordering::Acquire)
+    p.until <= crate::retention::now()
+        || p.revoked.load(Ordering::Acquire)
         || CANCELLED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -226,58 +440,86 @@ fn is_cancelled(p: &Planned) -> bool {
             .any(|(chat, id)| chat == &p.report_to && id == p.target.id())
         || p.assignment
             .as_ref()
-            .is_some_and(|(_, _, until)| *until <= crate::retention::now())
+            .is_some_and(|a| a.until <= crate::retention::now())
 }
 
 pub fn invalidate_request(chat: &str, ts: Option<i64>) {
-    PLANNED
+    CallGuard::update(chat, None);
+    // A previous assignment may already be part of a compacted DM turn.
+    // Retire that working session on an origin withdrawal. Signal originals
+    // in the destination are independent and can be reopened on the next turn.
+    TRANSCRIPTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|p| {
-            p.report_to != chat
-                || p.assignment
-                    .as_ref()
-                    .is_none_or(|(_, source, _)| ts.is_some_and(|t| t != *source))
-        });
-    IN_FLIGHT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(origin, source, token)| {
-            let Some(token) = token.upgrade() else {
+        .retain(|(origin, _, weak)| {
+            let Some(token) = weak.upgrade() else {
                 return false;
             };
-            if origin == chat && ts.is_none_or(|t| t == *source) {
-                token.store(true, Ordering::Release)
+            if origin == chat {
+                token.revoke();
             }
             true
         });
+    // Ordinary plans don't carry a source timestamp. Conservatively invalidate
+    // them on a withdrawal in their chat, including during the dialing gap.
+    let affected = |origin: &str, source: Option<i64>, target: &str| {
+        (origin == chat && (source.is_none() || ts.is_none() || source == ts))
+            || (ts.is_none() && signal::recipient(target) == signal::recipient(chat))
+    };
+    let mut planned = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
+    planned.retain(|p| {
+        !affected(
+            &p.report_to,
+            p.assignment.as_ref().map(|a| a.source),
+            p.target.id(),
+        )
+    });
+    IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).retain(
+        |(origin, source, target, token)| {
+            let Some(token) = token.upgrade() else {
+                return false;
+            };
+            if affected(origin, *source, target) {
+                token.store(true, Ordering::Release)
+            }
+            true
+        },
+    );
 }
 
 /// The calls waiting to be placed.
 pub fn planned() -> Vec<Planned> {
-    PLANNED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    let mut plans = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
+    plans.retain(|p| !is_cancelled(p));
+    plans.clone()
 }
 
 fn take_due(now: u64) -> Option<Planned> {
     let mut planned = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
+    planned.retain(|p| !is_cancelled(p));
     let i = planned.iter().position(|p| p.due <= now)?;
     let p = planned.remove(i);
-    if let Some((_, source, _)) = &p.assignment {
-        let mut running = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        running.retain(|(_, _, token)| token.strong_count() > 0);
-        running.push((p.report_to.clone(), *source, Arc::downgrade(&p.revoked)));
-    }
+    let mut running = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    running.retain(|(_, _, _, token)| token.strong_count() > 0);
+    running.push((
+        p.report_to.clone(),
+        p.assignment.as_ref().map(|a| a.source),
+        p.target.id().into(),
+        Arc::downgrade(&p.revoked),
+    ));
     Some(p)
 }
 
 /// Nobody took the call: try again later, or tell the chat it was asked in.
-fn not_reached(mut call: Planned) {
+fn not_reached(mut call: Planned, s: &Settings) {
     if is_cancelled(&call) {
         return;
     }
     call.tries += 1;
     if call.tries < CALL_TRIES {
-        println!("Planned call did not connect, trying again later");
+        if call.assignment.is_none() {
+            println!("Planned call did not connect, trying again later");
+        }
         call.due = crate::scheduler::now_timestamp() + RETRY_AFTER;
         plan(call);
         return;
@@ -286,16 +528,27 @@ fn not_reached(mut call: Planned) {
         Target::Person { name, .. } | Target::Group { name, .. } => name.clone(),
     };
     let mut text=format!("I tried to reach {who} {CALL_TRIES} times. The call didn't connect, and I can't tell whether it rang.");
-    if call
-        .assignment
-        .as_ref()
-        .is_some_and(|(sender, _, _)| sender != call.target.id())
-    {
-        text.push_str(" If they didn't see a call, ask them to message me on Signal first.");
+    if let Some(a) = &call.assignment {
+        if a.requester != call.target.id() {
+            text.push_str(" If they didn't see a call, ask them to message me on Signal first.");
+        }
+        a.send_report(s, &call, &text);
+        return;
     }
-    let _ = signal::send_message(&call.report_to, &text);
-    agent::note_delivered(
-        &call.report_to,
+    let job = agent::Job::new(&call.report_to, call.until);
+    if !job.valid() || is_cancelled(&call) {
+        return;
+    }
+    if signal::send_message_when(&call.report_to, &text, || {
+        job.live() && !is_cancelled(&call)
+    })
+    .is_err()
+        || is_cancelled(&call)
+    {
+        return;
+    }
+    agent::delivered(
+        &job,
         &format!(
             "(You tried to call {} as asked ({}). No connection; ringing unconfirmed.)",
             who, call.purpose
@@ -322,11 +575,126 @@ pub fn people(chat: &str) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// Transcripts of calls that ended since the last look, as (chat, transcript).
-pub fn take_finished() -> impl Iterator<Item = (String, String)> {
+// One revocation flag per recipient working session. Only routing keys and
+// weak references live here, at most one entry per distinct origin, not one
+// per call. Dropping the session immediately detaches all its dependencies.
+type TranscriptSource = (String, String, std::sync::Weak<TranscriptState>);
+static TRANSCRIPTS: Mutex<Vec<TranscriptSource>> = Mutex::new(Vec::new());
+
+#[derive(Default)]
+pub(crate) struct TranscriptScope(Option<Arc<TranscriptState>>);
+
+/// Plan cancellation must not cancel the underlying transcript. Revocation
+/// flows only from the session to work that could have read its contents.
+#[derive(Default)]
+struct TranscriptState {
+    revoked: AtomicBool,
+    dependents: Mutex<Vec<std::sync::Weak<AtomicBool>>>,
+}
+
+impl TranscriptState {
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+        for flag in self
+            .dependents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            if let Some(flag) = flag.upgrade() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl Drop for TranscriptState {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+pub(crate) fn bind_transcript(chat: &str, flag: &Arc<AtomicBool>) {
+    let sources = TRANSCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, dm, source) in sources.iter() {
+        if signal::recipient(dm) != signal::recipient(chat) {
+            continue;
+        }
+        let Some(state) = source.upgrade() else {
+            continue;
+        };
+        let mut jobs = state.dependents.lock().unwrap_or_else(|e| e.into_inner());
+        if state.revoked.load(Ordering::Acquire) {
+            flag.store(true, Ordering::Release);
+        } else {
+            let weak = Arc::downgrade(flag);
+            jobs.retain(|w| w.strong_count() > 0);
+            if !jobs.iter().any(|w| w.ptr_eq(&weak)) {
+                jobs.push(weak);
+            }
+        }
+    }
+}
+
+impl TranscriptScope {
+    pub fn revoked(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|t| t.revoked.load(Ordering::Acquire))
+    }
+
+    pub fn delegated(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn remember(&mut self, chat: &str, origin: &str) {
+        let token = self.0.get_or_insert_with(Arc::default);
+        let mut sources = TRANSCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
+        sources.retain(|(_, _, t)| t.strong_count() > 0);
+        let weak = Arc::downgrade(token);
+        if !sources
+            .iter()
+            .any(|(g, _, t)| g == origin && t.ptr_eq(&weak))
+        {
+            sources.push((origin.into(), chat.into(), weak));
+        }
+    }
+}
+
+/// Fence disclosure while the withdrawal is still queued on the socket,
+/// including a group reset processed after this tick's expiry sweep.
+pub fn transcript_blocked(chats: &[&str], withdrawal: Option<&str>) -> bool {
+    TRANSCRIPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(group, dm, weak)| {
+            (chats.contains(&dm.as_str()) || chats.contains(&signal::recipient(dm)))
+                && weak.upgrade().is_some_and(|token| {
+                    withdrawal == Some(group.as_str()) || token.revoked.load(Ordering::Acquire)
+                })
+        })
+}
+
+/// Transfer directly into the main loop's session, retaining the deadline
+/// and origin before the last in-flight token can disappear.
+pub fn take_finished(
+    archive: &mut crate::graph::Archive,
+) -> impl Iterator<Item = (String, String, i64)> + '_ {
     std::mem::take(&mut *FINISHED.lock().unwrap_or_else(|e| e.into_inner()))
         .into_iter()
-        .map(|m| m.read())
+        .filter_map(move |(guard, m)| {
+            guard.live().then(|| {
+                let (chat, transcript) = m.read::<(String, String)>();
+                let chat = signal::dm_chat(&chat, None);
+                let g = archive.graph(&chat);
+                g.bound_session(guard.snapshot().deadline());
+                if let Some(origin) = &guard.origin {
+                    g.transcripts.remember(&chat, origin);
+                }
+                (chat, transcript, g.deadline())
+            })
+        })
 }
 
 /// Answer calls from now on (a thread with its own connection to signal-cli).
@@ -353,6 +721,12 @@ struct Ringing {
 /// An utterance for speech recognition: call audio, who said it, and when.
 type Utterance = (Vec<u8>, Option<String>, Duration);
 
+#[derive(Default)]
+struct RecipientSpeech {
+    lines: Vec<crate::crypto::Private>,
+    incomplete: bool,
+}
+
 /// What sort of call it is.
 #[derive(Clone, Default)]
 struct Kind {
@@ -361,16 +735,24 @@ struct Kind {
     planned: Option<Planned>,
 }
 
+impl Kind {
+    fn delegated(&self) -> bool {
+        self.planned
+            .as_ref()
+            .is_some_and(|p| p.assignment.is_some())
+    }
+}
+
 impl Ringing {
     /// The call is over: a planned call nobody took is tried again.
-    fn finish(self) {
+    fn finish(self, s: &Settings) {
         if let Some(call) = &self.call {
             call.stop();
         }
         if let Some(planned) = self.kind.planned {
             *RINGING_NOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
             if !self.call.is_some_and(|c| c.reached.load(Ordering::SeqCst)) {
-                not_reached(planned);
+                not_reached(planned, s);
             }
         }
     }
@@ -378,10 +760,15 @@ impl Ringing {
 
 /// Start a planned call: (call id, audio socket).
 fn place(rpc: &mut rpc::Rpc, planned: &Planned) -> Result<(i64, Option<String>), String> {
-    let res = match &planned.target {
-        Target::Person { id, .. } => rpc.call("startCall", json!({ "recipient": id }))?,
-        Target::Group { id, .. } => rpc.call("startGroupCall", json!({ "groupId": id }))?,
+    let (method, params) = match &planned.target {
+        Target::Person { id, .. } => ("startCall", json!({ "recipient": signal::recipient(id) })),
+        Target::Group { id, .. } => ("startGroupCall", json!({ "groupId": id })),
     };
+    // The subscribed call connection is separate from the message socket.
+    let res = rpc.call_when(method, params, |_| {
+        !signal::pending_withdrawal(&[&planned.report_to, planned.target.id()])
+            && !is_cancelled(planned)
+    })?;
     let id = res["callId"].as_i64().ok_or("no call id")?;
     let socket = res["inputDeviceName"]
         .as_str()
@@ -401,7 +788,9 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
             rpc::Event::Idle => {
                 // A planned call that was called off stops ringing (or talking)
                 if let Some(c) = current.as_ref() {
-                    if c.kind.planned.as_ref().is_some_and(is_cancelled) {
+                    if c.kind.planned.as_ref().is_some_and(is_cancelled)
+                        || c.call.as_ref().is_some_and(|call| !call.guard.live())
+                    {
                         let _ = rpc.call("hangupCall", json!({ "callId": c.id }));
                         if let Some(call) = &c.call {
                             call.stop();
@@ -420,17 +809,16 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                         if never_connected(&c) {
                             let _ = rpc.call("hangupCall", json!({ "callId": c.id }));
                         }
-                        c.finish();
+                        c.finish(s);
                     }
                 }
                 // Time for a call someone asked for
                 if current.is_none() {
                     if let Some(planned) = take_due(crate::scheduler::now_timestamp()) {
-                        if let Some((requester, _, expires)) = &planned.assignment {
-                            if *expires <= crate::retention::now()
-                                || signal::membership(&planned.report_to, requester).is_none()
-                                || signal::membership(&planned.report_to, planned.target.id())
-                                    .is_none()
+                        if let Some(a) = &planned.assignment {
+                            if a.model.is_empty()
+                                || !a.authorized(&planned)
+                                || !a.card_available(s, &planned.report_to)
                             {
                                 continue;
                             }
@@ -440,29 +828,31 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                             if !s
                                 .dm_allow
                                 .iter()
-                                .any(|a| a == "*" || a.eq_ignore_ascii_case(id))
+                                .any(|a| a == "*" || a.eq_ignore_ascii_case(signal::recipient(id)))
                             {
+                                if planned.assignment.is_some() {
+                                    continue;
+                                }
                                 eprintln!("Not placing a call to someone outside DM_ALLOW");
                                 let text="I can't call them: they're not on my list of people I talk to.";
                                 let _ = signal::send_message(&planned.report_to, text);
                                 continue;
                             }
                         }
-                        if is_cancelled(&planned) {
-                            continue;
-                        }
                         match place(&mut rpc, &planned) {
                             Ok((id, socket)) => {
-                                println!("Placing a planned call");
+                                if planned.assignment.is_none() {
+                                    println!("Placing a planned call");
+                                }
                                 *RINGING_NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((
                                     planned.report_to.clone(),
                                     planned.target.id().to_string(),
                                     planned.target.name().to_string(),
+                                    planned.revoked.clone(),
                                 ));
                                 let chat = match &planned.target {
-                                    Target::Person { id, .. } | Target::Group { id, .. } => {
-                                        id.clone()
-                                    }
+                                    Target::Person { id, .. } => signal::dm_chat(id, None),
+                                    Target::Group { id, .. } => id.clone(),
                                 };
                                 let kind = Kind {
                                     group: matches!(planned.target, Target::Group { .. }),
@@ -482,8 +872,10 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                                 });
                             }
                             Err(e) => {
-                                eprintln!("Placing a call failed: {}", signal::redact_ids(&e));
-                                not_reached(planned);
+                                if planned.assignment.is_none() {
+                                    eprintln!("Placing a call failed: {}", signal::redact_ids(&e));
+                                }
+                                not_reached(planned, s);
                             }
                         }
                     }
@@ -505,23 +897,25 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
         match ev["state"].as_str().unwrap_or("") {
             "RINGING_INCOMING" => {
                 let group = ev["groupId"].as_str().map(str::to_string);
-                let chat = group.clone().unwrap_or_else(|| {
-                    ev["number"]
-                        .as_str()
-                        .or(ev["uuid"].as_str())
-                        .unwrap_or("")
-                        .to_string()
-                });
+                let number = ev["number"].as_str().unwrap_or_default();
+                let uuid = ev["uuid"].as_str();
+                let chat = group
+                    .clone()
+                    .unwrap_or_else(|| signal::dm_chat(number, uuid));
                 // Group calls: signal-cli only rings for groups the bot is in
-                let allowed = group.is_some()
-                    || !chat.is_empty()
-                        && s.dm_allow.iter().any(|a| {
-                            a == "*"
-                                || a.eq_ignore_ascii_case(&chat)
-                                || ev["uuid"]
-                                    .as_str()
-                                    .is_some_and(|u| a.eq_ignore_ascii_case(u))
-                        });
+                let allowed = group.as_deref().is_some_and(|id| {
+                    !id.is_empty() && matches!(signal::Thread::of(id), signal::Thread::Group(_))
+                }) || group.is_none()
+                    && signal::is_aci(uuid.unwrap_or(number))
+                    && signal::recipient(&chat) == uuid.unwrap_or(number)
+                    && s.dm_allow.iter().any(|a| {
+                        a == "*"
+                            || a.eq_ignore_ascii_case(&chat)
+                            || !number.is_empty() && a.eq_ignore_ascii_case(number)
+                            || ev["uuid"]
+                                .as_str()
+                                .is_some_and(|u| a.eq_ignore_ascii_case(u))
+                    });
                 if current.is_some() || !allowed {
                     if !allowed {
                         eprintln!("Declined a call from someone not in DM_ALLOW");
@@ -563,19 +957,36 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                 };
                 if let Some(call) = &c.call {
                     if !call.is_connected() {
-                        println!("Call connected");
+                        if !c.kind.delegated() {
+                            println!("Call connected");
+                        }
                         call.connect_media();
                     }
                     continue;
                 }
                 let Some(path) = c.socket.clone().or(socket) else {
-                    eprintln!(
-                        "Call connected without an audio socket (is the tunnel in pipe mode?)"
-                    );
+                    if !c.kind.delegated() {
+                        eprintln!(
+                            "Call connected without an audio socket (is the tunnel in pipe mode?)"
+                        );
+                    }
                     let _ = rpc.call("hangupCall", json!({ "callId": id }));
+                    if c.kind.delegated() {
+                        // Connected but no tunnel: no conversation worker will
+                        // produce the status. Consume the plan before ENDED.
+                        if let Some(p) = c.kind.planned.take() {
+                            *RINGING_NOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            if let Some(a) = &p.assignment {
+                                a.send_report(s, &p, "The call connected.");
+                            }
+                        }
+                        current = None;
+                    }
                     continue;
                 };
-                println!("Call connected");
+                if !c.kind.delegated() {
+                    println!("Call connected");
+                }
                 let call = Call::begin(s.clone(), id, &c.chat, &path, c.kind.clone());
                 call.connect_media();
                 c.call = Some(call);
@@ -586,8 +997,10 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                         current = Some(c);
                         continue;
                     }
-                    c.finish();
-                    println!("Call ended");
+                    if !c.kind.delegated() {
+                        println!("Call ended");
+                    }
+                    c.finish(s);
                 }
             }
             _ => {}
@@ -616,6 +1029,7 @@ enum Input {
 /// speech synthesis right away, in order, on its own thread.
 struct Voicer {
     call: Arc<Call>,
+    lease: HistoryLease,
     persona: Option<tavern::Card>,
     force: bool,
     state: Mutex<VoicerState>,
@@ -632,9 +1046,15 @@ struct VoicerState {
 }
 
 impl Voicer {
-    fn new(call: Arc<Call>, persona: Option<tavern::Card>, force: bool) -> Voicer {
+    fn new(
+        call: Arc<Call>,
+        persona: Option<tavern::Card>,
+        force: bool,
+        lease: HistoryLease,
+    ) -> Voicer {
         Voicer {
             call,
+            lease,
             persona,
             force,
             state: Mutex::new(VoicerState {
@@ -686,10 +1106,15 @@ impl Voicer {
         if st.tx.is_none() {
             let (tx, rx) = mpsc::channel::<String>();
             let call = self.call.clone();
+            let lease = self.lease.clone();
             st.worker = Some(thread::spawn(move || {
                 call.speaker.start();
                 for sentence in rx {
-                    if call.stopped() || call.speaker.cut.load(Ordering::SeqCst) {
+                    if !lease.live()
+                        || call.stopped()
+                        || call.speaker.cut.load(Ordering::SeqCst)
+                        || !call.persona_live()
+                    {
                         break;
                     }
                     let voice = *call.voice.lock().unwrap_or_else(|e| e.into_inner());
@@ -697,20 +1122,22 @@ impl Voicer {
                     let started = Instant::now();
                     let mut pcm_bytes = 0;
                     let result = voice::speak(&sentence, voice, |pcm| {
+                        if pcm_bytes == 0 && !call.persona_live() {
+                            return false;
+                        }
                         pcm_bytes += pcm.len();
-                        call.speaker.push(pcm) && !call.stopped()
+                        lease.live() && call.speaker.push(pcm) && !call.stopped()
                     });
                     call.tts.store(false, Ordering::SeqCst);
-                    if std::env::var("CALL_TRACE").is_ok() {
+                    if call.trace() {
                         eprintln!(
-                            "Call speech: {:?}, pcm_ms={}, text={}",
+                            "Call speech: {:?}, pcm_ms={}",
                             started.elapsed(),
-                            pcm_bytes * 1000 / SECOND,
-                            sentence
+                            pcm_bytes * 1000 / SECOND
                         );
                     }
                     if let Err(e) = result {
-                        if !call.speaker.cut.load(Ordering::SeqCst) {
+                        if call.delegated().is_none() && !call.speaker.cut.load(Ordering::SeqCst) {
                             eprintln!("Speaking failed: {}", e);
                         }
                         return false;
@@ -893,6 +1320,7 @@ impl Speaker {
 }
 
 struct Call {
+    guard: Arc<CallGuard>,
     settings: Arc<Settings>,
     id: i64,
     chat: String,
@@ -931,6 +1359,7 @@ struct Call {
     socket: Mutex<Option<String>>,
     /// Names by UUID or number
     names: HashMap<String, String>,
+    speaker_ids: Mutex<HashMap<String, usize>>,
     /// Utterances waiting for speech recognition, with who and when
     stt: Mutex<Option<mpsc::Sender<Utterance>>>,
     /// How many are still being recognised, and when the last finished
@@ -947,12 +1376,37 @@ struct Call {
 }
 
 impl Call {
+    fn delegated(&self) -> Option<(&Planned, &Assignment)> {
+        let p = self.planned.as_ref()?;
+        Some((p, p.assignment.as_ref()?))
+    }
+
+    // The pinned card can disappear while a model or speech request is in
+    // flight. Never fall back to another persona or resume a revoked call.
+    fn persona_live(&self) -> bool {
+        if let Some((p, a)) = self.delegated() {
+            if !a.card_available(&self.settings, &p.report_to) {
+                p.revoked.store(true, Ordering::Release);
+            }
+        }
+        self.can_deliver()
+    }
+
+    fn trace(&self) -> bool {
+        self.delegated().is_none() && std::env::var("CALL_TRACE").is_ok()
+    }
+
     fn begin(settings: Arc<Settings>, id: i64, chat: &str, socket: &str, kind: Kind) -> Arc<Call> {
-        let mut names: HashMap<String, String> = signal::contact_names();
-        for (name, who) in people(chat) {
-            names.insert(who, name);
+        let guard = CallGuard::register(chat, kind.planned.as_ref());
+        let mut names = HashMap::new();
+        if !kind.delegated() {
+            names = signal::contact_names();
+            for (name, who) in people(chat) {
+                names.insert(who, name);
+            }
         }
         let call = Arc::new(Call {
+            guard,
             group: kind.group,
             planned: kind.planned,
             started: Instant::now(),
@@ -963,6 +1417,7 @@ impl Call {
             connected: AtomicBool::new(false),
             socket: Mutex::new(None),
             names,
+            speaker_ids: Mutex::default(),
             stt: Mutex::new(None),
             stt_waiting: AtomicUsize::new(0),
             last_heard: Mutex::new(None),
@@ -991,11 +1446,19 @@ impl Call {
         let (stt, heard) = mpsc::channel::<Utterance>();
         *call.stt.lock().unwrap_or_else(|e| e.into_inner()) = Some(stt);
         let c = call.clone();
-        thread::spawn(move || {
+        let recognition = thread::spawn(move || {
+            // Only this tunnel's recognition worker can supply report evidence.
+            // Drain queued audio on hangup so a last correction isn't lost.
+            let mut answer = c.delegated().map(|_| RecipientSpeech::default());
             let mut outage = false;
             for (pcm, who, at) in heard {
-                if c.stopped() {
+                if c.stopped() && answer.is_none() {
                     break;
+                }
+                if let Some((p, _)) = c.delegated() {
+                    if is_cancelled(p) || who.as_deref().is_some_and(|id| id != p.target.id()) {
+                        return None;
+                    }
                 }
                 let pcm_ms = pcm.len() * 1000 / SECOND;
                 let started = Instant::now();
@@ -1003,8 +1466,7 @@ impl Call {
                 if result.is_ok() {
                     outage = false;
                 }
-                c.stt_waiting.fetch_sub(1, Ordering::SeqCst);
-                if std::env::var("CALL_TRACE").is_ok() {
+                if c.trace() {
                     eprintln!(
                         "Call recognition timing: {:?}, audio_ms={}",
                         started.elapsed(),
@@ -1013,10 +1475,16 @@ impl Call {
                 }
                 match result {
                     Ok(text) if text.chars().filter(|c| c.is_alphanumeric()).count() >= 2 => {
+                        if let Some(speech) = &mut answer {
+                            speech.lines.push(crate::crypto::Private::new(&text));
+                        }
                         c.post(Input::Heard { text, who, at });
                     }
                     Ok(_) => {
-                        if std::env::var("CALL_TRACE").is_ok() {
+                        if let Some(speech) = &mut answer {
+                            speech.incomplete = true;
+                        }
+                        if c.trace() {
                             eprintln!("Call recognition: empty ({} ms)", pcm_ms);
                         }
                         // Real speech still opens a turn. Otherwise an interruption whose words
@@ -1030,36 +1498,39 @@ impl Call {
                         }
                     }
                     Err(e) => {
-                        eprintln!("Speech recognition failed: {}", e);
+                        if let Some(speech) = &mut answer {
+                            speech.incomplete = true;
+                        } else {
+                            eprintln!("Speech recognition failed: {}", e);
+                        }
                         if !outage {
                             c.note("[Speech recognition service unavailable. No transcript was received. This is a service failure, not evidence of poor audio.]".into(),!c.group);
                             outage = true;
                         }
                     }
                 }
+                // A settled turn must see either pending STT or its posted input.
+                c.stt_waiting.fetch_sub(1, Ordering::SeqCst);
             }
+            answer
         });
         *call.socket.lock().unwrap_or_else(|e| e.into_inner()) = Some(socket.to_string());
         let c = call.clone();
-        thread::spawn(move || c.converse());
+        thread::spawn(move || c.converse(recognition));
         let c = call.clone();
         thread::spawn(move || {
             while !c.stopped() {
                 thread::sleep(Duration::from_secs(1));
-                if std::env::var("CALL_TRACE").is_err() {
+                // Also cover already queued playback and a silent call.
+                if c.stopped() || !c.persona_live() {
+                    break;
+                }
+                if !c.trace() {
                     continue;
                 }
-                let who = c
-                    .last_speaker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_deref()
-                    .map(|w| c.name_of(w))
-                    .unwrap_or_else(|| "unknown".to_string());
                 eprintln!(
-                    "Call trace: hearing={} by={}, stt_queue={}, generating={}, tts={}, playing={}, queue_ms={}, interrupted={}",
+                    "Call trace: hearing={}, stt_queue={}, generating={}, tts={}, playing={}, queue_ms={}, interrupted={}",
                     c.hearing.load(Ordering::SeqCst),
-                    who,
                     c.stt_waiting.load(Ordering::SeqCst),
                     c.answering.load(Ordering::SeqCst),
                     c.tts.load(Ordering::SeqCst),
@@ -1073,12 +1544,24 @@ impl Call {
     }
 
     fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+        self.stopped.load(Ordering::SeqCst) || !self.guard.live()
+    }
+
+    // Requested work may finish after a normal hangup, but not after a
+    // withdrawal. The Signal check can block; check the lease again after it.
+    fn can_deliver(&self) -> bool {
+        let origin = self.guard.origin.as_deref().unwrap_or(&self.chat);
+        self.guard.live()
+            && !signal::pending_withdrawal(&[&self.chat, signal::recipient(&self.chat), origin])
+            && self.guard.live()
     }
 
     /// They picked up (or the group call is joined): the tunnel's audio and video sockets are
     /// only touched from now on.
     fn connect_media(self: &Arc<Self>) {
+        if self.stopped() || !self.persona_live() {
+            return;
+        }
         if self.connected.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1095,7 +1578,12 @@ impl Call {
         };
         let audio_path = socket.clone();
         let c = self.clone();
-        thread::spawn(move || c.run_audio(&audio_path));
+        // Once connected the producer owns the sender. stop() must not close
+        // recognition between a final socket read and the last STT enqueue.
+        let Some(stt) = self.stt.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        thread::spawn(move || c.run_audio(&audio_path, stt));
         let video_path = format!("{}.video", socket);
         let c = self.clone();
         thread::spawn(move || c.run_video(&video_path));
@@ -1107,16 +1595,11 @@ impl Call {
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.stt.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.wake.notify_all();
     }
 
     fn post(&self, input: Input) {
-        if std::env::var("CALL_TRACE").is_ok() {
-            match &input {
-                Input::Heard { text, .. } => eprintln!("Call heard: {}", text),
-                Input::Note { text, .. } => eprintln!("Call note: {}", text),
-            }
-        }
         if matches!(input, Input::Heard { .. }) {
             // Audio is presence too. Some group calls speak before (or without) a participant
             // update; never leave their recognised words queued behind wait_for_people().
@@ -1142,9 +1625,14 @@ impl Call {
 
     /// Audio both ways, one 10 ms window per tick: their speech is cut into utterances,
     /// Crawly's queued speech goes out at the pace the tunnel plays it.
-    fn run_audio(self: Arc<Self>, path: &str) {
+    fn run_audio(self: Arc<Self>, path: &str, stt: mpsc::Sender<Utterance>) {
         let Some(mut stream) = connect(path, &self) else {
-            eprintln!("Call audio socket unreachable");
+            if self.delegated().is_none() {
+                eprintln!("Call audio socket unreachable");
+            } else if !self.stopped() {
+                let _ = signal::hangup_call(self.id);
+                self.stop();
+            }
             return;
         };
         let _ = stream.set_nonblocking(true);
@@ -1155,39 +1643,44 @@ impl Call {
         let mut chunk = [0u8; 8192];
         let mut was_speaking = false;
         let mut trace_at = Instant::now();
-        while !self.stopped() {
+        let enqueue = |pcm| {
+            let who = self
+                .last_speaker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            self.stt_waiting.fetch_add(1, Ordering::SeqCst);
+            if stt.send((pcm, who, self.started.elapsed())).is_err() {
+                self.stt_waiting.fetch_sub(1, Ordering::SeqCst);
+            }
+        };
+        let mut write_failed = false;
+        loop {
+            let mut ended = self.stopped();
             loop {
                 match stream.read(&mut chunk) {
                     Ok(0) => {
-                        self.stop();
-                        return;
+                        ended = true;
+                        break;
                     }
-                    Ok(n) => inbuf.extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        inbuf.extend_from_slice(&chunk[..n]);
+                        if inbuf.len() >= SECOND {
+                            break;
+                        }
+                    }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => {
-                        self.stop();
-                        return;
+                        ended = true;
+                        break;
                     }
                 }
             }
             while inbuf.len() >= WINDOW {
                 let window: Vec<u8> = inbuf.drain(..WINDOW).collect();
                 match vad.push(&window) {
-                    Heard::Utterance(pcm) => {
-                        let who = self
-                            .last_speaker
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
-                        let at = self.started.elapsed();
-                        if let Some(stt) =
-                            self.stt.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-                        {
-                            self.stt_waiting.fetch_add(1, Ordering::SeqCst);
-                            let _ = stt.send((pcm, who, at));
-                        }
-                    }
+                    Heard::Utterance(pcm) => enqueue(pcm),
                     Heard::Talking(windows)
                         if windows >= if self.group { BARGE_IN_GROUP } else { BARGE_IN }
                             && self.speaker.busy() =>
@@ -1198,22 +1691,28 @@ impl Call {
                 }
                 self.hearing.store(vad.speaking(), Ordering::SeqCst);
             }
+            if ended || write_failed {
+                break;
+            }
+            if self.stopped() {
+                continue;
+            }
             // A few windows of lead when speech starts, so jitter doesn't cause gaps
             let speaking = self.speaker.busy();
             let windows = if speaking && !was_speaking { 3 } else { 1 };
-            if speaking && !was_speaking && std::env::var("CALL_TRACE").is_ok() {
+            if speaking && !was_speaking && self.trace() {
                 eprintln!("Call playback: first window");
             }
             was_speaking = speaking;
             for _ in 0..windows {
                 if let Some(w) = self.speaker.window() {
                     if write_all(&mut stream, &w).is_err() {
-                        self.stop();
-                        return;
+                        write_failed = true;
+                        break;
                     }
                 }
             }
-            if std::env::var("CALL_TRACE").is_ok() && trace_at.elapsed() >= Duration::from_secs(1) {
+            if self.trace() && trace_at.elapsed() >= Duration::from_secs(1) {
                 eprintln!(
                     "Call audio: level={:.0}, floor={:.0}, threshold={:.0}, active={}, quiet={}",
                     vad.level,
@@ -1232,6 +1731,14 @@ impl Call {
                 next = now;
             }
         }
+        if self.delegated().is_some() && vad.speaking() {
+            // Keep intelligible trailing words for the recipient's DM. An
+            // unfinished utterance cannot authorize a group disclosure.
+            if vad.windows.saturating_sub(vad.quiet) >= MIN_SPEECH {
+                enqueue(vad.speech);
+            }
+        }
+        self.stop();
     }
 
     /// Their camera: when the picture changes enough, the vision model describes it in the
@@ -1256,7 +1763,7 @@ impl Call {
                         break;
                     }
                     reference = None;
-                    if on[0] == 0 {
+                    if on[0] == 0 && self.delegated().is_none() {
                         self.note("[They turned their camera off.]".to_string(), false);
                     }
                 }
@@ -1272,6 +1779,9 @@ impl Call {
                     let mut json = vec![0u8; len];
                     if reader.read_exact(&mut json).is_err() {
                         break;
+                    }
+                    if self.delegated().is_some() {
+                        continue;
                     }
                     if let Ok(v) = serde_json::from_slice::<Value>(&json) {
                         self.participants(&v);
@@ -1291,6 +1801,9 @@ impl Call {
                     let mut rgba = vec![0u8; len];
                     if reader.read_exact(&mut rgba).is_err() {
                         break;
+                    }
+                    if self.delegated().is_some() {
+                        continue;
                     }
                     let thumb = thumbnail(w, h, &rgba);
                     let changed = reference
@@ -1372,10 +1885,14 @@ impl Call {
 
     /// Someone's name, from their UUID or number.
     fn name_of(&self, who: &str) -> String {
-        self.names
-            .get(who)
-            .cloned()
-            .unwrap_or_else(|| "Someone".to_string())
+        let name = crate::person_name(self.names.get(who).map(String::as_str));
+        if !self.group {
+            return name.to_owned();
+        }
+        let mut speakers = self.speaker_ids.lock().unwrap_or_else(|e| e.into_inner());
+        let next = speakers.len() + 1;
+        let id = speakers.entry(who.into()).or_insert(next);
+        format!("{name} (SpeakerRef{id})")
     }
 
     /// Who's in the group call, by name.
@@ -1444,12 +1961,12 @@ impl Call {
                     .unwrap_or_else(|e| e.into_inner())
                     .is_some()
                 {
-                    if !call.camera_overridden.load(Ordering::SeqCst) {
+                    if !call.camera_overridden.load(Ordering::SeqCst) && call.persona_live() {
                         if let Err(e) = call.show_frame(Some(&image)) {
-                            if std::env::var("CALL_TRACE").is_ok() {
+                            if call.trace() {
                                 eprintln!("Call default camera failed: {}", e);
                             }
-                        } else if std::env::var("CALL_TRACE").is_ok() {
+                        } else if call.trace() {
                             eprintln!(
                                 "Call default camera: {}",
                                 if has_persona { "persona" } else { "profile" }
@@ -1488,6 +2005,9 @@ impl Call {
     }
 
     fn log(&self, line: String) {
+        if self.delegated().is_some() {
+            return;
+        }
         self.transcript
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1496,6 +2016,9 @@ impl Call {
 
     /// The models for this call: `CALL_MODEL`, or the chat's own (its pick, or the default).
     fn chat_model(&self) -> String {
+        if let Some((_, a)) = self.delegated() {
+            return a.model.clone();
+        }
         let s = &self.settings;
         let chosen =
             store::EncryptedStore::open_migrating(&s.store_path, &s.state_key, &s.state_key)
@@ -1510,48 +2033,53 @@ impl Call {
     /// turn (with who said it and when, in group calls), a reply cut off is kept as far as it
     /// was heard, and a finished reply is only redone when what came in meanwhile changes
     /// it. So the model's context stays cached and answers come quickly.
-    fn converse(self: Arc<Self>) {
+    fn converse(self: Arc<Self>, recognition: thread::JoinHandle<Option<RecipientSpeech>>) {
         let s = self.settings.clone();
         let model = self.chat_model();
         let mut card_store =
             cards::CardStore::open_migrating(&s.cards_dir, &s.state_key, &s.state_key);
-        let delegated = self.planned.as_ref().filter(|p| p.report_to != self.chat);
-        let persona_number = if delegated.is_some() {
-            0
+        let delegated = self.delegated();
+        let (origin, card_id) = if let Some((p, a)) = delegated {
+            (p.report_to.as_str(), a.card_id.clone())
         } else {
-            card_store.persona(&self.chat)
+            self.guard
+                .history_until
+                .fetch_min(card_store.selected_deadline(&self.chat), Ordering::AcqRel);
+            (self.chat.as_str(), card_store.selected_id(&self.chat))
         };
-        let persona = if delegated.is_some() {
-            None
-        } else {
-            card_store.active(&self.chat)
-        };
-        let persona_image = if persona_number == 0 {
-            None
-        } else {
-            card_store.png(&self.chat, persona_number).ok().flatten()
-        };
-        self.start_default_camera(persona_number != 0, persona_image);
-        let persona_name = persona.as_ref().map(|c| c.display_name().to_string());
-        if std::env::var("CALL_TRACE").is_ok() {
-            eprintln!(
-                "Call persona: {}",
-                persona_name.as_deref().unwrap_or("none")
-            );
+        if !self.guard.live() {
+            let _ = signal::hangup_call(self.id);
+            self.stop();
+            return;
         }
+        let persona = card_id
+            .as_deref()
+            .and_then(|id| card_store.selected_card(origin, id));
+        if let Some((p, _)) = delegated {
+            if is_cancelled(p) || (card_id.is_some() && persona.is_none()) {
+                p.revoked.store(true, Ordering::Release);
+                let _ = signal::hangup_call(self.id);
+                self.stop();
+                return;
+            }
+        }
+        let persona_image = card_id
+            .as_deref()
+            .and_then(|id| card_store.selected_png(origin, id));
+        self.start_default_camera(card_id.is_some(), persona_image);
+        let persona_name = persona.as_ref().map(|c| c.display_name().to_string());
         let chosen =
             store::EncryptedStore::open_migrating(&s.store_path, &s.state_key, &s.state_key)
-                .get(&voice::key(
-                    &self.chat,
-                    persona.as_ref().map(|c| c.name.as_str()),
-                ))
+                .get(&voice::key(origin, card_id.as_deref()))
                 .map(str::to_string);
         // Picking a persona's voice asks the model once; the call never waits long for it
         let (tx, rx) = mpsc::channel();
-        let (chat, card, picker) = (self.chat.clone(), persona.clone(), model.clone());
+        let (card, picker) = (persona.clone(), model.clone());
+        let job = agent::Job::new(origin, self.guard.snapshot().until);
         thread::spawn(move || {
             let _ = tx.send(voice::choose(
-                &chat,
+                &job,
+                card_id.as_deref(),
                 chosen.as_deref(),
                 card.as_ref(),
                 &picker,
@@ -1560,7 +2088,7 @@ impl Call {
         *self.voice.lock().unwrap_or_else(|e| e.into_inner()) = rx
             .recv_timeout(Duration::from_secs(3))
             .unwrap_or_else(|_| voice::default_voice());
-        if std::env::var("CALL_TRACE").is_ok() {
+        if self.trace() {
             eprintln!(
                 "Call voice: {}",
                 self.voice.lock().unwrap_or_else(|e| e.into_inner()).name
@@ -1568,7 +2096,7 @@ impl Call {
         }
         let name = if self.group {
             "everyone".to_string()
-        } else if let Some(p) = delegated {
+        } else if let Some((p, _)) = delegated {
             p.target.name().to_owned()
         } else {
             history(&self.chat).0
@@ -1596,6 +2124,9 @@ impl Call {
                 respond = false;
                 // Let a pause's next utterance arrive: "yes—no, actually…" is one turn, not two.
                 self.settle_for_speech();
+                if self.stopped() {
+                    break;
+                }
                 while let Some(input) = self.pop_input() {
                     self.fold_input(
                         input,
@@ -1627,7 +2158,7 @@ impl Call {
                 let force = addressed;
                 self.answering.store(true, Ordering::SeqCst);
                 let answer_started = Instant::now();
-                if std::env::var("CALL_TRACE").is_ok() {
+                if self.trace() {
                     eprintln!("Call timing: answer started (addressed={})", force);
                 }
                 let mut result = self.answer(&model, persona.as_ref(), &name, &turns, force);
@@ -1655,9 +2186,6 @@ impl Call {
                             reply = "I missed that—say it again?".to_string();
                             streamed = None;
                         }
-                        if std::env::var("CALL_TRACE").is_ok() {
-                            eprintln!("Call reply: {}", reply);
-                        }
                         turns.push(crate::crypto::Private::new(&("assistant", &reply)));
                         let (spoken, links) = voice::speakable(&reply, persona.is_some());
                         if !spoken.is_empty() {
@@ -1667,8 +2195,11 @@ impl Call {
                                 spoken
                             ));
                         }
-                        if !links.is_empty() {
-                            let _ = signal::send_message(&self.chat, &links.join("\n"));
+                        if delegated.is_none() && !links.is_empty() && self.can_deliver() {
+                            let _ =
+                                signal::send_message_when(&self.chat, &links.join("\n"), || {
+                                    self.guard.live()
+                                });
                         }
                         // Their next words are a follow-up only after a real answer to them
                         if answering_words && !spoken.is_empty() {
@@ -1694,13 +2225,20 @@ impl Call {
                         }
                     }
                     Err(e) => {
-                        eprintln!("Call reply failed: {}", e);
+                        if !self.guard.live() || delegated.is_some_and(|(p, _)| is_cancelled(p)) {
+                            let _ = signal::hangup_call(self.id);
+                            self.stop();
+                            break;
+                        }
+                        if delegated.is_none() {
+                            eprintln!("Call reply failed: {}", e);
+                        }
                         turns.pop();
                         self.say("Sorry, I lost my train of thought. Say that again?");
                     }
                 }
                 self.answering.store(false, Ordering::SeqCst);
-                if std::env::var("CALL_TRACE").is_ok() {
+                if self.trace() {
                     eprintln!(
                         "Call timing: answer finished in {:?}",
                         answer_started.elapsed()
@@ -1734,7 +2272,15 @@ impl Call {
                 continue;
             }
         }
-        self.wrap_up();
+        if let Some((p, a)) = delegated {
+            let _ = self.show_frame(None);
+            if self.is_connected() && !is_cancelled(p) {
+                let speech = recognition.join().ok().flatten().unwrap_or_default();
+                self.report(p, a, persona.as_ref(), speech);
+            }
+        } else {
+            self.wrap_up();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1828,9 +2374,9 @@ impl Call {
                 p.asked_by,
                 p.purpose,
                 people,
-                if p.report_to != self.chat {
+                if p.assignment.is_some() {
                     format!(
-                        " Start by telling them the group where {} asked gets one report. Ask what to pass back.",
+                        " Start by telling them the group where {} asked can get one report. Ask what, if anything, they want passed back.",
                         p.asked_by
                     )
                 } else {
@@ -1878,53 +2424,65 @@ impl Call {
         if transcript.is_empty() || !self.is_connected() {
             return;
         }
-        if let Some(p) = self.planned.as_ref().filter(|p| p.report_to != self.chat) {
-            self.report(p, &transcript);
-        }
-        FINISHED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(crate::crypto::Private::new(&(&self.chat, transcript)));
+        self.remember(&transcript);
     }
 
-    /// A call someone asked for in another chat: a short report goes there.
-    fn report(&self, p: &Planned, transcript: &str) {
-        let ask = format!(
-            "You are {}. In a Signal chat, {} asked you to call {} for this: {}. Below is the \
-             call's transcript. Write one message to the requesting group, only what the person \
-             wants passed back about this request. Respect anything marked private. If unclear, \
-             report only whether they answered. Never include unrelated conversation or numbers.",
-            self.settings.bot_name,
-            p.asked_by,
-            p.target.name(),
-            p.purpose
-        );
-        let messages = [
-            ChatMessage::new("system", &ask),
-            ChatMessage::new("user", transcript),
-        ];
-        if p.report_to != self.chat && !is_cancelled(p) {
-            let text = agent::complete_plain(&self.chat_model(), &messages, None)
-                .ok()
-                .and_then(|s| crate::conversation::outgoing(&s))
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| {
-                    format!(
-                        "I reached {}, but couldn't prepare the report.",
-                        p.target.name()
-                    )
-                });
-            if !is_cancelled(p)
-                && p.assignment.as_ref().is_some_and(|(who, _, until)| {
-                    signal::membership(&p.report_to, who).is_some()
-                        && signal::membership(&p.report_to, p.target.id()).is_some()
-                        && *until > crate::retention::now()
-                })
-                && signal::send_message(&p.report_to, &text).is_ok()
-            {
-                agent::note_delivered(&p.report_to, &text);
-            }
+    fn remember(&self, transcript: &str) {
+        if self.guard.live() && !self.planned.as_ref().is_some_and(is_cancelled) {
+            FINISHED.lock().unwrap_or_else(|e| e.into_inner()).push((
+                self.guard.clone(),
+                crate::crypto::Private::new(&(&self.chat, transcript)),
+            ));
         }
+    }
+
+    fn report(
+        &self,
+        p: &Planned,
+        a: &Assignment,
+        persona: Option<&tavern::Card>,
+        speech: RecipientSpeech,
+    ) {
+        if !a.authorized(p) || !self.persona_live() {
+            return;
+        }
+        let answer = speech
+            .lines
+            .iter()
+            .map(|line| line.read::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // The recipient gets a user record only. Neither this record nor the
+        // ordinary DM conversation is a source for the group report.
+        self.remember(&format!(
+            "Assignment: {}\nTheir words: {}",
+            p.purpose, answer
+        ));
+        if !self.guard.live() {
+            return;
+        }
+        let text =
+            if speech.incomplete || self.hearing.load(Ordering::SeqCst) || answer.trim().is_empty()
+            {
+                None
+            } else {
+                crate::relay::report(
+                    &a.model,
+                    persona,
+                    &p.asked_by,
+                    p.target.name(),
+                    &p.purpose,
+                    &answer,
+                    Some(&|| a.authorized(p) && self.persona_live()),
+                )
+            };
+        a.send_report(
+            &self.settings,
+            p,
+            text.as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("The call connected."),
+        );
     }
 
     /// What was actually heard of the last reply when someone talked over it. The old assistant
@@ -1990,18 +2548,27 @@ impl Call {
     }
 
     fn say(&self, text: &str) {
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || self.stopped() || !self.persona_live() {
             return;
         }
         self.speaker.start();
         let voice = *self.voice.lock().unwrap_or_else(|e| e.into_inner());
         self.tts.store(true, Ordering::SeqCst);
-        let result = voice::speak(text, voice, |pcm| self.speaker.push(pcm) && !self.stopped());
+        let mut first = true;
+        let result = voice::speak(text, voice, |pcm| {
+            if first && !self.persona_live() {
+                return false;
+            }
+            first = false;
+            !self.stopped() && self.speaker.push(pcm)
+        });
         self.tts.store(false, Ordering::SeqCst);
         let made = match result {
             Ok(()) => !self.speaker.interrupted.load(Ordering::SeqCst),
             Err(e) => {
-                eprintln!("Speaking failed: {}", e);
+                if self.delegated().is_none() {
+                    eprintln!("Speaking failed: {}", e);
+                }
                 false
             }
         };
@@ -2020,77 +2587,100 @@ impl Call {
         force: bool,
     ) -> Result<(String, Option<bool>), String> {
         // A deletion or forget during a call must also invalidate its chat prefix.
-        let delegated = self
-            .planned
-            .as_ref()
-            .is_some_and(|p| p.report_to != self.chat);
-        let mut history = if self.group || delegated {
+        let delegated = self.delegated();
+        let mut history = if let Some((p, a)) = delegated {
+            if !a.authorized(p) || !a.card_available(&self.settings, &p.report_to) {
+                p.revoked.store(true, Ordering::Release);
+                return Err("Assignment expired".into());
+            }
             Vec::new()
         } else {
+            if !self.can_deliver() {
+                return Err("Call context expired".into());
+            }
             history(&self.chat).1
         };
+        let lease = self.guard.snapshot();
+        if !lease.live() {
+            return Err("Call context expired".into());
+        }
         history.extend(turns.iter().map(|row| {
             let (role, content) = row.read();
             ChatMessage {
                 role,
                 content,
                 node: None,
+                pins: vec![],
             }
         }));
         let me = self.settings.bot_name.clone();
-        let rules = if self.group {
+        let mut rules = if self.group {
             format!("{} {}", call_rules(), group_call_rules())
         } else {
             call_rules().to_string()
         };
-        let messages = match persona {
-            Some(card) => {
-                let notes = format!(
-                    "{} In this Signal chat you, {}, are the one people reach as {}: you \
+        rules.push_str(" SpeakerRef numbers distinguish speakers in this call only. Signal records, earlier voices and private source extracts are historical context. Never speak their labels. Keep the current speaker separate from people they discuss.");
+        let messages = if delegated.is_some() {
+            delegated_messages(persona, name, &me, history)
+        } else {
+            match persona {
+                Some(card) => {
+                    let notes = format!(
+                        "{} In this Signal chat you, {}, are the one people reach as {}: you \
                      have its tools (web search, images, songs and more) and use them yourself, \
                      staying in character.",
-                    rules,
-                    card.display_name(),
-                    me
-                );
-                let setting = tavern::Setting {
-                    user: name,
-                    group: self.group,
-                    notes: &notes,
-                };
-                card.build_messages(&setting, &history)
-            }
-            None => {
-                let mut m = vec![ChatMessage::new(
-                    "system",
-                    &format!("{}\n\n{}", self.settings.dm_prompt, rules),
-                )];
-                m.extend(history);
-                m
+                        rules,
+                        card.display_name(),
+                        me
+                    );
+                    let setting = tavern::Setting {
+                        user: name,
+                        group: self.group,
+                        notes: &notes,
+                    };
+                    card.build_messages(&setting, &history)
+                }
+                None => {
+                    let mut m = vec![ChatMessage::new(
+                        "system",
+                        &format!("{}\n\n{}", self.settings.dm_prompt, rules),
+                    )];
+                    m.extend(history);
+                    m
+                }
             }
         };
-        let context: String = messages
-            .iter()
-            .map(|m| m.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let call = self.clone();
-        let run = move |name: &str, args: &str| call.tool(name, args, &context);
-        let voicer = Voicer::new(self.clone(), persona.cloned(), force);
+        let voicer = Voicer::new(self.clone(), persona.cloned(), force, lease.clone());
         let on_text = |piece: &str| voicer.take(piece);
-        let hooks = agent::Hooks {
-            deadline: i64::MAX,
-            extra_tools: call_tools(),
-            tweak: &add_chat_note,
-            run: &run,
-            on_text: Some(&on_text),
-        };
-        let reply = if delegated {
+        let reply = if delegated.is_some() {
             agent::isolated_call(model, &messages, &on_text)
         } else {
+            let context: String = messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let call = self.clone();
+            let run = |name: &str, args: &str| {
+                if call.guard.live() {
+                    call.tool(name, args, &context)
+                } else {
+                    Some("Context expired".into())
+                }
+            };
+            let hooks = agent::Hooks {
+                deadline: lease.until,
+                extra_tools: call_tools(),
+                tweak: &add_chat_note,
+                run: &run,
+                on_text: Some(&on_text),
+            };
             agent::complete_with(model, &messages, None, &self.chat, &hooks)
         };
         let spoken = voicer.finish();
+        if !self.guard.live() {
+            return Err("Call context expired".into());
+        }
         let reply = reply?;
         let reply = match persona {
             Some(card) => card.clean_reply(&reply),
@@ -2124,10 +2714,16 @@ impl Call {
                     None => "There's no image in this chat yet: make one first.".to_string(),
                 }
             }),
-            "send_to_chat" => Some(match signal::send_message(&self.chat, &text("text")) {
-                Ok(()) => "Sent to their chat.".to_string(),
-                Err(e) => format!("Sending failed: {}", e),
-            }),
+            "send_to_chat" => Some(
+                match crate::conversation::outgoing(&text("text"))
+                    .ok_or_else(|| "Invalid chat reply format".to_owned())
+                    .and_then(|body| {
+                        signal::send_message_when(&self.chat, &body, || self.guard.live())
+                    }) {
+                    Ok(()) => "Sent to their chat.".to_string(),
+                    Err(e) => format!("Sending failed: {}", e),
+                },
+            ),
             "end_call" => {
                 self.hang_up.store(true, Ordering::SeqCst);
                 Some("The call ends after you say goodbye.".to_string())
@@ -2193,25 +2789,27 @@ impl Call {
         };
         let call = self.clone();
         let (name, raw, context) = (name.to_string(), raw.to_string(), context.to_string());
+        let lease = self.guard.snapshot();
+        let job = agent::Job::bound(&self.chat, lease.until, lease.revoked);
         thread::spawn(move || {
             let started = Instant::now();
             let note = args["chat_note"].as_str().unwrap_or("").trim().to_string();
             let input = match name.as_str() {
-                "generate_image" => call.make_image(&args, &note),
-                "generate_song" => {
-                    let input = call.make_song(&args, &note);
-                    call.song_running.store(false, Ordering::SeqCst);
-                    input
-                }
+                _ if !call.can_deliver() => None,
+                "generate_image" => call.make_image(&args, &note, &job),
+                "generate_song" => call.make_song(&args, &note, &job),
                 _ => {
-                    let result = agent::execute_detached(&name, &raw, &call.chat, &context);
-                    Input::Note {
+                    let result = agent::execute_detached(&name, &raw, &job, &context);
+                    Some(Input::Note {
                         text: format!("[Result of your {} call ({}): {}]", name, raw, result),
                         respond: true,
                         then_play: None,
-                    }
+                    })
                 }
             };
+            if name == "generate_song" {
+                call.song_running.store(false, Ordering::SeqCst);
+            }
             call.jobs.fetch_sub(1, Ordering::SeqCst);
             call.running_jobs
                 .lock()
@@ -2220,7 +2818,7 @@ impl Call {
             if std::env::var("CALL_TRACE").is_ok() {
                 eprintln!("Call tool: {} finished in {:?}", name, started.elapsed());
             }
-            if !call.stopped() {
+            if let Some(input) = input.filter(|_| !call.stopped()) {
                 call.post(input);
             }
         });
@@ -2231,12 +2829,18 @@ impl Call {
         )
     }
 
-    fn make_image(&self, args: &Value, note: &str) -> Input {
-        let text = match agent::create_image(&self.chat, args) {
+    fn make_image(&self, args: &Value, note: &str, job: &agent::Job) -> Option<Input> {
+        let text = match agent::create_image(job, args) {
             Ok((png, seen)) => {
-                let sent = agent::send_image(&self.chat, note, &png);
+                if !self.can_deliver() {
+                    return None;
+                }
+                let sent = agent::send_image(job, note, &png);
+                if !self.can_deliver() {
+                    return None;
+                }
                 let shown = self.show(Some(&png));
-                self.record_delivery(sent.is_ok(), "an image you made");
+                self.record_delivery(job, sent.is_ok(), "an image you made");
                 format!(
                     "[The image is ready. {} {} A careful look at it: {}]",
                     match shown {
@@ -2253,20 +2857,23 @@ impl Call {
             }
             Err(e) => format!("[Making the image failed: {}. Nothing was sent.]", e),
         };
-        Input::Note {
+        Some(Input::Note {
             text,
             respond: true,
             then_play: None,
-        }
+        })
     }
 
-    fn make_song(&self, args: &Value, note: &str) -> Input {
-        match agent::create_song(&self.chat, args, &self.chat_model()) {
+    fn make_song(&self, args: &Value, note: &str, job: &agent::Job) -> Option<Input> {
+        Some(match agent::create_song(job, args, &self.chat_model()) {
             Ok(song) => {
                 let pcm = audio::to_call_pcm(&song);
                 let title = args["title"].as_str().unwrap_or("");
-                let sent = agent::send_song(&self.chat, note, title, song).is_ok();
-                self.record_delivery(sent, "a song you made");
+                if !self.can_deliver() {
+                    return None;
+                }
+                let sent = agent::send_song(job, note, title, song).is_ok();
+                self.record_delivery(job, sent, "a song you made");
                 Input::Note {
                     text: format!(
                         "[The song is ready. {}{}]",
@@ -2290,12 +2897,12 @@ impl Call {
                 respond: true,
                 then_play: None,
             },
-        }
+        })
     }
 
     /// Something finished after the call ended goes into the chat's conversation instead.
-    fn record_delivery(&self, sent: bool, what: &str) {
-        if self.stopped() {
+    fn record_delivery(&self, job: &agent::Job, sent: bool, what: &str) {
+        if self.stopped() && self.can_deliver() {
             let note = if sent {
                 format!(
                     "(After the call, you sent {} (asked for in the call) to the chat.)",
@@ -2307,7 +2914,7 @@ impl Call {
                     what
                 )
             };
-            agent::note_delivered(&self.chat, &note);
+            agent::delivered(job, &note);
         }
     }
 }
@@ -2329,6 +2936,35 @@ fn group_call_rules() -> &'static str {
 }
 
 /// How to behave on the phone.
+fn delegated_messages(
+    card: Option<&tavern::Card>,
+    recipient: &str,
+    bot: &str,
+    mut turns: Vec<ChatMessage>,
+) -> Vec<ChatMessage> {
+    let notes =
+        "You are on a live one-to-one Signal call. Speak briefly and naturally in their language. \
+        Stay in character. Introduce the group request, explain that only what they want conveyed \
+        will go back to that group, and ask what to pass on. Respect privacy and corrections. \
+        You have no tools, chat history or access to other conversations. Do not invent context.";
+    if let Some(card) = card {
+        card.build_messages(
+            &tavern::Setting {
+                user: recipient,
+                group: false,
+                notes,
+            },
+            &turns,
+        )
+    } else {
+        turns.insert(
+            0,
+            ChatMessage::new("system", &format!("You are {bot}. {notes}")),
+        );
+        turns
+    }
+}
+
 fn call_rules() -> &'static str {
     "You are on a live Signal call with them right now. They hear you through text-to-speech \
      and you hear them through speech recognition, which can mishear, so read their words \
@@ -2385,7 +3021,9 @@ fn connect(path: &str, call: &Call) -> Option<UnixStream> {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    eprintln!("Call socket: {:?}", last);
+    if call.delegated().is_none() {
+        eprintln!("Call socket: {:?}", last);
+    }
     None
 }
 
@@ -2621,6 +3259,127 @@ fn camera_picture(image: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_history_cannot_revive_expired_or_withdrawn_call_work() {
+        let chat = "call-guard-history-test";
+        let expired = CallGuard::register(chat, None);
+        CallGuard::update(chat, Some(crate::retention::now()));
+        CallGuard::update(chat, Some(i64::MAX));
+        assert!(!expired.live());
+
+        let current = CallGuard::register(chat, None);
+        let worker = current.snapshot();
+        assert!(worker.live());
+        invalidate_request(chat, Some(123));
+        assert!(!worker.live());
+        assert!(!current.live());
+        assert!(CallGuard::register(chat, None).live());
+    }
+
+    #[test]
+    fn delegated_guard_ignores_dm_history_deadline_but_honors_source_withdrawal() {
+        let chat = "call-guard-recipient-test";
+        let group = "call-guard-origin-test";
+        let p = Planned {
+            until: i64::MAX,
+            revoked: Default::default(),
+            assignment: Some(Assignment {
+                requester: "requester".into(),
+                source: 123,
+                revision: Some(5),
+                until: i64::MAX,
+                card_id: None,
+                model: "group-model".into(),
+            }),
+            due: 0,
+            target: Target::Person {
+                id: chat.into(),
+                name: "Recipient".into(),
+            },
+            purpose: "test".into(),
+            asked_by: "Requester".into(),
+            report_to: group.into(),
+            tries: 0,
+        };
+        let guard = CallGuard::register(chat, Some(&p));
+        IN_FLIGHT.lock().unwrap().push((
+            group.into(),
+            Some(123),
+            chat.into(),
+            Arc::downgrade(&p.revoked),
+        ));
+        CallGuard::update(chat, Some(0));
+        invalidate_request(group, Some(456));
+        assert!(guard.live());
+        // The text loop now owns the working copy. Dropping every strong
+        // reference to the original call must not reopen that copy.
+        FINISHED
+            .lock()
+            .unwrap()
+            .push((guard.clone(), crate::crypto::Private::new(&(chat, "reply"))));
+        let mut archive = crate::graph::Archive::default();
+        assert_eq!(
+            take_finished(&mut archive).next(),
+            Some((chat.into(), "reply".into(), i64::MAX))
+        );
+        assert!(transcript_blocked(&[chat], Some(group)));
+        assert!(!transcript_blocked(&["unrelated"], Some(group)));
+        assert!(!transcript_blocked(&[chat], None));
+        let mut callback = p.clone();
+        callback.assignment = None;
+        callback.revoked = Arc::default();
+        callback.report_to = chat.into();
+        callback.due = u64::MAX;
+        plan(callback.clone());
+        let job = agent::Job::new(chat, i64::MAX);
+        assert!(job.live() && !is_cancelled(&callback));
+        invalidate_request(group, Some(123));
+        assert!(is_cancelled(&callback) && !job.live());
+        assert!(!planned().iter().any(|p| p.report_to == chat));
+        assert!(!guard.live());
+        drop(guard);
+        drop(p);
+        assert!(transcript_blocked(&[chat], None));
+        assert_eq!(archive.expire(crate::retention::now()), [chat]);
+        assert!(!transcript_blocked(&[chat], Some(group)));
+    }
+
+    #[test]
+    fn assignment_requires_continuous_membership_since_the_source() {
+        let mut a = Assignment {
+            requester: "requester".into(),
+            source: 123,
+            revision: Some(5),
+            until: i64::MAX,
+            card_id: None,
+            model: "group-model".into(),
+        };
+        assert!(a.within_membership(Some((5, 9))));
+        assert!(!a.within_membership(Some((6, 9))));
+        assert!(!a.within_membership(Some((1, 4))));
+        assert!(!a.within_membership(None));
+        a.revision = None;
+        assert!(!a.within_membership(Some((0, 9))));
+    }
+
+    #[test]
+    fn delegated_prompt_uses_card_macros_and_post_history_without_chat_context() {
+        let card = tavern::parse_card_json(
+            r#"{"spec":"chara_card_v2","data":{
+            "name":"Iris","description":"An archivist speaking to {{user}}",
+            "post_history_instructions":"Speak as {{char}}"
+        }}"#,
+        )
+        .unwrap();
+        let turns = vec![ChatMessage::new("user", "Pass on the time")];
+        let messages = delegated_messages(Some(&card), "Pat", "Bot", turns);
+        assert!(messages[0].content.contains("An archivist speaking to Pat"));
+        assert!(messages[0].content.contains("no tools"));
+        assert_eq!(messages[1].content, "Pass on the time");
+        assert_eq!(messages[2].content, "Speak as Iris");
+        assert_eq!(messages.len(), 3);
+    }
 
     #[test]
     fn test_background_job_identity_ignores_narration_not_the_work() {
@@ -2872,7 +3631,6 @@ mod end_to_end {
             song_api_url: String::new(),
             song_api_key: String::new(),
             song_models: Vec::new(),
-            attachments_dir: dir.to_string_lossy().into_owned(),
             session_key: "k".to_string(),
             admins: Vec::new(),
         });
@@ -3048,6 +3806,7 @@ mod end_to_end {
     #[ignore]
     fn planned_call_end_to_end() {
         plan(Planned {
+            until: i64::MAX,
             revoked: Default::default(),
             assignment: None,
             due: 0,
@@ -3170,7 +3929,6 @@ mod end_to_end {
             song_api_url: String::new(),
             song_api_key: String::new(),
             song_models: Vec::new(),
-            attachments_dir: dir.to_string_lossy().into_owned(),
             session_key: "k".to_string(),
             admins: Vec::new(),
         });

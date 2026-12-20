@@ -2,7 +2,10 @@
 
 use crate::rpc::{Endpoint, Event, Rpc};
 use serde_json::{json, Value};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
+};
 use std::time::Duration;
 
 /// A Signal group the account belongs to.
@@ -23,16 +26,33 @@ pub struct Quote {
     pub author: String,
 }
 
+/// What was present on the wire, before the host filled missing labels and
+/// appended media descriptions. Never keep a second copy of the message.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Original {
+    pub bytes: usize,
+    pub named: bool,
+    pub named_tags: Vec<bool>,
+}
+
 /// A message someone sent: text, files, or both.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Message {
     #[serde(default)]
     pub group_revision: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<Original>,
+    /// Local voice generation (not a card ID); zero is an isolated delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_generation: Option<usize>,
     /// Signal timer on this message. None for our own sends (inherit chat timer).
     pub ttl: Option<u64>,
     /// Phone number when Signal shares it, otherwise the sender's UUID.
     pub sender: String,
     pub sender_name: Option<String>,
+    /// Local metadata on delivered answers only, separate from the Signal profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<String>,
     pub text: String,
     pub timestamp: i64,
     pub group_id: Option<String>,
@@ -85,9 +105,9 @@ pub fn parse_reaction(env: &Value, own_ids: &[&str]) -> Option<Reaction> {
         return None;
     }
     let emoji = first_str(r, &["emoji"])?;
-    let sender = first_str(env, &["sourceNumber", "source", "sourceUuid"])?;
+    let (sender, aci, group) = source(env, dm)?;
     Some(Reaction {
-        chat: first_str(&dm["groupInfo"], &["groupId"]).unwrap_or(sender),
+        chat: group.unwrap_or_else(|| dm_chat(&sender, aci.as_deref())),
         target_timestamp: r["targetSentTimestamp"].as_i64()?,
         emoji,
         remove: r["isRemove"].as_bool().unwrap_or(false),
@@ -106,7 +126,7 @@ pub fn apply_reaction(msg: &mut Message, r: &Reaction) {
 }
 
 /// React to `target` in chat `to` with `emoji`.
-pub fn send_reaction(to: &str, emoji: &str, target: &Message) -> Result<(), String> {
+pub fn send_reaction(to: &str, emoji: &str, target: &Message, until: i64) -> Result<(), String> {
     let author = target
         .sender_uuid
         .clone()
@@ -119,7 +139,10 @@ pub fn send_reaction(to: &str, emoji: &str, target: &Message) -> Result<(), Stri
             "targetTimestamp": target.timestamp,
         }),
     );
-    call("sendReaction", params).map(|_| ())
+    disclose_when("sendReaction", params, &[to], Some(to), || {
+        crate::retention::now() < until
+    })
+    .map(|_| ())
 }
 
 /// A file received with a message.
@@ -148,16 +171,164 @@ pub enum Thread {
     Dm(String),
 }
 
+impl Message {
+    /// signal-cli's sourceName may be a private address-book entry, and
+    /// Mention.name is a legacy identifier. Use only ACI-bound profile data.
+    pub fn profile_labels(&mut self, names: &std::collections::HashMap<String, String>) {
+        self.sender_name = self
+            .sender_uuid
+            .as_ref()
+            .and_then(|id| names.get(id))
+            .cloned();
+        let mut named_tags = Vec::with_capacity(self.mentions.len());
+        for tag in &mut self.mentions {
+            let name = names.get(&tag.uuid);
+            named_tags.push(name.is_some());
+            tag.name = name.unwrap_or(&tag.uuid).clone();
+        }
+        self.original = Some(Original {
+            bytes: self.text.len(),
+            named: self.sender_name.is_some(),
+            named_tags,
+        });
+    }
+
+    /// Older archives cannot prove whether a label came from a profile.
+    /// Keep their account identity and speech, never reuse the local alias.
+    pub fn strip_legacy_labels(&mut self) {
+        if self.original.is_some()
+            || !(self.sender_uuid.as_deref().is_some_and(is_aci)
+                || is_phone(&self.sender)
+                || is_aci(&self.sender))
+        {
+            return;
+        }
+        if self.sender_uuid.as_deref() != Some(&crate::bot_identity().0) {
+            self.sender_name = None;
+        }
+        for tag in &mut self.mentions {
+            tag.name = "someone".into();
+        }
+        for (_, name, _) in &mut self.reactions {
+            *name = None;
+        }
+    }
+
+    /// Only labels and text observed on this event may travel into a
+    /// narrower membership window or a delegated assignment.
+    pub fn restrict_to_original(&mut self) -> Option<()> {
+        let original = self.original.as_ref()?;
+        self.text.get(..original.bytes)?;
+        self.text.truncate(original.bytes);
+        self.reactions.clear();
+        if !original.named {
+            self.sender_name = None;
+        }
+        for (i, t) in self.mentions.iter_mut().enumerate() {
+            if original.named_tags.get(i) != Some(&true) {
+                t.name = "someone".into();
+            }
+        }
+        Some(())
+    }
+}
+
+/// New DMs are keyed by Signal account. Reuse an old phone-keyed store
+/// only for the single ACI that authored its retained inbound messages.
+/// A different account acquiring that number cannot inherit the chat.
+#[derive(Default)]
+struct DmBindings {
+    chats: std::collections::HashMap<String, String>,
+    recipients: std::collections::HashMap<String, String>,
+}
+
+impl DmBindings {
+    fn from_history(archive: &crate::graph::Archive, bot: &str) -> Self {
+        let mut keys = Self::default();
+        for (chat, g) in &archive.chats {
+            if !is_phone(chat) {
+                continue;
+            }
+            // After a number change or hiding a number, the sender field can
+            // differ from the storage key. Check every non-bot record.
+            let mut authors = g
+                .nodes
+                .values()
+                .filter(|m| {
+                    bot.is_empty() || m.sender != bot || m.sender_uuid.as_deref() != Some(bot)
+                })
+                .map(|m| m.sender_uuid.as_deref().unwrap_or_default());
+            let Some(aci) = authors.next() else { continue };
+            if !is_aci(aci)
+                || aci == bot
+                || archive.chats.contains_key(aci)
+                || g.nodes.values().any(|m| m.group_id.is_some())
+                || !authors.all(|a| a == aci)
+            {
+                continue;
+            }
+            // Never choose between multiple historical stores for one ACI.
+            keys.chats
+                .entry(aci.to_owned())
+                .and_modify(String::clear)
+                .or_insert_with(|| chat.clone());
+        }
+        keys.chats.retain(|_, chat| !chat.is_empty());
+        keys.recipients = keys
+            .chats
+            .iter()
+            .map(|(id, chat)| (chat.clone(), id.clone()))
+            .collect();
+        keys
+    }
+
+    fn chat(&self, sender: &str, aci: Option<&str>) -> String {
+        let id = aci.filter(|id| is_aci(id)).unwrap_or(sender);
+        self.chats.get(id).cloned().unwrap_or_else(|| id.into())
+    }
+
+    fn recipient<'a>(&'a self, chat: &'a str) -> &'a str {
+        self.recipients.get(chat).map_or(chat, String::as_str)
+    }
+}
+
+static LEGACY_DMS: OnceLock<DmBindings> = OnceLock::new();
+
+pub fn bind_dm_history(archive: &crate::graph::Archive) {
+    let _ = LEGACY_DMS.set(DmBindings::from_history(archive, &crate::bot_identity().0));
+}
+
+pub fn dm_chat(sender: &str, aci: Option<&str>) -> String {
+    match LEGACY_DMS.get() {
+        Some(keys) => keys.chat(sender, aci),
+        None => aci.filter(|id| is_aci(id)).unwrap_or(sender).into(),
+    }
+}
+
+pub fn recipient(chat: &str) -> &str {
+    LEGACY_DMS.get().map_or(chat, |keys| keys.recipient(chat))
+}
+
+pub fn dm_owns(chat: &str, author: &str) -> bool {
+    // At startup a legacy store must first be read in order to assess
+    // whether *all* its retained inbound senders agree. Once bound, a
+    // phone key alone can never accept a new message.
+    if is_phone(chat) && LEGACY_DMS.get().is_none() {
+        return true;
+    }
+    let owner = recipient(chat);
+    is_aci(owner) && (author == owner || author == crate::bot_identity().0)
+}
+
+fn is_phone(id: &str) -> bool {
+    id.len() > 1 && id.starts_with('+') && id[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
 impl Thread {
     /// A chat id as the bot keys its state: a phone number or UUID is a DM, anything else
     /// a base64 group id.
     pub fn of(id: &str) -> Thread {
-        let phone =
-            id.len() > 1 && id.starts_with('+') && id[1..].chars().all(|c| c.is_ascii_digit());
-        let uuid = id.len() == 36
-            && id.matches('-').count() == 4
-            && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
-        if phone || uuid {
+        if is_phone(id) || is_aci(id) {
             Thread::Dm(id.to_string())
         } else {
             Thread::Group(id.to_string())
@@ -183,6 +354,31 @@ fn call(method: &str, params: Value) -> Result<Value, String> {
     rpc.call(method, params).map_err(|e| redact_ids(&e))
 }
 
+/// `live` may only inspect local state: the RPC mutex is already held.
+fn disclose(
+    method: &str,
+    params: Value,
+    chats: &[&str],
+    live: impl FnOnce() -> bool,
+) -> Result<Value, String> {
+    disclose_when(method, params, chats, None, live)
+}
+
+fn disclose_when(
+    method: &str,
+    params: Value,
+    chats: &[&str],
+    draft_to: Option<&str>,
+    live: impl FnOnce() -> bool,
+) -> Result<Value, String> {
+    let client = CLIENT.get().ok_or("not connected to signal-cli")?;
+    let mut rpc = client.lock().unwrap_or_else(|e| e.into_inner());
+    rpc.call_when(method, params, |rpc| {
+        !pending_locked(rpc, Some(chats), draft_to) && live()
+    })
+    .map_err(|e| redact_ids(&e))
+}
+
 /// signal-cli's errors can name recipients; they end up in logs, so numbers and UUIDs go.
 pub fn redact_ids(text: &str) -> String {
     static IDS: OnceLock<regex::Regex> = OnceLock::new();
@@ -199,14 +395,21 @@ pub fn redact_ids(text: &str) -> String {
 pub fn next_event() -> Result<Event, String> {
     let client = CLIENT.get().ok_or("not connected to signal-cli")?;
     let mut rpc = client.lock().unwrap_or_else(|e| e.into_inner());
-    rpc.next_event()
+    // The speech worker fences each new chunk against incoming withdrawals.
+    // Don't hold its shared RPC lock for an entire idle tick during a call.
+    let event = if crate::call::active() {
+        rpc.next_event_for(Duration::from_millis(30))?
+    } else {
+        rpc.next_event()?
+    };
+    Ok(track_withdrawal(event))
 }
 
 /// The next already-arrived notification, without waiting a full polling tick.
 pub fn next_event_now() -> Result<Event, String> {
     let client = CLIENT.get().ok_or("not connected to signal-cli")?;
     let mut rpc = client.lock().unwrap_or_else(|e| e.into_inner());
-    rpc.next_event_now()
+    Ok(track_withdrawal(rpc.next_event_now()?))
 }
 
 /// The first of `keys` holding a non-empty string.
@@ -233,6 +436,50 @@ pub fn envelope(notification: &Value) -> Option<&Value> {
     (!env.is_null()).then_some(env)
 }
 
+fn source(env: &Value, dm: &Value) -> Option<(String, Option<String>, Option<String>)> {
+    let sender = first_str(env, &["sourceNumber", "source", "sourceUuid"])?;
+    let aci = first_str(env, &["sourceUuid"]).or_else(|| is_aci(&sender).then(|| sender.clone()));
+    let group = first_str(&dm["groupInfo"], &["groupId"]);
+    // A number alone cannot establish ownership, even if its old store
+    // was too ambiguous to bind. Apply the same rule to reactions.
+    if let Some(id) = &group {
+        if matches!(Thread::of(id), Thread::Dm(_)) {
+            return None;
+        }
+    } else if !dm["groupInfo"].is_null() || !aci.as_deref().is_some_and(is_aci) {
+        return None;
+    }
+    Some((sender, aci, group))
+}
+
+/// Rendering pairs tags and placeholders by index. Reject the entire set
+/// if even one range is ambiguous, before trimming the original wire text.
+fn wire_mentions(dm: &Value) -> Option<Vec<Mention>> {
+    let mut tags = dm["mentions"].as_array()?.iter().collect::<Vec<_>>();
+    tags.sort_unstable_by_key(|tag| tag["start"].as_u64());
+    let mut positions = dm["message"]
+        .as_str()?
+        .encode_utf16()
+        .enumerate()
+        .filter_map(|(i, c)| (c == 0xfffc).then_some(i as u64));
+    let mut mentions = Vec::with_capacity(tags.len());
+    for tag in tags {
+        if tag["length"].as_u64()? != 1 || tag["start"].as_u64()? != positions.next()? {
+            return None;
+        }
+        let uuid = match &tag["uuid"] {
+            Value::String(id) if is_aci(id) => id.to_ascii_lowercase(),
+            // Legacy number-only tags may address the bot, but can never
+            // supply an ACI to a relay via the number or name field.
+            Value::Null => tag["number"].as_str().filter(|n| is_phone(n))?.to_owned(),
+            _ => return None,
+        };
+        let name = first_str(tag, &["name", "number"]).unwrap_or_else(|| uuid.clone());
+        mentions.push(Mention { name, uuid });
+    }
+    positions.next().is_none().then_some(mentions)
+}
+
 /// A message somebody else sent, or None for receipts, typing, reactions,
 /// sync transcripts of our own sends, and messages with neither text nor files.
 ///
@@ -254,65 +501,59 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
         return None;
     }
     // With phone number privacy, sourceNumber is null and the UUID is all there is.
-    let sender = first_str(env, &["sourceNumber", "source", "sourceUuid"])?;
+    let (sender, sender_uuid, group_id) = source(env, dm)?;
     let is_own = |id: &str| {
         own_ids
             .iter()
             .any(|o| !o.is_empty() && o.eq_ignore_ascii_case(id))
     };
-    let sender_uuid = first_str(env, &["sourceUuid"]);
     if is_own(&sender) || sender_uuid.as_deref().is_some_and(is_own) {
         return None;
     }
     // Only the message's own mentions: a quoted message carries its own array,
     // and quoting someone who mentioned the bot is not addressing it.
-    let tagged = dm["mentions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mentions = wire_mentions(dm).unwrap_or_default();
     // A swipe-reply to one of the bot's messages speaks to it just like a tag does
-    let replies_to_bot = ["authorNumber", "authorUuid", "author"]
-        .iter()
-        .filter_map(|k| dm["quote"][*k].as_str())
-        .any(is_own);
+    let quote = parse_quote(&dm["quote"]);
+    // When Signal supplies an ACI it takes precedence over a stale number.
+    let replies_to_bot = quote.as_ref().is_some_and(|q| is_own(&q.author));
     let mentions_bot = replies_to_bot
-        || tagged.iter().any(|m| {
-            ["number", "uuid"]
-                .iter()
-                .filter_map(|k| m[*k].as_str())
-                .any(is_own)
-        });
-    let mut mentions: Vec<(i64, Mention)> = tagged
-        .iter()
-        .filter_map(|m| {
-            let uuid = first_str(m, &["uuid", "number"])?;
-            let name = first_str(m, &["name", "number"]).unwrap_or_else(|| uuid.clone());
-            Some((m["start"].as_i64().unwrap_or(0), Mention { name, uuid }))
-        })
-        .collect();
-    mentions.sort_by_key(|(start, _)| *start);
+        || mentions.iter().any(|m| is_own(&m.uuid))
+        || (!mentions.is_empty()
+            && !own_ids.iter().any(|id| is_aci(id))
+            && dm["mentions"].as_array().is_some_and(|tags| {
+                tags.iter()
+                    .any(|tag| tag["number"].as_str().is_some_and(is_own))
+            }));
     let voice_note = text.is_empty() && attachments.iter().any(|a| a.voice_note);
     Some(Message {
+        // Provenance is assigned only after verifying profile labels.
+        original: None,
+        voice_generation: None,
         ttl: dm["expiresInSeconds"].as_u64(),
         voice_note,
         sender,
         sender_name: first_str(env, &["sourceName"]),
+        character: None,
         text,
         timestamp: dm["timestamp"]
             .as_i64()
             .or_else(|| env["timestamp"].as_i64())
             .unwrap_or(0),
-        group_id: first_str(&dm["groupInfo"], &["groupId"]),
+        group_id,
         group_revision: dm["groupInfo"]["revision"]
             .as_u64()
             .and_then(|n| n.try_into().ok()),
         mentions_bot,
         // Match the same account key used by send_and_record_as.
-        quote: parse_quote(&dm["quote"]).map(|mut q| {
+        quote: quote.map(|mut q| {
             if replies_to_bot {
                 q.author = crate::bot_identity().0.clone();
             }
             q
         }),
         sender_uuid,
-        mentions: mentions.into_iter().map(|(_, m)| m).collect(),
+        mentions,
         attachments,
         reactions: Vec::new(),
         sticker,
@@ -320,18 +561,12 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
 }
 
 fn parse_quote(q: &Value) -> Option<Quote> {
-    let text = q["text"].as_str().unwrap_or_default().trim();
-    if text.is_empty()
-        && (q["id"].as_i64().is_none()
-            || first_str(q, &["authorUuid", "authorNumber", "author"]).is_none())
-    {
-        return None;
-    }
+    // Discard embedded bodies before the event enters even the sealed
+    // pending turn. Only a live, resolved original can supply quote text.
     Some(Quote {
-        id: q["id"].as_i64().unwrap_or(0),
-        text: text.to_string(),
-        author: first_str(q, &["authorUuid", "authorNumber", "author"])
-            .unwrap_or_else(|| "unknown".to_string()),
+        id: q["id"].as_i64().filter(|id| *id > 0)?,
+        text: String::new(),
+        author: first_str(q, &["authorUuid", "authorNumber", "author"])?,
     })
 }
 
@@ -405,7 +640,7 @@ pub fn parse_groups(result: &Value) -> Vec<Group> {
 fn target(to: &str, mut params: Value) -> Value {
     match Thread::of(to) {
         Thread::Group(id) => params["groupId"] = json!(id),
-        Thread::Dm(who) => params["recipient"] = json!([who]),
+        Thread::Dm(who) => params["recipient"] = json!([recipient(&who)]),
     }
     params
 }
@@ -413,16 +648,52 @@ fn target(to: &str, mut params: Value) -> Value {
 /// Signal's text styles for a message, with the markdown markers removed.
 /// The REST gateway's `text_mode: styled` used to do this; signal-cli takes
 /// explicit `start:length:STYLE` ranges in UTF-16 units instead.
-pub fn markdown_to_styles(input: &str) -> (String, Vec<String>) {
+fn styled_text(input: &str, people: &[(String, String)]) -> (String, Vec<String>, Vec<String>) {
     let mut out = String::with_capacity(input.len());
     let mut pos16 = 0usize;
     let mut styles = Vec::new();
     render(input, &mut out, &mut pos16, &mut styles);
+    // signal-cli transmits the supplied text verbatim. Signal clients
+    // address people with a single object replacement character, not the
+    // visible @name. Both styles and mention offsets count UTF-16 units.
+    let tags = find_mentions(&out, people);
+    let mut mentions = Vec::new();
+    if !tags.is_empty() {
+        let body: Vec<u16> = out.encode_utf16().collect();
+        let mut wire = Vec::with_capacity(body.len());
+        let mut cursor = 0;
+        for (start, len, uuid) in &tags {
+            wire.extend_from_slice(&body[cursor..*start]);
+            mentions.push(format!("{}:1:{uuid}", wire.len()));
+            wire.push(0xfffc);
+            cursor = start + len;
+        }
+        wire.extend_from_slice(&body[cursor..]);
+        out = String::from_utf16(&wire).expect("tag boundaries are whole characters");
+        let offset = |pos: usize| {
+            pos - tags
+                .iter()
+                .map(|(start, len, _)| pos.saturating_sub(start + 1).min(len - 1))
+                .sum::<usize>()
+        };
+        for (start, len, _) in &mut styles {
+            let end = offset(*start + *len);
+            *start = offset(*start);
+            *len = end - *start;
+        }
+        styles.retain(|(_, len, _)| *len > 0);
+    }
     let styles = styles
         .into_iter()
         .map(|(start, len, style)| format!("{}:{}:{}", start, len, style))
         .collect();
-    (out, styles)
+    (out, styles, mentions)
+}
+
+#[cfg(test)]
+fn markdown_to_styles(input: &str) -> (String, Vec<String>) {
+    let (text, styles, _) = styled_text(input, &[]);
+    (text, styles)
 }
 
 /// Longest delimiters first, so `**` wins over `*`.
@@ -537,7 +808,9 @@ pub fn find_mentions(text: &str, people: &[(String, String)]) -> Vec<(usize, usi
     let mut pos = 0;
     while let Some(off) = text[pos..].find('@') {
         let at = pos + off;
-        let rest = &lower[at + 1..];
+        let Some(rest) = lower.get(at + 1..) else {
+            break;
+        };
         let hit = names.iter().find(|(n, _)| {
             rest.starts_with(n.as_str())
                 && !rest[n.len()..]
@@ -547,6 +820,14 @@ pub fn find_mentions(text: &str, people: &[(String, String)]) -> Vec<(usize, usi
         });
         if let Some((n, uuid)) = hit {
             let end = at + 1 + n.len();
+            if names.iter().any(|(name, who)| name == n && who != uuid)
+                || !text.is_char_boundary(end)
+            {
+                // A display name, including a first-name shortcut, isn't a
+                // unique address. Leave ambiguous @text as plain text.
+                pos = at + 1;
+                continue;
+            }
             result.push((
                 utf16_len(&text[..at]),
                 utf16_len(&text[at..end]),
@@ -563,15 +844,11 @@ pub fn find_mentions(text: &str, people: &[(String, String)]) -> Vec<(usize, usi
 /// The `send` parameters for a markdown message: text styles, and real tags for anyone in
 /// `people` (name, uuid) written as "@Name".
 pub fn send_params(to: &str, markdown: &str, people: &[(String, String)]) -> Value {
-    let (text, styles) = markdown_to_styles(markdown);
+    let (text, styles, mentions) = styled_text(markdown, people);
     let mut params = target(to, json!({ "message": text }));
     if !styles.is_empty() {
         params["textStyle"] = json!(styles);
     }
-    let mentions: Vec<String> = find_mentions(&text, people)
-        .into_iter()
-        .map(|(start, len, uuid)| format!("{}:{}:{}", start, len, uuid))
-        .collect();
     if !mentions.is_empty() {
         params["mention"] = json!(mentions);
     }
@@ -580,7 +857,18 @@ pub fn send_params(to: &str, markdown: &str, people: &[(String, String)]) -> Val
 
 /// Send text, with markdown rendered as Signal text styles.
 pub fn send_message(to: &str, markdown: &str) -> Result<(), String> {
-    send_message_tagging(to, markdown, &[])
+    send_message_when(to, markdown, || true)
+}
+
+/// Recheck a worker's lease after waiting for the Signal connection.
+pub fn send_message_when(
+    to: &str,
+    markdown: &str,
+    live: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    let params = send_params(to, markdown, &[]);
+    let text = params["message"].as_str().unwrap_or_default().to_owned();
+    send_and_record_as(to, params, None, text, vec![], None, live)
 }
 
 /// Send a message, turning "@Name" for anyone in `people` (name, uuid) into a real tag.
@@ -588,19 +876,33 @@ pub fn send_message_tagging(
     to: &str,
     markdown: &str,
     people: &[(String, String)],
+    until: i64,
 ) -> Result<(), String> {
-    send_and_record(to, send_params(to, markdown, people), None, people)
+    send_and_record(
+        to,
+        send_params(to, markdown, people),
+        None,
+        people,
+        until,
+        None,
+    )
 }
 
-/// Like `send_message_tagging`, as a swipe-reply to `reply_to`, so the chain shows in Signal
-/// and the bot can follow it later.
-pub fn send_reply_tagging(
+/// A prepared answer must yield to newer messages and typing, including
+/// those received while it was waiting for the Signal connection.
+pub fn send_draft(
     to: &str,
     markdown: &str,
     people: &[(String, String)],
-    reply_to: &Message,
+    reply_to: Option<&Message>,
+    until: i64,
 ) -> Result<(), String> {
     let mut params = send_params(to, markdown, people);
+    let quote = reply_to.map(|m| quote_params(&mut params, m));
+    send_and_record(to, params, quote, people, until, Some(to))
+}
+
+fn quote_params(params: &mut Value, reply_to: &Message) -> Quote {
     let author = reply_to
         .sender_uuid
         .clone()
@@ -609,23 +911,62 @@ pub fn send_reply_tagging(
     params["quoteTimestamp"] = json!(reply_to.timestamp);
     params["quoteAuthor"] = json!(author);
     params["quoteMessage"] = json!(quoted);
-    let quote = Quote {
+    Quote {
         id: reply_to.timestamp,
-        text: reply_to.text.clone(),
+        text: String::new(),
         author,
-    };
-    send_and_record(to, params, Some(quote), people)
+    }
+}
+
+/// A report is an isolated delivery, even if the group has since picked
+/// another character. Never attribute it to a concurrent ordinary turn.
+pub fn send_report(
+    group: &str,
+    text: &str,
+    source: &Message,
+    character: Option<&str>,
+    recipient: &str,
+    live: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    if source.group_id.as_deref() != Some(group) || !matches!(Thread::of(group), Thread::Group(_)) {
+        return Err("Invalid report destination".into());
+    }
+    let mut params = send_params(group, text, &[]);
+    let quote = quote_params(&mut params, source);
+    let body = params["message"].as_str().unwrap_or_default().to_owned();
+    let res = disclose(
+        "send",
+        params,
+        &[
+            group,
+            recipient,
+            source.sender_uuid.as_deref().unwrap_or_default(),
+        ],
+        live,
+    )?;
+    record_delivery(
+        group,
+        &res,
+        Some(quote),
+        body,
+        vec![],
+        Some(character),
+        Default::default(),
+    );
+    Ok(())
 }
 
 /// Messages the bot sent since the last `take_sent`, with their chat, for the reply-chain
 /// archive (memory only).
-static SENT: Mutex<Vec<crate::crypto::Private>> = Mutex::new(Vec::new());
+static SENT: Mutex<Vec<(Arc<AtomicBool>, crate::crypto::Private)>> = Mutex::new(Vec::new());
 
 fn send_and_record(
     to: &str,
     params: Value,
     quote: Option<Quote>,
     people: &[(String, String)],
+    until: i64,
+    draft_to: Option<&str>,
 ) -> Result<(), String> {
     let text = params["message"].as_str().unwrap_or("").to_string();
     let mentions = params["mention"]
@@ -641,7 +982,9 @@ fn send_and_record(
             })
         })
         .collect();
-    send_and_record_as(to, params, quote, text, mentions)
+    send_and_record_as(to, params, quote, text, mentions, draft_to, || {
+        crate::retention::now() < until
+    })
 }
 
 /// Like `send_and_record`, archiving `text` as what the message says.
@@ -651,19 +994,46 @@ fn send_and_record_as(
     quote: Option<Quote>,
     text: String,
     mentions: Vec<Mention>,
+    draft_to: Option<&str>,
+    live: impl FnOnce() -> bool,
 ) -> Result<(), String> {
-    let res = call("send", params)?;
+    // A worker can finish after the recipient has switched persona or
+    // revoked the delegated session. Keep the same dependency until the
+    // event loop takes the delivery; don't insert it into a fresh session.
+    let revoked = Arc::default();
+    if matches!(Thread::of(to), Thread::Dm(_)) {
+        crate::call::bind_transcript(to, &revoked);
+    }
+    let res = disclose_when("send", params, &[to, recipient(to)], draft_to, || {
+        !revoked.load(Ordering::Acquire) && live()
+    })?;
+    record_delivery(to, &res, quote, text, mentions, None, revoked);
+    Ok(())
+}
+
+fn record_delivery(
+    to: &str,
+    res: &Value,
+    quote: Option<Quote>,
+    text: String,
+    mentions: Vec<Mention>,
+    report: Option<Option<&str>>,
+    revoked: Arc<AtomicBool>,
+) {
     if let Some(timestamp) = res["timestamp"].as_i64().filter(|_| !text.is_empty()) {
         let (uuid, name) = crate::bot_identity();
-        SENT.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(crate::crypto::Private::new(&(
+        SENT.lock().unwrap_or_else(|e| e.into_inner()).push((
+            revoked,
+            crate::crypto::Private::new(&(
                 to.to_string(),
                 Message {
                     group_revision: None,
+                    original: None,
+                    voice_generation: report.map(|_| 0),
                     ttl: None,
                     sender: uuid.clone(),
                     sender_name: Some(name.clone()),
+                    character: report.flatten().map(str::to_owned),
                     text,
                     timestamp,
                     group_id: match Thread::of(to) {
@@ -679,25 +1049,30 @@ fn send_and_record_as(
                     voice_note: false,
                     sticker: None,
                 },
-            )));
+            )),
+        ));
     }
-    Ok(())
 }
 
 /// The bot's own messages sent since the last call, as (chat, message).
 pub fn take_sent() -> impl Iterator<Item = (String, Message)> {
     std::mem::take(&mut *SENT.lock().unwrap_or_else(|e| e.into_inner()))
         .into_iter()
-        .map(|m| m.read())
+        .filter(|(revoked, _)| !revoked.load(Ordering::Acquire))
+        .map(|(_, m)| m.read())
 }
 
 /// Send an image as an attachment, with a caption.
-pub fn send_image(to: &str, caption: &str, png: &[u8]) -> Result<(), String> {
-    send_images(to, caption, &[("image.png".to_string(), png.to_vec())])
+pub fn send_image(job: &crate::agent::Job, caption: &str, png: &[u8]) -> Result<(), String> {
+    send_images(job, caption, &[("image.png".to_string(), png.to_vec())])
 }
 
 /// Send several images in one message (shown as an album, in order), each as (file name, bytes).
-pub fn send_images(to: &str, caption: &str, images: &[(String, Vec<u8>)]) -> Result<(), String> {
+pub fn send_images(
+    job: &crate::agent::Job,
+    caption: &str,
+    images: &[(String, Vec<u8>)],
+) -> Result<(), String> {
     let files: Vec<(String, &str, Vec<u8>)> = images
         .iter()
         .map(|(name, data)| {
@@ -709,16 +1084,17 @@ pub fn send_images(to: &str, caption: &str, images: &[(String, Vec<u8>)]) -> Res
             (format!("{}.{}", stem, ext), mime, data.clone())
         })
         .collect();
-    send_files(to, caption, &files)
+    send_files(job, caption, &files)
 }
 
 /// Send files in one message, each as (file name, MIME type, bytes).
 pub fn send_files(
-    to: &str,
+    job: &crate::agent::Job,
     caption: &str,
     files: &[(String, &str, Vec<u8>)],
 ) -> Result<(), String> {
     use base64::prelude::*;
+    let to = job.chat();
     let attachments: Vec<String> = files
         .iter()
         .map(|(name, mime, data)| {
@@ -741,7 +1117,9 @@ pub fn send_files(
     } else {
         caption
     };
-    send_and_record_as(to, params, None, text.to_owned(), Vec::new())
+    send_and_record_as(to, params, None, text.to_owned(), Vec::new(), None, || {
+        job.live()
+    })
 }
 
 /// A voice message (AAC), as a swipe-reply to `reply_to` when given. `spoken` is what it
@@ -751,6 +1129,8 @@ pub fn send_voice_note(
     aac: &[u8],
     spoken: &str,
     reply_to: Option<&Message>,
+    until: i64,
+    draft: bool,
 ) -> Result<(), String> {
     use base64::prelude::*;
     let mut params = target(to, json!({}));
@@ -759,23 +1139,15 @@ pub fn send_voice_note(
         BASE64_STANDARD.encode(aac)
     )]);
     params["voiceNote"] = json!(true);
-    let quote = reply_to.map(|r| {
-        let author = r.sender_uuid.clone().unwrap_or_else(|| r.sender.clone());
-        params["quoteTimestamp"] = json!(r.timestamp);
-        params["quoteAuthor"] = json!(author);
-        params["quoteMessage"] = json!(r.text.chars().take(200).collect::<String>());
-        Quote {
-            id: r.timestamp,
-            text: r.text.clone(),
-            author,
-        }
-    });
+    let quote = reply_to.map(|r| quote_params(&mut params, r));
     send_and_record_as(
         to,
         params,
         quote,
         format!("[voice message] {}", spoken),
         Vec::new(),
+        draft.then_some(to),
+        || crate::retention::now() < until,
     )
 }
 
@@ -808,7 +1180,7 @@ pub fn download_attachment(id: &str, from: &str) -> Result<Vec<u8>, String> {
     let mut params = json!({ "id": id });
     match Thread::of(from) {
         Thread::Group(g) => params["groupId"] = json!(g),
-        Thread::Dm(who) => params["recipient"] = json!(who),
+        Thread::Dm(who) => params["recipient"] = json!(recipient(&who)),
     }
     let res = call("getAttachment", params)?;
     let data = res["data"]
@@ -958,12 +1330,22 @@ fn base64_data(res: &Value) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("data: {}", e))
 }
 
-/// Set the account's profile picture from an image file signal-cli can read.
-pub fn set_avatar(path: &str) -> Result<(), String> {
-    call("updateProfile", json!({ "avatar": path })).map(|_| ())
+/// Publish only while both the request and its source image are live.
+pub fn set_avatar(
+    job: &crate::agent::Job,
+    source: &crate::agent::Job,
+    data: &str,
+) -> Result<(), String> {
+    disclose(
+        "updateProfile",
+        json!({ "avatar": data }),
+        &[job.chat()],
+        || job.chat() == source.chat() && job.live() && source.live(),
+    )
+    .map(|_| ())
 }
 
-/// Everyone signal-cli knows, by UUID and number: their profile or contact name.
+/// Only Signal profile names, never local address-book aliases.
 pub fn contact_names() -> std::collections::HashMap<String, String> {
     let mut names = std::collections::HashMap::new();
     let Ok(Value::Array(all)) = call("listContacts", json!({ "allRecipients": true })) else {
@@ -975,17 +1357,12 @@ pub fn contact_names() -> std::collections::HashMap<String, String> {
             c["profile"]["familyName"].as_str().unwrap_or(""),
         ]
         .join(" ");
-        let name = [c["name"].as_str().unwrap_or(""), profile.trim()]
-            .into_iter()
-            .map(str::trim)
-            .find(|n| !n.is_empty())
-            .map(str::to_string);
-        let Some(name) = name else { continue };
-        for id in [c["uuid"].as_str(), c["number"].as_str()]
-            .into_iter()
-            .flatten()
-        {
-            names.insert(id.to_string(), name.clone());
+        let name = profile.trim();
+        if name.is_empty() || crate::is_identifier(name) {
+            continue;
+        }
+        if let Some(id) = c["uuid"].as_str().filter(|id| is_aci(id)) {
+            names.insert(id.to_string(), name.to_owned());
         }
     }
     names
@@ -996,15 +1373,23 @@ pub fn list_groups() -> Result<Vec<Group>, String> {
 }
 
 /// One-off deliveries don't become ordinary assistant history in either chat.
-pub fn isolated_dm(uuid: &str, body: &str) -> Option<i64> {
+pub fn isolated_dm(uuid: &str, body: &str, group: Option<&str>, until: i64) -> Option<i64> {
     if !is_aci(uuid) {
         return None;
     }
-    call("send", json!({"recipient":[uuid],"message":body})).ok()?["timestamp"].as_i64()
+    disclose(
+        "send",
+        json!({"recipient":[uuid],"message":body}),
+        &[uuid, group.unwrap_or(uuid)],
+        || crate::retention::now() < until,
+    )
+    .ok()?["timestamp"]
+        .as_i64()
 }
 
 pub fn is_aci(s: &str) -> bool {
     s.len() == 36
+        && s != "00000000-0000-0000-0000-000000000000"
         && s.bytes().enumerate().all(|(i, b)| {
             if matches!(i, 8 | 13 | 18 | 23) {
                 b == b'-'
@@ -1026,7 +1411,95 @@ pub fn membership(group: &str, requester: &str) -> Option<(u32, u32)> {
     let rev = |k: &str| u32::try_from(r[k].as_u64()?).ok();
     let start = rev("memberJoined")?.max(rev("botJoined")?);
     let end = rev("revision")?;
-    (start <= end).then_some((start, end))
+    (start <= end && !pending_withdrawal(&[group, requester])).then_some((start, end))
+}
+
+// The main loop may already have drained an event into a deferred batch.
+// Its revocation must still be visible to the call thread and other chats
+// until that batch has been applied. Store routing keys only.
+static WITHDRAWALS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn withdrawal(n: &Value) -> Option<String> {
+    let env = envelope(n)?;
+    if let Some((chat, change)) = crate::retention::change(env) {
+        return (!matches!(change, crate::retention::Change::Timer(_, _))).then_some(chat);
+    }
+    let m = parse_envelope(env, &[&crate::bot_identity().0])?;
+    ((m.group_id.is_none() || m.mentions_bot)
+        && matches!(
+            crate::extract_command(&m.text, &m.quote),
+            crate::Command::Reset
+        ))
+    .then(|| crate::chat_of(&m))
+}
+
+fn track_withdrawal(event: Event) -> Event {
+    if let Event::Notification(n) = &event {
+        if let Some(chat) = withdrawal(n) {
+            crate::portrait::invalidate();
+            WITHDRAWALS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(chat);
+        }
+    }
+    event
+}
+
+pub fn applied_withdrawals() {
+    WITHDRAWALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// A deletion, edit or reset during inference wins over the result awaiting disclosure.
+pub fn pending_withdrawal(chats: &[&str]) -> bool {
+    pending(Some(chats))
+}
+
+pub fn any_pending_withdrawal() -> bool {
+    pending(None)
+}
+
+fn pending(scope: Option<&[&str]>) -> bool {
+    let Some(client) = CLIENT.get() else {
+        return !cfg!(test);
+    };
+    let mut rpc = client.lock().unwrap_or_else(|e| e.into_inner());
+    pending_locked(&mut rpc, scope, None)
+}
+
+fn interrupts_draft(n: &Value, chat: &str) -> bool {
+    let Some(env) = envelope(n) else {
+        return false;
+    };
+    let own = &crate::bot_identity().0;
+    let mut typing = crate::conversation::Typing::default();
+    let now = std::time::Instant::now();
+    typing.observe(env, &[own], now);
+    typing.blocked(chat, now)
+        || parse_envelope(env, &[own]).is_some_and(|m| crate::chat_of(&m) == chat)
+}
+
+fn pending_locked(rpc: &mut Rpc, scope: Option<&[&str]>, draft_to: Option<&str>) -> bool {
+    let affected = |chat: &str| {
+        scope.is_none_or(|chats| {
+            chats.contains(&chat)
+                || chats.contains(&recipient(chat))
+                || crate::call::transcript_blocked(chats, Some(chat))
+        })
+    };
+    scope.is_some_and(|chats| crate::call::transcript_blocked(chats, None))
+        || WITHDRAWALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|c| affected(c))
+        || rpc.queued(|n| {
+            withdrawal(n).as_deref().is_some_and(affected)
+                || draft_to.is_some_and(|chat| interrupts_draft(n, chat))
+        })
 }
 
 /// Starts delivery when the daemon runs with `--receive-mode=manual`. Messages
@@ -1061,10 +1534,181 @@ mod tests {
 
     const ME: &str = "+15550001111";
     const MY_UUID: &str = "00000000-0000-0000-0000-000000000099";
+    const ALICE: &str = "00000000-0000-0000-0000-00000000000a";
+    const BOB: &str = "00000000-0000-0000-0000-00000000000b";
     const OWN: [&str; 2] = [ME, MY_UUID];
 
     fn env(s: &str) -> Value {
         serde_json::from_str(s).unwrap()
+    }
+
+    fn history_row(
+        archive: &mut crate::graph::Archive,
+        chat: &str,
+        sender: &str,
+        aci: Option<&str>,
+        ts: i64,
+    ) {
+        archive.insert(
+            chat,
+            Message {
+                sender: sender.into(),
+                sender_uuid: aci.map(str::to_owned),
+                timestamp: ts,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn late_typing_or_correction_only_defers_its_own_draft() {
+        let event = |env: Value| json!({"method":"receive","params":{"result":{"envelope":env}}});
+        for action in ["STARTED", "STOPPED"] {
+            let n = event(
+                json!({"sourceUuid":ALICE,"typingMessage":{"groupId":"room","action":action}}),
+            );
+            assert!(interrupts_draft(&n, "room"));
+            assert!(!interrupts_draft(&n, ALICE));
+        }
+        let n = event(
+            json!({"sourceUuid":ALICE,"dataMessage":{"timestamp":123,"message":"Actually, Sunday."}}),
+        );
+        assert!(interrupts_draft(&n, ALICE));
+        assert!(!interrupts_draft(&n, BOB));
+        assert!(!interrupts_draft(&n, "room"));
+        assert!(!interrupts_draft(
+            &event(json!({"sourceUuid":ALICE,"receiptMessage":{}})),
+            ALICE
+        ));
+    }
+
+    #[test]
+    fn queued_dm_delivery_does_not_transfer_to_a_new_session() {
+        let chat = "00000000-0000-0000-0000-000000000936";
+        let mut session = crate::call::TranscriptScope::default();
+        session.remember(chat, "origin-936");
+        let revoked = Arc::default();
+        crate::call::bind_transcript(chat, &revoked);
+        record_delivery(
+            chat,
+            &json!({"timestamp":1}),
+            None,
+            "old transcript".into(),
+            vec![],
+            None,
+            revoked,
+        );
+        drop(session);
+        record_delivery(
+            chat,
+            &json!({"timestamp":2}),
+            None,
+            "new answer".into(),
+            vec![],
+            None,
+            Arc::default(),
+        );
+        let times: Vec<_> = take_sent()
+            .filter(|(to, _)| to == chat)
+            .map(|(_, m)| m.timestamp)
+            .collect();
+        assert_eq!(times, [2]);
+    }
+
+    #[test]
+    fn local_names_and_number_matches_do_not_become_profile_evidence() {
+        let e = json!({"sourceUuid":ALICE,"sourceName":"private alias",
+            "dataMessage":{"groupInfo":{"groupId":"room"},"message":"\u{fffc} hi",
+                "mentions":[{"uuid":BOB,"start":0,"length":1,"name":"local label"}]}});
+        let mut m = parse_envelope(&e, &OWN).unwrap();
+        assert!(m.original.is_none());
+        m.profile_labels(&[(ALICE.into(), "Profile".into())].into());
+        assert_eq!(m.sender_name.as_deref(), Some("Profile"));
+        m.mentions[0].name = "earlier alias".into();
+        m.restrict_to_original().unwrap();
+        assert_eq!(crate::display_text(&m), "@someone hi");
+    }
+
+    #[test]
+    fn recycled_number_never_inherits_a_dm_or_redirects_a_reply() {
+        let mut archive = crate::graph::Archive::default();
+        history_row(&mut archive, "+123", "+123", Some(ALICE), 1);
+        history_row(&mut archive, "+123", MY_UUID, Some(MY_UUID), 2);
+        history_row(&mut archive, "+123", "+456", Some(ALICE), 3);
+        let keys = DmBindings::from_history(&archive, MY_UUID);
+        let old = keys.chat("+456", Some(ALICE));
+        assert_eq!(old, "+123");
+        assert_eq!(keys.chat(ALICE, None), old);
+        assert_eq!(keys.recipient(&old), ALICE);
+        let new = keys.chat("+123", Some(BOB));
+        assert_eq!(new, BOB);
+        assert_eq!(keys.recipient(&new), BOB);
+        for id in [Value::Null, json!("invalid"), json!(BOB)] {
+            let e = json!({"sourceNumber":"+123","sourceUuid":id,"dataMessage":{
+                "message":"hi","reaction":{"emoji":"x","targetSentTimestamp":1}}});
+            let expected = (id == BOB).then(|| BOB.to_owned());
+            assert_eq!(
+                parse_envelope(&e, &OWN).as_ref().map(crate::chat_of),
+                expected
+            );
+            assert_eq!(parse_reaction(&e, &OWN).map(|r| r.chat), expected);
+        }
+    }
+
+    #[test]
+    fn ambiguous_legacy_stores_are_not_bound() {
+        for (chat, sender, id) in [
+            ("+123", "+123", None),
+            ("+123", "+123", Some(BOB)),
+            ("+123", "+456", Some(BOB)),
+            ("+456", "+456", Some(ALICE)),
+            (ALICE, ALICE, Some(ALICE)),
+        ] {
+            let mut archive = crate::graph::Archive::default();
+            history_row(&mut archive, "+123", "+123", Some(ALICE), 1);
+            history_row(&mut archive, chat, sender, id, 2);
+            let keys = DmBindings::from_history(&archive, MY_UUID);
+            assert!(keys.chats.is_empty() && keys.recipients.is_empty());
+        }
+    }
+
+    #[test]
+    fn relay_requires_exact_wire_tags_in_utf16_before_trimming() {
+        let parse = |text: &str, tags: Value| {
+            parse_envelope(
+                &json!({"sourceUuid":BOB,"dataMessage":{
+                    "message":text,"groupInfo":{"groupId":"g"},"mentions":tags
+                }}),
+                &OWN,
+            )
+            .unwrap()
+        };
+        let text = " 😀\u{fffc} \u{fffc}";
+        let bot = json!({"uuid":MY_UUID,"start":3,"length":1});
+        let tag = json!({"uuid":ALICE,"name":"Alice","start":5,"length":1});
+        let m = parse(text, json!([tag, bot]));
+        assert!(m.mentions_bot);
+        assert_eq!(crate::relay::tagged(&m, MY_UUID).unwrap().uuid, ALICE);
+        for bad in [
+            json!([bot]),
+            json!([tag]),
+            json!([bot, bot]),
+            json!([bot, tag, tag]),
+            json!([bot,{"uuid":ALICE,"length":1}]),
+            json!([bot,{"uuid":ALICE,"start":5}]),
+            json!([bot,{"uuid":ALICE,"start":5,"length":2}]),
+            json!([bot,{"number":ALICE,"start":5,"length":1}]),
+            json!([bot,{"name":"Alice","start":5,"length":1}]),
+            json!([bot,{"uuid":ALICE,"start":-1,"length":1}]),
+            json!([bot,{"uuid":ALICE,"start":4,"length":1}]),
+            json!([bot,{"uuid":ALICE,"start":6,"length":1}]),
+        ] {
+            let m = parse(text, bad);
+            assert!(m.mentions.is_empty() && !m.mentions_bot);
+            assert!(crate::relay::tagged(&m, MY_UUID).is_none());
+        }
+        let shortcut = parse(" 😀\u{fffc} @Alice", json!([bot, tag]));
+        assert!(crate::relay::tagged(&shortcut, MY_UUID).is_none());
     }
 
     #[test]
@@ -1093,12 +1737,12 @@ mod tests {
     #[test]
     fn test_null_source_number_falls_back_to_uuid() {
         let m = parse_envelope(
-            &env(r#"{"source":"f33b-uuid","sourceNumber":null,"sourceUuid":"f33b-uuid",
-                "sourceName":"Jerry","timestamp":10,"dataMessage":{"timestamp":10,"message":"Boom"}}"#),
+            &json!({"source":ALICE,"sourceNumber":null,"sourceUuid":ALICE,
+                "sourceName":"Jerry","timestamp":10,"dataMessage":{"timestamp":10,"message":"Boom"}}),
             &OWN,
         )
         .expect("a null sourceNumber must not drop the message");
-        assert_eq!(m.sender, "f33b-uuid");
+        assert_eq!(m.sender, ALICE);
         assert!(m.group_id.is_none());
     }
 
@@ -1170,11 +1814,11 @@ mod tests {
         let e = r#"{"sourceNumber":"+1987","dataMessage":{"timestamp":13,"message":"￼ is this true?",
             "groupInfo":{"groupId":"g"},
             "quote":{"id":1,"authorNumber":null,"authorUuid":"u-9","text":"the moon is cheese","mentions":[]},
-            "mentions":[{"number":"+15550001111"}]}}"#;
+            "mentions":[{"number":"+15550001111","start":0,"length":1}]}}"#;
         let m = parse_envelope(&env(e), &OWN).unwrap();
         assert!(m.mentions_bot);
         let q = m.quote.unwrap();
-        assert_eq!(q.text, "the moon is cheese");
+        assert!(q.text.is_empty());
         assert_eq!(
             q.author, "u-9",
             "a null authorNumber falls through to the uuid"
@@ -1222,6 +1866,11 @@ mod tests {
                      "text":"Oh good, the man who..."}}}"#;
         let m = parse_envelope(&env(e), &OWN).unwrap();
         assert!(m.mentions_bot, "a reply to the bot needs no tag");
+        let mut conflicting = env(e);
+        conflicting["dataMessage"]["quote"]["authorUuid"] = json!(ALICE);
+        let m = parse_envelope(&conflicting, &OWN).unwrap();
+        assert!(!m.mentions_bot);
+        assert_eq!(m.quote.unwrap().author, ALICE);
         let e = r#"{"sourceNumber":"+1987","dataMessage":{"message":"lol","groupInfo":{"groupId":"g"},
             "quote":{"id":3,"authorNumber":"+1666","text":"someone else"}}}"#;
         assert!(!parse_envelope(&env(e), &OWN).unwrap().mentions_bot);
@@ -1229,8 +1878,7 @@ mod tests {
 
     #[test]
     fn test_empty_quote_ignored() {
-        let e =
-            r#"{"sourceNumber":"+1987","dataMessage":{"message":"re","quote":{"id":1,"text":""}}}"#;
+        let e = r#"{"sourceUuid":"00000000-0000-0000-0000-00000000000a","dataMessage":{"message":"re","quote":{"id":1,"text":""}}}"#;
         assert!(parse_envelope(&env(e), &OWN).unwrap().quote.is_none());
     }
 
@@ -1280,7 +1928,7 @@ mod tests {
     #[test]
     fn test_attachment_only_message() {
         let m = parse_envelope(
-            &env(r#"{"source":"+1","sourceUuid":"su","timestamp":5,"dataMessage":{"message":null,
+            &env(r#"{"source":"+1","sourceUuid":"00000000-0000-0000-0000-00000000000a","timestamp":5,"dataMessage":{"message":null,
                 "attachments":[{"contentType":"image/png","filename":"iris.png","id":"Ab12_x.png","size":2048},
                                {"contentType":"image/png","id":"../state.enc","size":1}]}}"#),
             &OWN,
@@ -1303,12 +1951,12 @@ mod tests {
     #[test]
     fn test_sticker_message() {
         let m = parse_envelope(
-            &env(r#"{"source":"+1","timestamp":5,"dataMessage":{"sticker":{"packId":"0a1B","stickerId":3}}}"#),
+            &env(r#"{"sourceUuid":"00000000-0000-0000-0000-00000000000a","timestamp":5,"dataMessage":{"sticker":{"packId":"0a1B","stickerId":3}}}"#),
             &OWN,
         )
         .unwrap();
         assert_eq!(m.sticker, Some(("0a1B".to_string(), 3)));
-        let odd = r#"{"source":"+1","dataMessage":{"sticker":{"packId":"../x","stickerId":3}}}"#;
+        let odd = r#"{"sourceUuid":"00000000-0000-0000-0000-00000000000a","dataMessage":{"sticker":{"packId":"../x","stickerId":3}}}"#;
         assert!(parse_envelope(&env(odd), &OWN).is_none());
     }
 
@@ -1327,8 +1975,8 @@ mod tests {
             &env(
                 r#"{"source":"+1","sourceUuid":"su","sourceName":"Al","dataMessage":{
                 "message":"\uFFFC hi \uFFFC","groupInfo":{"groupId":"g"},
-                "mentions":[{"name":"Bo","uuid":"ub","start":5,"length":1},
-                            {"name":"+1555","number":"+1555","uuid":"uc","start":0,"length":1}]}}"#,
+                "mentions":[{"name":"Bo","uuid":"00000000-0000-0000-0000-00000000000b","start":5,"length":1},
+                            {"name":"+1555","number":"+1555","uuid":"00000000-0000-0000-0000-00000000000a","start":0,"length":1}]}}"#,
             ),
             &OWN,
         )
@@ -1355,6 +2003,20 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_profile_name_or_first_name_is_not_an_address() {
+        let members = [
+            ("Alex".into(), "a".into()),
+            ("Alex".into(), "b".into()),
+            ("Alex Taylor".into(), "c".into()),
+        ];
+        assert!(find_mentions("@Alex are you there?", &members).is_empty());
+        assert_eq!(
+            find_mentions("@Alex Taylor!", &members),
+            vec![(0, 12, "c".to_owned())]
+        );
+    }
+
+    #[test]
     fn test_find_mentions_ignores_unknown_and_partial() {
         assert!(find_mentions("@everyone @Carols mail@x", &people()).is_empty());
     }
@@ -1367,13 +2029,20 @@ mod tests {
             p,
             json!({
                 "groupId": "Z3JvdXA=",
-                "message": "Ahoj 😀 @Bob Smith",
+                "message": "Ahoj 😀 \u{fffc}",
                 "textStyle": ["0:4:BOLD"],
-                "mention": ["8:10:uuid-j"],
+                "mention": ["8:1:uuid-j"],
             })
         );
         let plain = send_params("+1555", "hi", &[]);
         assert_eq!(plain, json!({"recipient": ["+1555"], "message": "hi"}));
+        let p = send_params("Z3JvdXA=", "@Bob Smith /introduce", &people());
+        assert_eq!(p["message"], "\u{fffc} /introduce");
+        assert_eq!(p["mention"], json!(["0:1:uuid-j"]));
+        let p = send_params("Z3JvdXA=", "😀 **@Carol and @Bob** _here_", &people());
+        assert_eq!(p["message"], "😀 \u{fffc} and \u{fffc} here");
+        assert_eq!(p["mention"], json!(["3:1:uuid-c", "9:1:uuid-j"]));
+        assert_eq!(p["textStyle"], json!(["3:7:BOLD", "11:4:ITALIC"]));
     }
 
     // ── markdown → text styles ──

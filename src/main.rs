@@ -102,7 +102,6 @@ fn main() {
         song_api_url: config.song_api_url.clone(),
         song_api_key: config.song_api_key.clone(),
         song_models: config.song_models.clone(),
-        attachments_dir: config.attachments_dir.clone(),
         session_key: config.state_key.clone(),
         admins: config.admins.clone(),
     });
@@ -126,7 +125,6 @@ fn main() {
     // when the profile has none
     let name = signal::own_profile_name(&config.signal_phone).unwrap_or(config.bot_name.clone());
     config.set_bot_name(&name);
-    println!("Bot name: {}", config.bot_name);
 
     // The bot's UUID, for mention detection
     if config.bot_uuid.is_empty() {
@@ -170,7 +168,39 @@ fn main() {
         .parent()
         .map(|p| p.join("cards"))
         .unwrap_or_else(|| std::path::PathBuf::from("cards"));
+    let mut archive = if std::env::var("SIGNAL_HISTORY").as_deref() == Ok("true") {
+        assert!(
+            config.state_key != config.webui_api_key && config.state_key.len() >= 32,
+            "SIGNAL_HISTORY requires an independent BOT_STATE_KEY of at least 32 bytes"
+        );
+        Archive::open(retention::Vault::new(
+            std::path::Path::new(&store_path),
+            &config.state_key,
+            &bot_uuid,
+        ))
+    } else {
+        Archive::default()
+    };
+    signal::bind_dm_history(&archive);
+    let mut cards = cards::CardStore::open_migrating(
+        &cards_dir.to_string_lossy(),
+        &config.state_key,
+        &config.webui_api_key,
+    );
+    cards.restore_sources(&mut archive);
     if config.calls {
+        // Calls can arrive before the first text after a restart. Supply the
+        // same bounded, sealed prefix an ordinary chat would have restored.
+        for (chat, g) in &archive.chats {
+            if g.nodes.is_empty() || g.deadline() <= retention::now() {
+                continue;
+            }
+            let mut rows = Vec::new();
+            g.restore_recent(&mut rows, &[]);
+            if !rows.is_empty() {
+                call::note_history(chat, "", &rows, g.deadline());
+            }
+        }
         call::start(call::Settings {
             endpoint: config.signal_cli.clone(),
             dm_allow: config.dm_allow.clone(),
@@ -190,11 +220,6 @@ fn main() {
         // With calls on, the agent can place them too
         agent::refresh_in_background();
     }
-    let mut cards = cards::CardStore::open_migrating(
-        &cards_dir.to_string_lossy(),
-        &config.state_key,
-        &config.webui_api_key,
-    );
     if config.state_key == config.webui_api_key {
         eprintln!(
             "Warning: BOT_STATE_KEY is not set; settings and character cards are encrypted with the \
@@ -209,20 +234,6 @@ fn main() {
             println!("Stay mode restored");
         }
     }
-    // Message archive for following reply chains, per chat
-    let mut archive = if std::env::var("SIGNAL_HISTORY").as_deref() == Ok("true") {
-        assert!(
-            config.state_key != config.webui_api_key && config.state_key.len() >= 32,
-            "SIGNAL_HISTORY requires an independent BOT_STATE_KEY of at least 32 bytes"
-        );
-        Archive::open(retention::Vault::new(
-            std::path::Path::new(&store_path),
-            &config.state_key,
-            &bot_uuid,
-        ))
-    } else {
-        Archive::default()
-    };
     let mut next_scheduled = scheduler::next_run_timestamp(config.schedule);
     let mut groups = groups;
     archive.group_timers(&groups);
@@ -296,11 +307,16 @@ fn main() {
             println!("Received {} message(s)", messages.len());
         }
 
-        let mut invalidated = archive.expire(retention::now());
+        // A sync deletion may target a delivery still in the outgoing queue.
+        for (chat, sent) in signal::take_sent() {
+            archive.insert(&chat, sent);
+        }
+        let mut invalidated = Vec::new();
         for (chat, change) in changes.drain(..) {
             relays.invalidate(&chat, &change);
             // A deletion can be in the same receive batch as its target.
             if let retention::Change::Delete(q) | retention::Change::Edit(q, _) = &change {
+                agent::revoke_jobs(&chat);
                 messages.retain_mut(|(c, body)| {
                     if *c != chat {
                         return true;
@@ -313,6 +329,12 @@ fn main() {
                     }
                     if let retention::Change::Edit(_, text) = &change {
                         m.text.clone_from(text);
+                        m.mentions.clear();
+                        m.mentions_bot = m.quote.as_ref().is_some_and(|q| q.author == bot_uuid);
+                        if let Some(original) = &mut m.original {
+                            original.bytes = text.len();
+                            original.named_tags.clear();
+                        }
                         *body = crypto::Private::new(&m);
                         true
                     } else {
@@ -324,9 +346,27 @@ fn main() {
                 invalidated.push(chat);
             }
         }
+        // A group withdrawal can also revoke an isolated call's transcript
+        // in its destination DM. Sweep after applying the whole batch.
+        invalidated.extend(archive.expire(retention::now()));
+        invalidated.extend(std::mem::take(&mut archive.relinked));
+        invalidated.sort_unstable();
+        invalidated.dedup();
         for chat in invalidated {
+            if cards.revalidate(&chat, archive.chats.get(&chat)) {
+                archive.switch_voice(&chat);
+            }
             agent::clear_media(&chat);
             sessions.reset(&chat);
+            if let Some(known) = people.get_mut(&chat) {
+                known.clear();
+                for (&id, m) in &archive.chats[&chat].nodes {
+                    if archive.chats[&chat].visible(id) {
+                        learn_people(known, m, &bot_uuid);
+                    }
+                }
+                call::note_people(&chat, known);
+            }
             let graph = archive.graph(&chat);
             // A compacted summary or draft may refer to a now-deleted node.
             if let Some(sealed) = pending.remove(&chat) {
@@ -338,32 +378,35 @@ fn main() {
         }
 
         // Collect commands and store regular messages
-        let mut commands: Vec<(String, Command, String)> = Vec::new();
+        let mut commands: Vec<(String, Command, String, i64)> = Vec::new();
         let mut incoming: Vec<(String, crypto::Private)> = Vec::new();
 
         // A call's transcript joins the DM conversation, so the chat remembers it
-        for (chat, transcript) in call::take_finished() {
-            let chat = relay::dm_key(&archive, &chat);
+        for (chat, transcript, deadline) in call::take_finished(&mut archive) {
             let record = format!(
                 "[Transcript of the voice call you just had with them]\n{}",
                 transcript
             );
             let mut log = call::history(&chat).1;
             push_user_line(&mut log, &record);
-            call::note_history(&chat, "", &log, archive.graph(&chat).deadline());
+            call::note_history(&chat, "", &log, deadline);
         }
-        for (chat, note) in agent::take_delivered() {
+        for (chat, note, until) in agent::take_delivered() {
+            archive.graph(&chat).bound_session(until);
             let mut log = call::history(&chat).1;
             log.push(memory::ChatMessage::new("assistant", &note));
             call::note_history(&chat, "", &log, archive.graph(&chat).deadline());
         }
 
-        // The bot's own messages, so reply chains through its answers can be followed
-        for (chat, sent) in signal::take_sent() {
-            archive.insert(&chat, sent);
-        }
-        // Reactions become part of the reacted message, as the model sees it
-        for r in &reactions {
+        // Only profile data is portable between messages. The contact list's
+        // local aliases and phone-number matches aren't identity evidence.
+        let profiles = if messages.is_empty() && reactions.is_empty() {
+            HashMap::new()
+        } else {
+            signal::contact_names()
+        };
+        for r in &mut reactions {
+            r.by_name = profiles.get(&r.by).cloned();
             archive.react(r);
         }
 
@@ -386,6 +429,7 @@ fn main() {
             {
                 continue;
             }
+            msg.profile_labels(&profiles);
             // Signal often gives only a number for a name: use the name we know them by, or
             // an alias that still works as a tag
             if let Some(g) = msg.group_id.clone() {
@@ -407,7 +451,16 @@ fn main() {
                 }
                 incoming.retain(|(c, _)| c != &chat);
                 archive.forget(&chat);
+                if cards.revalidate(&chat, None) {
+                    archive.switch_voice(&chat);
+                }
+                commands.retain(|(c, _, _, _)| c != &chat);
                 relays.forget(&chat, msg.sender_uuid.as_deref());
+                if people.remove(&chat).is_some() {
+                    call::note_people(&chat, &[]);
+                }
+                pending.remove(&chat);
+                sessions.reset(&chat);
                 agent::clear_media(&chat);
                 store.remove(&chat);
             }
@@ -429,7 +482,14 @@ fn main() {
                 // Group message — require @mention for commands
                 if msg.mentions_bot {
                     acknowledge(&config, &msg);
-                    if relays.request(&msg, &bot_uuid, &config.dm_allow, &mut archive) {
+                    if relays.request(
+                        &msg,
+                        &bot_uuid,
+                        &config.dm_allow,
+                        &mut archive,
+                        &mut cards,
+                        &webui::chat_models(group_models.get(&group_id), &config.model),
+                    ) {
                         continue;
                     }
                     let cmd = extract_command(&msg.text, &msg.quote);
@@ -451,9 +511,12 @@ fn main() {
                         Command::Unknown => {
                             incoming.push(queue_message(msg));
                         }
-                        cmd => {
-                            commands.push((group_id, with_people(cmd, &msg, &bot_uuid), user_name))
-                        }
+                        cmd => commands.push((
+                            group_id,
+                            with_people(cmd, &msg, &bot_uuid),
+                            user_name,
+                            retention::deadline(&msg),
+                        )),
                     }
                     continue;
                 }
@@ -507,9 +570,9 @@ fn main() {
                 incoming.push(queue_message(msg));
             } else {
                 // Direct message — no @mention needed
-                let sender = msg.sender.clone();
+                let sender = chat_of(&msg);
                 acknowledge(&config, &msg);
-                agent::note_dm_sender(&sender, msg.sender_uuid.as_deref());
+                agent::note_dm_sender(&sender, &msg.sender, msg.sender_uuid.as_deref());
                 if relays.accept(&msg, &bot_uuid, &mut archive, Instant::now()) {
                     continue;
                 }
@@ -558,19 +621,32 @@ fn main() {
                     }
                     _ => {
                         // It's a command — route it, reply to sender
-                        commands.push((sender, with_people(cmd, &msg, &bot_uuid), user_name));
+                        commands.push((
+                            sender,
+                            with_people(cmd, &msg, &bot_uuid),
+                            user_name,
+                            retention::deadline(&msg),
+                        ));
                     }
                 }
             }
         }
 
-        relays.flush(&archive, &mut typing, Instant::now());
+        signal::applied_withdrawals();
+        refresh_relinked(&mut archive, &mut cards, &mut pending);
         for id in &received_files {
             signal::delete_attachment(&config.attachments_dir, id);
         }
 
         // Process commands (from both groups and DMs)
-        for (target_id, cmd, user_name) in &commands {
+        for (target_id, cmd, user_name, expires) in &commands {
+            if *expires <= retention::now() || signal::pending_withdrawal(&[target_id]) {
+                continue;
+            }
+            let deadline = archive
+                .chats
+                .get(target_id)
+                .map_or(*expires, |g| g.deadline().min(*expires));
             // Refresh groups if target looks like an unknown group ID
             if find_group(&groups, target_id).is_none()
                 && (target_id.contains('=') || target_id.starts_with("group."))
@@ -592,8 +668,11 @@ fn main() {
             );
             // With a persona picked, everything the model writes is in the character's voice
             let persona = cards.active(target_id);
-            let task_prompt = |base: &str| {
-                persona_task_prompt(persona.as_ref(), user_name, group.is_some(), base)
+            let task_prompt = |base| TaskPrompt {
+                card: persona.as_ref(),
+                user: user_name,
+                group: group.is_some(),
+                base,
             };
 
             match cmd {
@@ -713,7 +792,7 @@ fn main() {
                 }
                 Command::Voices => {
                     let prefix = if group.is_none() { "" } else { "@bot " };
-                    let key = voice::key(target_id, persona.as_ref().map(|c| c.name.as_str()));
+                    let key = voice::key(target_id, cards.selected_id(target_id).as_deref());
                     let current = match group_models.get(&key).and_then(voice::find) {
                         Some(v) => format!("*{}* (chosen)", v.name),
                         None if persona.is_some() => "picked to fit the persona".to_string(),
@@ -737,7 +816,7 @@ fn main() {
                     );
                 }
                 Command::Voice(name) => {
-                    let key = voice::key(target_id, persona.as_ref().map(|c| c.name.as_str()));
+                    let key = voice::key(target_id, cards.selected_id(target_id).as_deref());
                     if name == "auto" || name == "default" {
                         group_models.remove(&key);
                         let _ = signal::send_message(
@@ -753,8 +832,9 @@ fn main() {
                         group_models.set(&key, v.name);
                         let sample =
                             format!("Hi, I'm {}. This is how I'll sound from now on.", v.name);
-                        let sent = voice::voice_note(&sample, v)
-                            .and_then(|aac| signal::send_voice_note(send_id, &aac, &sample, None));
+                        let sent = voice::voice_note(&sample, v).and_then(|aac| {
+                            signal::send_voice_note(send_id, &aac, &sample, None, deadline, false)
+                        });
                         if let Err(e) = sent {
                             eprintln!("Voice sample failed: {}", e);
                             let _ = signal::send_message(
@@ -875,13 +955,13 @@ fn main() {
                         send_typing(&config, send_id);
                         println!("Summarization requested");
                         summarize_and_send(
-                            &config,
                             send_id,
                             context_name,
                             &ids,
                             model,
                             &task_prompt(&config.summary_prompt),
                             &archive,
+                            deadline,
                         );
                     } else {
                         let _ = signal::send_message(send_id, "No messages to summarize yet.");
@@ -897,6 +977,7 @@ fn main() {
                         query,
                         model,
                         &task_prompt(&config.search_prompt),
+                        deadline,
                     );
                 }
                 Command::Imagine(prompt) => {
@@ -911,17 +992,21 @@ fn main() {
                         // Off the event loop, so the bot keeps answering while it renders
                         let (cfg, to, prompt) =
                             (config.clone(), send_id.to_string(), prompt.clone());
+                        let job = agent::Job::new(&to, *expires);
                         thread::spawn(move || {
-                            handle_imagine(&cfg, &to, &prompt);
+                            handle_imagine(&cfg, &to, &prompt, &job);
                             IMAGE_BUSY.store(false, Ordering::SeqCst);
                         });
                     }
                 }
-                Command::FactCheck { claim, ref quote } => {
+                Command::FactCheck { ref quote } => {
                     let model = &webui::chat_models(group_models.get(target_id), &config.model);
                     send_typing(&config, send_id);
                     let chain = build_reply_chain(target_id, quote, &archive);
-                    let _ = claim;
+                    if chain.is_empty() {
+                        let _ = signal::send_message(send_id, "The original message is unavailable. Send the claim again to check it.");
+                        continue;
+                    }
                     println!(
                         "Fact-check requested ({} messages in the thread)",
                         chain.len()
@@ -932,6 +1017,7 @@ fn main() {
                         &chain,
                         model,
                         &task_prompt(&config.fact_check_prompt),
+                        deadline,
                     );
                 }
                 Command::FactCheckUsage => {
@@ -980,7 +1066,14 @@ fn main() {
                     }
                 }
                 Command::ListCharacters => {
-                    list_characters(&config, &mut cards, target_id, send_id, group.is_some());
+                    list_characters(
+                        &config,
+                        &mut cards,
+                        target_id,
+                        send_id,
+                        group.is_some(),
+                        deadline,
+                    );
                 }
                 Command::Persona(arg) => {
                     let prefix = command_prefix(&config, group.is_some());
@@ -1000,6 +1093,7 @@ fn main() {
                         {
                             Ok(n) => {
                                 // A new persona starts a fresh conversation
+                                archive.switch_voice(target_id);
                                 pending.remove(target_id);
                                 sessions.reset(target_id);
 
@@ -1017,8 +1111,11 @@ fn main() {
                                                     &config.model,
                                                 ),
                                             );
+                                            let job=agent::Job::new(&chat,deadline.min(cards.selected_deadline(&chat)));
+                                            let card_id=cards.selected_id(&chat);
                                             std::thread::spawn(move || {
-                                                voice::choose(&chat, None, Some(&picked), &model);
+                                                if !job.valid(){return;}
+                                                voice::choose(&job,card_id.as_deref(), None, Some(&picked), &model);
                                             });
                                             format!("Now speaking as *{}* (character {}).", card.name, n)
                                         }
@@ -1045,12 +1142,14 @@ fn main() {
                                 }
                             }) {
                                 Ok((n, card)) => {
+                                    agent::revoke_jobs(target_id);
                                     println!("Character removed");
                                     let mut reply = format!(
                                         "Removed *{}* and deleted its card. Characters after {} moved up one number.",
                                         card.name, n
                                     );
                                     if before == n {
+                                        archive.switch_voice(target_id);
                                         pending.remove(target_id);
                                         sessions.reset(target_id);
 
@@ -1073,14 +1172,20 @@ fn main() {
                     let model = webui::chat_models(group_models.get(target_id), &config.model);
                     let reply = make_persona(
                         &config, &mut cards, &archive, target_id, &model, subject, asker, &prefix,
+                        deadline,
                     );
                     let _ = signal::send_message(send_id, &reply);
                 }
                 Command::ExportCharacter(arg) => {
                     let prefix = command_prefix(&config, group.is_some());
-                    if let Err(e) =
-                        export_character(&mut cards, target_id, send_id, arg.as_deref(), &prefix)
-                    {
+                    if let Err(e) = export_character(
+                        &mut cards,
+                        target_id,
+                        send_id,
+                        arg.as_deref(),
+                        &prefix,
+                        deadline,
+                    ) {
                         let _ = signal::send_message(send_id, &e);
                     }
                 }
@@ -1093,6 +1198,8 @@ fn main() {
             }
         }
 
+        // Apply card removals before any report that uses the removed card.
+        relays.flush(&archive, &mut typing, Instant::now(), &mut cards);
         // Route in arrival order. Passive conversation can update an outstanding
         // answer without becoming the person it should be addressed to.
         for (chat, body) in incoming {
@@ -1101,6 +1208,7 @@ fn main() {
                 continue;
             }
             archive.insert(&chat, msg.clone());
+            refresh_relinked(&mut archive, &mut cards, &mut pending);
             let group = msg.group_id.is_some();
             let stay = sessions.is_stay_active(&chat);
             let persona = cards.persona(&chat) != 0;
@@ -1126,6 +1234,7 @@ fn main() {
                 memory::compact(
                     &mut log,
                     &webui::chat_models(group_models.get(&chat), &config.model),
+                    &chat,
                     graph,
                 );
                 call::note_history(&chat, "", &log, graph.deadline());
@@ -1134,6 +1243,7 @@ fn main() {
         for chat in pending.keys() {
             sessions.touch_stay(chat);
         }
+        archive.reflect();
         for id in sessions.expire_idle_stays() {
             group_models.remove(&stay_key(&id));
             let _ = signal::send_message(&id, "_Stay mode off (idle timeout)._");
@@ -1147,7 +1257,7 @@ fn main() {
             let mut active: Pending = sealed.read();
             let turn = &mut active;
             if turn.waiting_for_quiet(retention::now()) { return true; }
-            let deadline = archive.graph(chat).deadline();
+            let deadline = archive.graph(chat).deadline().min(cards.selected_deadline(chat));
             if deadline <= retention::now() { return true; }
             if turn.target().group_id.is_some() && turn.draft.is_none() {
                 turn.include_recent(chat, &archive);
@@ -1170,6 +1280,8 @@ fn main() {
                     && !changes.iter().any(|(c, _)| c == chat)
                     && !typing.blocked(chat, Instant::now())
                     && !deferred_messages.iter().any(|(c,_)| c == chat)
+                    && !signal::pending_withdrawal(&[chat])
+                    && deadline > retention::now()
             };
             // Hold one turn instead of dropping direct questions at the group
             // loop limit. Neither waiting nor an interrupted send spends a slot.
@@ -1191,7 +1303,8 @@ fn main() {
                 send_typing(&config, chat);
                 agent::set_requester(msg.sender_uuid.as_deref().unwrap_or(&msg.sender), user);
                 let graph = archive.graph(chat);
-                memory::compact(&mut log, &model, graph);
+                memory::compact(&mut log, &model, chat, graph);
+                if deadline<=retention::now() || signal::pending_withdrawal(&[chat]) {return true;}
                 let mut history = log.clone();
                 // The exact same immutable turns are committed after sending. Only
                 // the trailing focus, draft and relevant graph slice are transient.
@@ -1239,15 +1352,15 @@ fn main() {
                     clean_chat_reply(reply.as_deref().unwrap_or(text))
                 };
                 let used_tools=std::cell::Cell::new(false);
-                let answer = agent::with_assignment(msg,||pages.complete(&model, &messages, chat, &archive.chats[chat],&used_tools)).and_then(|text| {
+                let answer = agent::with_assignment(msg,cards.selected_id(chat),||pages.complete(&model, &messages, chat, &archive.chats[chat],&used_tools)).and_then(|text| {
                     if let Some(reply) = clean(&text) {
-                        if !used_tools.get() && deadline>retention::now() {
+                        if !used_tools.get() && deadline>retention::now() && !signal::pending_withdrawal(&[chat]) {
                             if let Some(new)=review_reply(&model,turn,&log,&reply,clean){return Ok(new)}
                         }
                         return Ok(reply);
                     }
                     // Retry without tools so completed actions cannot repeat.
-                    if deadline <= retention::now() { return Err("Chat context expired".into()); }
+                    if deadline <= retention::now() || signal::pending_withdrawal(&[chat]) { return Err("Chat context expired".into()); }
                     let mut retry = messages;
                     retry.push(memory::ChatMessage::new(
                         "user",
@@ -1268,12 +1381,12 @@ fn main() {
                 });
                 turn.dirty = false;
                 *sealed = crypto::Private::new(turn);
-                call::note_history(chat, sender_label(turn.target()), &log, deadline);
+                if !log.is_empty(){call::note_history(chat, sender_label(turn.target()), &log, deadline);}
             }
             if !ready() {
                 return true;
             }
-            let speech = speech_for(&config, &group_models, chat, persona.as_ref());
+            let speech = speech_for(&config, &group_models, chat, persona.as_ref(),cards.selected_id(chat),deadline);
             if !deliver(chat, turn, known, &speech, &mut ready) {
                 return true;
             }
@@ -1283,16 +1396,20 @@ fn main() {
             for m in &turn.messages {
                 archive.graph(chat).append(&mut log, m, false);
             }
-            for (dest, sent) in signal::take_sent() {
+            for (dest, mut sent) in signal::take_sent() {
+                if dest == *chat && sent.voice_generation!=Some(0) {
+                    sent.character = persona.as_ref().map(|card| card.display_name().to_owned());
+                }
                 archive.insert(&dest, sent.clone());
                 if dest == *chat {
-                    archive.graph(chat).append(&mut log, &sent, true);
+                    archive.graph(chat).append(&mut log, &sent, sent.voice_generation!=Some(0));
                 }
             }
             call::note_history(chat, sender_label(turn.target()), &log, archive.graph(chat).deadline());
             false
         });
 
+        refresh_relinked(&mut archive, &mut cards, &mut pending);
         if let Some(p) = &mut portrait {
             p.refresh(&archive, &config.state_key);
         }
@@ -1308,19 +1425,47 @@ fn main() {
                     let group_name = group.map(|g| g.name.as_str()).unwrap_or("unknown");
                     let model = &webui::chat_models(group_models.get(&internal_id), &config.model);
                     let persona = cards.active(&internal_id);
-                    let prompt = persona_task_prompt(
-                        persona.as_ref(),
-                        "everyone",
-                        true,
-                        &config.scheduled_summary_prompt,
-                    );
+                    let prompt = TaskPrompt {
+                        card: persona.as_ref(),
+                        user: "everyone",
+                        group: true,
+                        base: &config.scheduled_summary_prompt,
+                    };
                     summarize_and_send(
-                        &config, send_id, group_name, &ids, model, &prompt, &archive,
+                        send_id,
+                        group_name,
+                        &ids,
+                        model,
+                        &prompt,
+                        &archive,
+                        i64::MAX,
                     );
                 }
             }
             next_scheduled = scheduler::next_run_timestamp(config.schedule);
             println!("Next scheduled run at UNIX {}", next_scheduled);
+        }
+    }
+}
+
+/// A formerly missing (or newly ambiguous) quoted parent changes both
+/// the rendered branch and the support stamp of any card sampled from it.
+fn refresh_relinked(
+    archive: &mut Archive,
+    cards: &mut cards::CardStore,
+    pending: &mut HashMap<String, crypto::Private>,
+) {
+    for chat in std::mem::take(&mut archive.relinked) {
+        if cards.revalidate(&chat, archive.chats.get(&chat)) {
+            archive.switch_voice(&chat);
+        }
+        call::note_history(&chat, "", &[], 0);
+        agent::clear_media(&chat);
+        if let Some(sealed) = pending.remove(&chat) {
+            let mut turn: Pending = sealed.read();
+            if turn.refresh(archive.graph(&chat)) {
+                pending.insert(chat, crypto::Private::new(&turn));
+            }
         }
     }
 }
@@ -1340,7 +1485,10 @@ fn dm_allowed(config: &config::Config, msg: &signal::Message) -> bool {
 /// Read receipt, so the sender knows the bot picked their message up.
 fn acknowledge(config: &config::Config, msg: &signal::Message) {
     if config.read_receipts {
-        signal::read_receipt(&msg.sender, msg.timestamp);
+        signal::read_receipt(
+            msg.sender_uuid.as_deref().unwrap_or(&msg.sender),
+            msg.timestamp,
+        );
     }
 }
 
@@ -1434,55 +1582,36 @@ fn make_persona(
     subject: &(String, String),
     asker: &[String],
     prefix: &str,
+    deadline: i64,
 ) -> String {
     let (who, name) = subject;
     let asker: Vec<&str> = asker.iter().map(String::as_str).collect();
     if let Err(e) = mimic::allowed(config.mimic, &asker, who, &config.admins) {
         return e;
     }
-    let local = config.mimic == mimic::Mode::Everyone;
-    let aliases = if local {
-        vec![who.clone()]
-    } else {
-        archive.aliases(who)
-    };
-    let ids: Vec<&str> = aliases.iter().map(String::as_str).collect();
+    // Permission to create a card never widens the sources of that card.
+    let ids = [who.as_str()];
     let now = retention::now();
     let said = archive
         .chats
         .get(chat)
         .map(|g| g.spoken_by(&ids, now, mimic::MAX_MESSAGES))
         .unwrap_or_default();
-    let own = asker.iter().any(|a| ids.contains(a));
-    let asker_aci = asker.iter().copied().find(|a| signal::is_aci(a));
-    let elsewhere = if local {
-        Vec::new()
-    } else {
-        mimic::elsewhere(archive, chat, &ids, own, now, |group| {
-            asker_aci.and_then(|a| signal::membership(group, a))
-        })
-    };
-    let here = mimic::usable(&said);
-    let count = here
-        + elsewhere
-            .iter()
-            .filter(|m| !m.text.trim().is_empty())
-            .count();
+    let count = mimic::usable(&said);
     if count < mimic::MIN_MESSAGES {
         return format!(
-            "I've seen {} message(s) from {} {}; I need at least {} to tell how they write.",
+            "I've seen {} message(s) from {} in this chat; I need at least {} to tell how they write.",
             count,
             name,
-            if local {
-                "in this chat"
-            } else {
-                "in the chats you share"
-            },
             mimic::MIN_MESSAGES
         );
     }
+    let graph = &archive.chats[chat];
+    if deadline <= retention::now() || signal::pending_withdrawal(&[chat]) {
+        return "The conversation changed before I could make the card.".into();
+    }
     println!("Making a persona from {} messages", count);
-    let messages = mimic::prompt(name, &mimic::excerpt(name, &said, &elsewhere));
+    let messages = mimic::prompt(name, &mimic::excerpt(name, &said));
     let card = webui::complete(
         &config.webui_host,
         config.webui_port,
@@ -1499,22 +1628,15 @@ fn make_persona(
             return "I couldn't put the persona together just now. Try again in a bit.".to_string();
         }
     };
+    if signal::pending_withdrawal(&[chat]) || deadline <= retention::now() {
+        return "The request expired.".into();
+    }
     let json = serde_json::to_vec_pretty(&card).unwrap_or_default();
-    match cards.add(chat, &json) {
+    match cards.add_mimic(chat, &json, graph, &said) {
         Ok(added) => format!(
-            "Made *{}* from {} of their messages here{}: character {}. \
+            "Made *{}* from {} of their messages here: character {}. \
              *{}persona {}* and I talk like them; *{}export character {}* gives you the card.",
-            name,
-            here,
-            match count - here {
-                0 => String::new(),
-                n => format!(" and {} from other chats you share (for style only)", n),
-            },
-            added.number,
-            prefix,
-            added.number,
-            prefix,
-            added.number
+            name, count, added.number, prefix, added.number, prefix, added.number
         ),
         Err(e) => e,
     }
@@ -1527,6 +1649,7 @@ fn export_character(
     send_id: &str,
     arg: Option<&str>,
     prefix: &str,
+    deadline: i64,
 ) -> Result<(), String> {
     let arg = arg.ok_or_else(|| format!("Which one? *{}export character <number>*", prefix))?;
     let n = resolve_card(cards, chat, arg)?;
@@ -1544,9 +1667,12 @@ fn export_character(
         (mimic::card_png(&value), bytes)
     };
     let stem = mimic::file_stem(&card.name);
+    if signal::pending_withdrawal(&[chat]) || cards.card(chat, n).is_err() {
+        return Err("The character is no longer available.".into());
+    }
     println!("Character exported");
     signal::send_files(
-        send_id,
+        &agent::Job::new(send_id, deadline),
         &format!("*{}*: import the PNG or the JSON.", card.name),
         &[
             (format!("{}.png", stem), "image/png", png),
@@ -1585,11 +1711,19 @@ fn with_people(cmd: Command, msg: &signal::Message, bot_uuid: &str) -> Command {
 /// Message text with Signal's mention placeholders (U+FFFC) replaced by "@Name". A tag of the
 /// bot reads as its name and a tag without a real name as "@someone", so numbers never leak.
 fn display_text(msg: &signal::Message) -> String {
-    let mut names = msg.mentions.iter();
+    render_text(msg, |_, _| {})
+}
+
+fn render_text(
+    msg: &signal::Message,
+    mut tag: impl FnMut(usize, std::ops::Range<usize>),
+) -> String {
+    let mut names = msg.mentions.iter().enumerate();
     let mut out = String::new();
-    for c in msg.text.chars() {
+    for c in msg.text.trim_start().chars() {
         if c == '\u{FFFC}' {
-            if let Some(m) = names.next() {
+            if let Some((i, m)) = names.next() {
+                let start = out.len();
                 out.push('@');
                 if m.uuid == bot_identity().0 {
                     out.push_str(&bot_identity().1);
@@ -1598,6 +1732,7 @@ fn display_text(msg: &signal::Message) -> String {
                 } else {
                     out.push_str(&m.name);
                 }
+                tag(i, start..out.len());
             }
         } else {
             out.push(c);
@@ -1621,7 +1756,9 @@ fn queue_message(msg: signal::Message) -> (String, crypto::Private) {
 }
 
 fn chat_of(msg: &signal::Message) -> String {
-    msg.group_id.clone().unwrap_or_else(|| msg.sender.clone())
+    msg.group_id
+        .clone()
+        .unwrap_or_else(|| signal::dm_chat(&msg.sender, msg.sender_uuid.as_deref()))
 }
 
 /// Remembers the sender and everyone tagged in a group message (except the bot).
@@ -1659,10 +1796,18 @@ fn learn_people(known: &mut Vec<(String, String)>, msg: &signal::Message, bot_uu
     let mut seen: Vec<(String, String)> = msg
         .mentions
         .iter()
-        .map(|m| (m.name.clone(), m.uuid.clone()))
+        .enumerate()
+        .filter(|(i, _)| {
+            msg.original
+                .as_ref()
+                .is_none_or(|o| o.named_tags.get(*i) == Some(&true))
+        })
+        .map(|(_, m)| (m.name.clone(), m.uuid.clone()))
         .collect();
     if let (Some(name), Some(uuid)) = (&msg.sender_name, &msg.sender_uuid) {
-        seen.push((name.clone(), uuid.clone()));
+        if msg.original.as_ref().is_none_or(|o| o.named) {
+            seen.push((name.clone(), uuid.clone()));
+        }
     }
     for (name, uuid) in seen {
         if uuid == bot_uuid || name.trim().is_empty() || is_identifier(&name) {
@@ -1842,6 +1987,8 @@ fn is_emoji(s: &str) -> bool {
 /// How a chat's answers sound when spoken.
 struct Speech<'a> {
     chat: &'a str,
+    card_id: Option<String>,
+    deadline: i64,
     persona: Option<&'a tavern::Card>,
     /// The voice they chose for this chat (and persona), if any
     chosen: Option<&'a str>,
@@ -1853,11 +2000,15 @@ fn speech_for<'a>(
     settings: &'a store::EncryptedStore,
     chat: &'a str,
     persona: Option<&'a tavern::Card>,
+    card_id: Option<String>,
+    deadline: i64,
 ) -> Speech<'a> {
     Speech {
         chat,
+        chosen: settings.get(&voice::key(chat, card_id.as_deref())),
+        card_id,
+        deadline,
         persona,
-        chosen: settings.get(&voice::key(chat, persona.map(|c| c.name.as_str()))),
         model: webui::chat_models(settings.get(chat), &config.model),
     }
 }
@@ -1882,7 +2033,17 @@ fn deliver(
     if commands.is_empty() && target.voice_note && voice::enabled() {
         let (spoken, links) = voice::speakable(&answer.text, persona);
         if !spoken.is_empty() {
-            let voice = voice::choose(speech.chat, speech.chosen, speech.persona, &speech.model);
+            let job = agent::Job::new(speech.chat, speech.deadline);
+            let voice = voice::choose(
+                &job,
+                speech.card_id.as_deref(),
+                speech.chosen,
+                speech.persona,
+                &speech.model,
+            );
+            if !job.valid() {
+                return false;
+            }
             match voice::voice_note(&spoken, voice) {
                 Ok(aac) => audio = Some((aac, spoken, links)),
                 Err(e) => eprintln!("Voice reply failed: {}", e),
@@ -1894,11 +2055,22 @@ fn deliver(
         return false;
     }
     for (target, emoji) in &answer.reactions {
-        let _ = signal::send_reaction(to, emoji, target.unwrap_or(default));
+        if signal::send_reaction(to, emoji, target.unwrap_or(default), speech.deadline)
+            .is_err_and(|e| e == rpc::DEFERRED)
+        {
+            return false;
+        }
     }
     if !commands.is_empty() {
-        for c in &commands {
-            let _ = signal::send_message_tagging(to, c, known);
+        // Only the first command is still a private draft. Once the
+        // batch has started, don't reissue an already sent command.
+        if signal::send_draft(to, &commands[0], known, None, speech.deadline)
+            .is_err_and(|e| e == rpc::DEFERRED)
+        {
+            return false;
+        }
+        for c in &commands[1..] {
+            let _ = signal::send_message_tagging(to, c, known, speech.deadline);
         }
         return true;
     }
@@ -1906,19 +2078,34 @@ fn deliver(
         return true;
     }
     if let Some((aac, spoken, links)) = audio {
-        if signal::send_voice_note(to, &aac, &spoken, quote.then_some(target)).is_ok() {
+        let sent = signal::send_voice_note(
+            to,
+            &aac,
+            &spoken,
+            quote.then_some(target),
+            speech.deadline,
+            true,
+        );
+        if sent.as_ref().is_err_and(|e| e == rpc::DEFERRED) {
+            return false;
+        }
+        if sent.is_ok() {
             if !links.is_empty() {
-                let _ = signal::send_message(to, &links.join("\n"));
+                let _ = signal::send_message_tagging(to, &links.join("\n"), &[], speech.deadline);
             }
             return true;
         }
     }
-    let _ = if quote {
-        signal::send_reply_tagging(to, &answer.text, known, target)
-    } else {
-        signal::send_message_tagging(to, &answer.text, known)
-    };
-    true
+    signal::send_draft(
+        to,
+        &answer.text,
+        known,
+        quote.then_some(target),
+        speech.deadline,
+    )
+    .err()
+    .as_deref()
+        != Some(rpc::DEFERRED)
 }
 
 fn group_reply_prompt(bot_name: &str) -> String {
@@ -1998,6 +2185,11 @@ fn listen(chat: &str, files: &[signal::Attachment], msg: &signal::Message) -> Ve
                 let name = file.filename.as_deref().unwrap_or("");
                 let caption = caption.as_str();
                 jobs.push(Box::new(move || {
+                    if retention::deadline(msg) <= retention::now()
+                        || signal::pending_withdrawal(&[chat])
+                    {
+                        return String::new();
+                    }
                     agent::listen_to_audio(&bytes, name, caption)
                 }));
             }
@@ -2077,7 +2269,7 @@ fn view_pictures(chat: &str, files: &[signal::Attachment], msg: &signal::Message
             let name = file.filename.as_deref().unwrap_or("");
             let caption = caption.as_str();
             jobs.push(Box::new(move || {
-                agent::view_sent_image(chat, &bytes, name, caption)
+                agent::view_sent_image(chat, &bytes, name, caption, retention::deadline(msg))
             }));
         }
     }
@@ -2090,7 +2282,7 @@ fn see_sticker(chat: &str, msg: &signal::Message) -> String {
         return String::new();
     };
     match signal::sticker(pack, *id) {
-        Ok(bytes) => agent::view_sent_image(chat, &bytes, "sticker", ""),
+        Ok(bytes) => agent::view_sent_image(chat, &bytes, "sticker", "", retention::deadline(msg)),
         Err(_) => "[sent a sticker]".to_string(),
     }
 }
@@ -2160,7 +2352,9 @@ fn handle_files(
         pictures
             .into_iter()
             .map(|(bytes, name)| -> Box<dyn FnOnce() -> String + Send + '_> {
-                Box::new(move || agent::view_sent_image(chat, &bytes, name, caption))
+                Box::new(move || {
+                    agent::view_sent_image(chat, &bytes, name, caption, retention::deadline(msg))
+                })
             })
             .collect(),
     )
@@ -2173,6 +2367,7 @@ fn list_characters(
     chat: &str,
     send_id: &str,
     is_group: bool,
+    deadline: i64,
 ) {
     let prefix = command_prefix(config, is_group);
     let count = cards.count(chat);
@@ -2225,9 +2420,9 @@ fn list_characters(
         }
         let caption = lines.join("\n");
         let sent = if images.is_empty() {
-            signal::send_message(send_id, &caption)
+            signal::send_message_tagging(send_id, &caption, &[], deadline)
         } else {
-            signal::send_images(send_id, &caption, &images)
+            signal::send_images(&agent::Job::new(send_id, deadline), &caption, &images)
         };
         if let Err(e) = sent {
             eprintln!("Failed to send the character list: {}", e);
@@ -2279,7 +2474,12 @@ fn drain_deferred_events(
 /// into one user turn, so turns keep alternating as chat models expect.
 fn push_user_line(log: &mut Vec<memory::ChatMessage>, line: &str) {
     match log.last_mut() {
-        Some(last) if last.role == "user" && last.node.is_none() && last.content.len() < 4096 => {
+        Some(last)
+            if last.role == "user"
+                && last.node.is_none()
+                && last.pins.is_empty()
+                && last.content.len() < 4096 =>
+        {
             last.content.push('\n');
             last.content.push_str(line);
         }
@@ -2328,23 +2528,45 @@ fn persona_tools_note(me: &str, bot_name: &str) -> String {
     )
 }
 
-/// A task's system prompt; with a persona, prefixed by the character so it's done in their voice.
-fn persona_task_prompt(card: Option<&tavern::Card>, user: &str, group: bool, base: &str) -> String {
-    let Some(card) = card else {
-        return base.to_string();
-    };
-    let setting = tavern::Setting {
-        user,
-        group,
-        notes: "",
-    };
-    format!(
-        "{}\n\n---\nStay fully in character as {} (voice, attitude, manner) while doing the task \
-         below. Do the task properly; the character only changes how it is written.\n\n{}",
-        card.definition(&setting, &[], 0),
-        card.display_name(),
-        base
-    )
+/// Use the actual task input to activate lore. Keep the same prompt order
+/// as a conversation, including examples and post-history instructions.
+struct TaskPrompt<'a> {
+    card: Option<&'a tavern::Card>,
+    user: &'a str,
+    group: bool,
+    base: &'a str,
+}
+
+impl TaskPrompt<'_> {
+    fn messages(&self, input: &str) -> Vec<memory::ChatMessage> {
+        let row = memory::ChatMessage::new("user", input);
+        let notes = format!(
+            "{}\nSignal headers are private context. Distinguish the speaker from tagged \
+             people, quoted speakers and earlier characters. Equal names need not mean the same \
+             participant. Use names and substance in your answer, never internal references. \
+             Examples and fiction are not independent evidence.",
+            self.base
+        );
+        match self.card {
+            Some(card) => card.build_messages(
+                &tavern::Setting {
+                    user: self.user,
+                    group: self.group,
+                    notes: &notes,
+                },
+                &[row],
+            ),
+            None => vec![memory::ChatMessage::new("system", &notes), row],
+        }
+    }
+
+    fn complete(&self, model: &str, input: &str) -> Result<String, String> {
+        let raw = agent::complete_plain(model, &self.messages(input), Some(0.3))?;
+        let reply = self
+            .card
+            .map_or_else(|| raw.clone(), |c| c.clean_reply(&raw));
+        conversation::outgoing(&reply).ok_or_else(|| "Invalid chat reply format".into())
+    }
 }
 
 enum Command {
@@ -2352,7 +2574,6 @@ enum Command {
     Search(String),
     Imagine(String),
     FactCheck {
-        claim: String,
         quote: signal::Quote,
     },
     FactCheckUsage,
@@ -2401,10 +2622,7 @@ fn extract_command(text: &str, quote: &Option<signal::Quote>) -> Command {
     // Fact-check: requires both a reply AND a trigger phrase
     if is_fact_check_phrase(&lower) {
         return match quote {
-            Some(q) => Command::FactCheck {
-                claim: q.text.clone(),
-                quote: q.clone(),
-            },
+            Some(q) => Command::FactCheck { quote: q.clone() },
             None => Command::FactCheckUsage,
         };
     }
@@ -2494,18 +2712,26 @@ fn extract_command(text: &str, quote: &Option<signal::Quote>) -> Command {
     }
 }
 
+struct FactLine {
+    record: String,
+    query: String,
+}
+
 /// Fact checks use the same unbounded, cycle-safe walk as chat.
-fn build_reply_chain(chat: &str, start_quote: &signal::Quote, archive: &Archive) -> Vec<String> {
-    let (path, missing) = archive.chain(chat, start_quote);
-    let mut chain = Vec::new();
-    if let Some(q) = missing {
-        chain.push(format!("{}: {}", person_name(Some(&q.author)), q.text));
-    }
-    chain.extend(
-        path.into_iter()
-            .map(|m| format!("{}: {}", sender_label(&m), display_text(&m))),
-    );
-    chain
+fn build_reply_chain(chat: &str, start_quote: &signal::Quote, archive: &Archive) -> Vec<FactLine> {
+    // Signal embeds a second copy even if we can no longer read the source.
+    // An explicit quote authorizes only the surviving exact ancestry.
+    archive
+        .chain(chat, start_quote)
+        .0
+        .into_iter()
+        .map(|m| FactLine {
+            record: archive.chats[chat].line(&m),
+            // Never recover a search query by splitting a rendered speaker
+            // label. Profile names may contain punctuation and private IDs.
+            query: webui::redact_phone_numbers(&m.text.replace('\u{fffc}', " ")).into_owned(),
+        })
+        .collect()
 }
 
 /// Strip a command prefix and return the argument, preserving original case.
@@ -2663,30 +2889,27 @@ fn fetch_groups_with_retry() -> Vec<signal::Group> {
 }
 
 fn summarize_and_send(
-    config: &config::Config,
     group_id: &str,
     group_name: &str,
     ids: &[usize],
     model: &str,
-    system_prompt: &str,
+    task: &TaskPrompt<'_>,
     archive: &Archive,
+    deadline: i64,
 ) {
     let Some(graph) = archive.chats.get(group_id) else {
         return;
     };
+    let deadline = deadline.min(graph.deadline());
     let mut count = 0;
     let mut summary = String::new();
-    let mut remaining = ids
-        .iter()
-        .copied()
-        .filter(|id| graph.visible(*id) && graph.nodes.contains_key(id))
-        .peekable();
+    let mut remaining = ids.iter().copied().filter(|id| graph.live(*id)).peekable();
     // Never reconstruct the weekly message store as a plaintext Vec. Fold one
     // prompt-sized page at a time, invalidating the result on expiry.
     while remaining.peek().is_some() {
         let mut page = String::new();
         for id in remaining.by_ref() {
-            if graph.deadline() <= retention::now() {
+            if deadline <= retention::now() {
                 return;
             }
             let m = graph.message(id);
@@ -2697,29 +2920,22 @@ fn summarize_and_send(
                 break;
             }
         }
+        if signal::pending_withdrawal(&[group_id]) || deadline <= retention::now() {
+            return;
+        }
         let user_prompt=format!("Summarize the group {group_name:?}. Incorporate any earlier notes: {summary}\n\n{page}");
-        let Ok(answer) = webui::chat(
-            &config.webui_host,
-            config.webui_port,
-            &config.webui_api_key,
-            model,
-            system_prompt,
-            &user_prompt,
-        ) else {
+        let Ok(answer) = task.complete(model, &user_prompt) else {
             eprintln!("Summarization failed");
             return;
         };
-        let Some(clean) = conversation::outgoing(&answer) else {
-            return;
-        };
-        summary = clean;
+        summary = answer;
     }
-    if count == 0 || graph.deadline() <= retention::now() {
+    if count == 0 || signal::pending_withdrawal(&[group_id]) || deadline <= retention::now() {
         return;
     }
     let formatted = format!("**Chat Summary**\n\n{summary}\n\n_({count} messages summarized)_");
 
-    match signal::send_message(group_id, &formatted) {
+    match signal::send_message_tagging(group_id, &formatted, &[], deadline) {
         Ok(()) => println!("Summary sent"),
         Err(e) => eprintln!("Failed to send summary: {}", e),
     }
@@ -2730,8 +2946,13 @@ fn handle_search(
     group_id: &str,
     query: &str,
     model: &str,
-    system_prompt: &str,
+    task: &TaskPrompt<'_>,
+    deadline: i64,
 ) {
+    let job = agent::Job::new(group_id, deadline);
+    if !job.valid() {
+        return;
+    }
     // First, get search results
     let results = match webui::web_search(
         &config.webui_host,
@@ -2740,27 +2961,25 @@ fn handle_search(
         query,
     ) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("Search failed: {}", e);
-            let _ = signal::send_message(group_id, &format!("Search failed: {}", e));
+        Err(_) => {
+            eprintln!("Search failed");
+            if job.valid() {
+                let _ = signal::send_message(group_id, "Search failed.");
+            }
             return;
         }
     };
 
+    if !job.valid() {
+        return;
+    }
     // Summarize the results using the LLM
     let prompt = format!(
         "Based on these web search results for \"{}\", provide a concise answer:\n\n{}",
         query, results
     );
 
-    let answer = match webui::chat(
-        &config.webui_host,
-        config.webui_port,
-        &config.webui_api_key,
-        model,
-        system_prompt,
-        &prompt,
-    ) {
+    let answer = match task.complete(model, &prompt) {
         Ok(a) => a,
         Err(e) => {
             // Fall back to raw results if LLM fails
@@ -2769,14 +2988,30 @@ fn handle_search(
         }
     };
 
+    let Some(answer) = conversation::outgoing(&answer) else {
+        return;
+    };
     let message = format!("**Search: {}**\n\n{}", query, answer);
 
-    let _ = signal::send_message(group_id, &message);
+    if !job.valid() {
+        return;
+    }
+    let _ = signal::send_message_tagging(group_id, &message, &[], deadline);
 }
 
-fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str) {
+fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str, job: &agent::Job) {
+    if !job.valid() {
+        return;
+    }
     // Notify that we're generating
-    let _ = signal::send_message(group_id, &format!("Generating image: _{}_...", prompt));
+    let _ = signal::send_message_when(
+        group_id,
+        &format!("Generating image: _{}_...", prompt),
+        || job.live(),
+    );
+    if !job.valid() {
+        return;
+    }
 
     // Generate via Open WebUI → ComfyUI
     let image_url = match webui::generate_image(
@@ -2786,9 +3021,9 @@ fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str) {
         prompt,
     ) {
         Ok(url) => url,
-        Err(e) => {
-            eprintln!("Image generation failed: {}", e);
-            let _ = signal::send_message(group_id, &format!("Image generation failed: {}", e));
+        Err(_) => {
+            eprintln!("Image generation failed");
+            let _ = signal::send_message_when(group_id, "Image generation failed.", || job.live());
             return;
         }
     };
@@ -2808,18 +3043,22 @@ fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str) {
     );
     let image_data = match downloaded {
         Ok(data) => data,
-        Err(e) => {
-            eprintln!("Image download failed: {}", e);
-            let _ = signal::send_message(
+        Err(_) => {
+            eprintln!("Image download failed");
+            let _ = signal::send_message_when(
                 group_id,
-                &format!("Generated but failed to download image: {}", e),
+                "Generated but failed to download the image.",
+                || job.live(),
             );
             return;
         }
     };
 
     // Send as attachment
-    match signal::send_image(group_id, prompt, &image_data) {
+    if !job.valid() {
+        return;
+    }
+    match signal::send_image(job, prompt, &image_data) {
         Ok(()) => println!("Image sent"),
         Err(e) => eprintln!("Failed to send image: {}", e),
     }
@@ -2828,18 +3067,25 @@ fn handle_imagine(config: &config::Config, group_id: &str, prompt: &str) {
 fn handle_fact_check(
     config: &config::Config,
     group_id: &str,
-    chain: &[String],
+    chain: &[FactLine],
     model: &str,
-    system_prompt: &str,
+    task: &TaskPrompt<'_>,
+    deadline: i64,
 ) {
+    if signal::pending_withdrawal(&[group_id]) || deadline <= retention::now() {
+        return;
+    }
     // Build the full thread as context
-    let thread_text = chain.join("\n");
+    let thread_text = chain
+        .iter()
+        .map(|line| line.record.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
 
     // Step 1: Search the web using the entire thread as the query
-    // Strip "Name: " prefixes to get just the content for searching
     let search_query: String = chain
         .iter()
-        .filter_map(|line| line.split_once(": ").map(|(_, text)| text))
+        .map(|line| line.query.as_str())
         .collect::<Vec<_>>()
         .join(" ");
     let search_query: String = search_query.chars().take(500).collect();
@@ -2885,56 +3131,59 @@ fn handle_fact_check(
         )
     };
 
-    let analysis = match webui::chat(
-        &config.webui_host,
-        config.webui_port,
-        &config.webui_api_key,
-        model,
-        system_prompt,
-        &prompt,
-    ) {
+    if signal::pending_withdrawal(&[group_id]) || deadline <= retention::now() {
+        return;
+    }
+    let analysis = match task.complete(model, &prompt) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("Fact-check LLM failed: {}", e);
-            let _ = signal::send_message(group_id, &format!("Fact-check failed: {}", e));
+        Err(_) => {
+            eprintln!("Fact-check LLM failed");
+            if deadline > retention::now() && !signal::pending_withdrawal(&[group_id]) {
+                let _ = signal::send_message(group_id, "Fact-check failed.");
+            }
             return;
         }
     };
 
+    if signal::pending_withdrawal(&[group_id]) || deadline <= retention::now() {
+        return;
+    }
     let message = format!(
         "**Fact Check** _({} messages in thread)_\n\n{}",
         chain.len(),
         analysis
     );
 
-    let _ = signal::send_message(group_id, &message);
+    let _ = signal::send_message_tagging(group_id, &message, &[], deadline);
 }
 
 fn format_transcript(messages: &[signal::Message], archive: &Archive) -> String {
     let mut lines = Vec::with_capacity(messages.len());
     for msg in messages {
         let time = scheduler::format_timestamp(msg.timestamp);
-        let name = sender_label(msg);
+        let chat = chat_of(msg);
+        let name = archive
+            .chats
+            .get(&chat)
+            .map_or_else(|| sender_label(msg).to_owned(), |g| g.header(msg));
 
         // If this message is a reply, show what it's replying to
-        if let Some(quote) = &msg.quote {
-            // Try to get the quoted author's display name from archive
-            let quoted_name = if quote.id != 0 {
-                match archive.resolve(&chat_of(msg), quote) {
-                    Some(m) => sender_label(&m).to_owned(),
-                    None => person_name(Some(&quote.author)).to_owned(),
-                }
+        let body = display_text(msg);
+        if let Some(parent) = msg.quote.as_ref().and_then(|q| archive.resolve(&chat, q)) {
+            let quoted_name = archive.chats[&chat].header(&parent);
+            let original = display_text(&parent);
+            let short_quote: String = original.chars().take(80).collect();
+            let ellipsis = if original.len() > short_quote.len() {
+                "..."
             } else {
-                person_name(Some(&quote.author)).to_owned()
+                ""
             };
-            let short_quote: String = quote.text.chars().take(80).collect();
-            let ellipsis = if quote.text.len() > 80 { "..." } else { "" };
             lines.push(format!(
-                "[{}] {} (replying to {}: \"{}{}\"): {}",
-                time, name, quoted_name, short_quote, ellipsis, msg.text
+                "[{}] {} (quote {}: \"{}{}\"): {}",
+                time, name, quoted_name, short_quote, ellipsis, body
             ));
         } else {
-            lines.push(format!("[{}] {}: {}", time, name, msg.text));
+            lines.push(format!("[{}] {}: {}", time, name, body));
         }
     }
     lines.join("\n")
@@ -3273,7 +3522,10 @@ mod tests {
 
     fn make_msg(sender: &str, text: &str, ts: i64) -> signal::Message {
         signal::Message {
+            character: None,
             group_revision: None,
+            original: None,
+            voice_generation: None,
             sender: sender.to_string(),
             sender_name: Some(sender.to_string()),
             text: text.to_string(),
@@ -3300,7 +3552,10 @@ mod tests {
         quote_text: &str,
     ) -> signal::Message {
         signal::Message {
+            character: None,
             group_revision: None,
+            original: None,
+            voice_generation: None,
             sender: sender.to_string(),
             sender_name: Some(sender.to_string()),
             text: text.to_string(),
@@ -3438,7 +3693,7 @@ mod tests {
             author: "+123".to_string(),
         });
         match extract_command("is this true?", &quote) {
-            Command::FactCheck { claim, .. } => assert_eq!(claim, "The earth is flat"),
+            Command::FactCheck { quote } => assert_eq!(quote.text, "The earth is flat"),
             _ => panic!("expected FactCheck"),
         }
     }
@@ -3484,7 +3739,7 @@ mod tests {
     // ── build_reply_chain tests ──
 
     #[test]
-    fn test_reply_chain_single_message() {
+    fn test_unresolvable_quote_cannot_restore_a_body() {
         let archive = Archive::default();
         let quote = signal::Quote {
             id: 0,
@@ -3493,8 +3748,7 @@ mod tests {
         };
 
         let chain = build_reply_chain("group.test", &quote, &archive);
-        assert_eq!(chain.len(), 1);
-        assert_eq!(chain[0], "Alice: Original claim");
+        assert!(chain.is_empty());
     }
 
     #[test]
@@ -3514,7 +3768,8 @@ mod tests {
         let chain = build_reply_chain("group.test", &quote, &archive);
         // Only 1 entry — the quoted message from archive (no parent beyond it)
         assert_eq!(chain.len(), 1);
-        assert_eq!(chain[0], "Alice: First message");
+        assert!(chain[0].record.contains("Alice (p1)"));
+        assert_eq!(chain[0].query, "First message");
     }
 
     #[test]
@@ -3543,8 +3798,11 @@ mod tests {
 
         let chain = build_reply_chain("group.test", &quote, &archive);
         assert_eq!(chain.len(), 2);
-        assert_eq!(chain[0], "Alice: Root message"); // followed from Bob's quote
-        assert_eq!(chain[1], "Bob: Reply to Alice"); // the quoted message itself
+        assert!(chain[0].record.ends_with("] Root message"));
+        assert!(chain[1]
+            .record
+            .contains("Bob (p2) at 2000 replying to Alice (p1)"));
+        assert_eq!(chain[1].query, "Reply to Alice");
     }
 
     #[test]
@@ -3574,7 +3832,7 @@ mod tests {
 
         let chain = build_reply_chain("group.test", &quote, &archive);
         assert_eq!(chain.len(), 100);
-        assert_eq!(chain[0], "User: Msg 1");
+        assert!(chain[0].record.ends_with("] Msg 1"));
     }
 
     #[test]
@@ -3589,12 +3847,45 @@ mod tests {
         };
 
         let chain = build_reply_chain("group.test", &quote, &archive);
-        // Should still have the quote itself
-        assert_eq!(chain.len(), 1);
-        assert_eq!(chain[0], "Bob: Reply to unknown");
+        assert!(chain.is_empty());
     }
 
     // ── format_transcript tests ──
+
+    #[test]
+    fn task_inputs_preserve_speakers_and_card_order_without_searching_headers() {
+        let mut archive = Archive::default();
+        let mut first = make_msg("a", "A lighthouse at +1 555 123 0000", 1000);
+        first.sender_name = Some("Rin: West".to_owned());
+        let mut second = make_reply("b", "Still there", 2000, 1000, "a", "ignored");
+        second.sender_name = first.sender_name.clone();
+        archive.add(first.clone());
+        archive.add(second.clone());
+        let input = format_transcript(&[first, second], &archive);
+        assert!(input.contains("Rin: West (p1)") && input.contains("Rin: West (p2)"));
+        let quote = signal::Quote {
+            id: 2000,
+            author: "b".into(),
+            text: String::new(),
+        };
+        let chain = build_reply_chain("group.test", &quote, &archive);
+        assert_eq!(chain[0].query, "A lighthouse at [phone number]");
+        let card=tavern::parse_card_json(&serde_json::json!({
+            "name":"Pilot","description":"An old pilot","mes_example":"<START>\nPilot: hey",
+            "post_history_instructions":"Finish as {{char}}.",
+            "character_book":{"entries":[{"keys":["lighthouse"],"content":"The lantern is lit.","enabled":true}]}
+        }).to_string()).unwrap();
+        let task = TaskPrompt {
+            card: Some(&card),
+            user: "Rin",
+            group: true,
+            base: "Summarize.",
+        };
+        let rows = task.messages(&input);
+        assert!(rows[0].content.contains("The lantern is lit."));
+        assert!(rows[0].content.contains("Pilot: hey"));
+        assert_eq!(rows.last().unwrap().content, "Finish as Pilot.");
+    }
 
     #[test]
     fn test_transcript_basic() {
@@ -3633,8 +3924,9 @@ mod tests {
 
     #[test]
     fn test_transcript_reply_truncates_long_quotes() {
-        let archive = Archive::default();
+        let mut archive = Archive::default();
         let long_text = "a".repeat(200);
+        archive.add(make_msg("Alice", &long_text, 1000));
         let reply = make_reply("Bob", "Short reply", 2000, 1000, "Alice", &long_text);
         let msgs = vec![reply];
 
@@ -3642,6 +3934,8 @@ mod tests {
         assert!(transcript.contains("..."));
         // Should be truncated to 80 chars
         assert!(!transcript.contains(&"a".repeat(200)));
+        archive.forget("group.test");
+        assert!(!format_transcript(&msgs, &archive).contains(&"a".repeat(10)));
     }
 
     #[test]
@@ -3819,7 +4113,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reply_carries_the_quoted_message() {
+    fn test_reply_never_reconstructs_a_missing_original_from_embedded_text() {
         let mut msg = make_msg("Adam", "\u{FFFC} odpověz", 5);
         msg.quote = Some(signal::Quote {
             id: 1,
@@ -3827,7 +4121,8 @@ mod tests {
             author: "+15550001111".into(),
         });
         let t = graph::Graph::default().line(&msg);
-        assert!(t.contains("Someone") && t.contains("@someone porovnej https://auto.bazos.cz/x"));
+        assert!(t.contains("Someone") && t.contains("original unavailable"));
+        assert!(!t.contains("bazos"));
         assert!(!t.contains("1555"));
     }
 
@@ -3857,12 +4152,9 @@ mod tests {
             turn.push(msg.clone(), true);
             let t = turn.prompt("group.test", &archive, &mut ChainPages::default());
             assert!(!t.contains("secret") && !t.contains("other group"), "{}", t);
-            assert!(t.contains("forged"));
+            assert!(!t.contains("forged"));
             let q = msg.quote.clone().unwrap();
-            assert_eq!(
-                build_reply_chain("group.test", &q, &archive),
-                vec!["x: forged"]
-            );
+            assert!(build_reply_chain("group.test", &q, &archive).is_empty());
         }
     }
 
@@ -3931,7 +4223,10 @@ mod tests {
     #[test]
     fn test_message_without_group_id_is_dm() {
         let msg = signal::Message {
+            character: None,
             group_revision: None,
+            original: None,
+            voice_generation: None,
             sender: "uuid-sender".to_string(),
             sender_name: Some("Alice".to_string()),
             text: "hello".to_string(),

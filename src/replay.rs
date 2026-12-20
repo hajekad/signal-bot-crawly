@@ -165,8 +165,14 @@ fn synthetic_group() {
     for (name, description) in cards {
         for case in 0..12 {
             let messages = replay(case, name, description);
-            let request = json!({"model":"dolphin3:latest","stream":false,"messages":messages,
-                    "options":{"temperature":0.7,"seed":73,"num_ctx":4096,"num_predict":100}});
+            let mut request: Value = serde_json::from_str(&crate::webui::completion_body(
+                "dolphin3:latest",
+                &messages,
+                Some(0.7),
+            ))
+            .unwrap();
+            request["options"] =
+                json!({"temperature":0.7,"seed":73,"num_ctx":4096,"num_predict":100});
             let (status, raw) = http::http_post_with_auth(
                 "127.0.0.1",
                 11434,

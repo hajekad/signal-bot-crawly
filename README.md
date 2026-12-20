@@ -41,10 +41,14 @@ through open standards:
   quote back to its oldest known ancestor and distinguishes sibling branches from mentions.
   Nearest context uses shortest paths with cost `1 / strength` per hop. A quote contributes
   3, a correction or contradiction 2, continuation 1.5, topic overlap up to 1, and a matching
-  mention adds 0.5. Inferred links never set reply targets. Compaction also extracts topic
-  aliases and typed links; the model can page through exact retained branch records on demand.
-  Stable tools and transcript precede the changing graph and draft for prompt-cache reuse. If an
-  original is unavailable (for example after a restart), only Signal's embedded quote remains.
+  mention adds 0.5. Inferred links never set reply targets. If the original is unavailable,
+  Crawly marks the gap. It doesn't reconstruct the message from a quoted copy.
+- **Recall** combines keyword matches, words used in similar contexts, graph distance,
+  who addressed whom and time. A short correction stays with the discussion it answers.
+  The model can expand an outline down to the original messages, compare what different
+  speakers said, and distinguish when something applied from when it was reported.
+  Stable tools and transcript precede changing evidence and drafts for prompt-cache reuse.
+  See [Memory design and measurements](MEMORY.md) for the limits and the security review.
 - **Chat replies wait for typing indicators** from everyone in the chat to clear, plus ten
   seconds. Messages arriving before delivery update one private draft.
 - **It uses tools on its own.** Ask "what's on at the cinema tonight", "draw us as pirates" or
@@ -90,7 +94,8 @@ through open standards:
     double-click to reset. No remote scripts, message bodies, names, chat IDs or timestamps.
   - Each chat settles independently in free space. No axis represents a metric or time.
     Retrieval links pull both ways with their actual weights, including quote and mention
-    bonuses. Branches pull through their shared parents. Summed pull and weighted degree
+    bonuses and relationships between successive claims. Revising a claim changes the
+    connection between the original messages; it adds no synthetic nodes. Summed pull and weighted degree
     govern motion. Repulsion keeps nodes apart; weak confinement bounds disconnected pieces.
   - Additional visual forces group posts by author, common recipient, messages to and from
     a participant, and exchanges in either direction. DMs have an implicit counterpart;
@@ -108,7 +113,8 @@ through open standards:
 - **Voice replies**: a voice message gets a voice message back; links follow as text.
 - **30 voices** (`voices` lists them, `voice <name>` picks one for the chat and plays a sample).
   With a persona, the model picks the voice that fits the character card (gender, age, accent,
-  temperament) unless you choose one; the choice is kept per persona. A voice that only speaks
+  temperament) unless you choose one. Voice settings belong to a card in one chat.
+  Cards with identical names don't share settings. A voice that only speaks
   English hands other languages to a multilingual voice of the same gender.
 
 ### Calls
@@ -129,24 +135,32 @@ through open standards:
   no persona, the default bot's profile picture is used. Camera/image tools can replace either.
 - **Your camera**: with your camera on, it notices when the picture changes and can talk about
   what it sees. In a group call it watches the latest speaker.
-- **Afterwards** the call's transcript joins the chat's conversation, so you can follow up in
-  text.
+- **Afterwards** the call joins that chat's in-memory conversation for follow-up in text.
+  A delegated call keeps the assignment and the recipient's side in their DM session.
 
 ### Private questions and delegated messages
 
-- DM `group Exact group name | When are we meeting?` to ask about one shared group.
+- Each group has only its own history. Each DM has its own history and can ask about
+  one currently shared group: `group Exact group name | When are we meeting?`.
   The daemon must verify both current memberships before retrieval and again before
   sending. The later of the two join revisions is the starting point. Ambiguous names,
-  missing proof and messages without Signal revision metadata (including older archives
-  and local outgoing records) are excluded. The lookup uses no tools or other histories.
+  missing proof, messages without verified revisions or original-text boundaries, and
+  sources from before a rejoin are excluded. This includes older archives and local
+  outgoing records. Crawly builds a temporary index from eligible originals alone,
+  without inherited summaries, names, inferred links, reactions, tools or other histories.
 - In a group: `@Clanker text @Petr: Are you coming?` Use actual Signal mentions.
   Petr can swipe-reply to the delivered DM. Only text directly quoting that message
-  is relayed, in one report to the originating group after ten seconds of quiet.
-  Ordinary DMs, quoted bodies, attachments and subsequent replies aren't forwarded.
+  is eligible for one report to the originating group after ten seconds of quiet.
+  Only the first batch counts: successive replies must be less than ten seconds apart
+  both on Signal and when processed. Ordinary DMs, quoted bodies, attachments and
+  subsequent replies aren't forwarded.
   The recipient keeps their own side in DM memory. Pending relays don't survive a restart.
 - The recipient must be a current member. Typed names, address books, past tags and
   mentions embedded in a quote cannot authorize a delegation. The live checks require
-  this repository's signal-cli fork and a V2 group.
+  this repository's signal-cli fork and a V2 group. Delegated texts and calls use
+  the group's supplied character card and model selection at request time, without
+  either conversation's history or tools. Removing that card invalidates the assignment.
+  Use a supplied card or plain mode: a generated mimic card can carry group history.
 
 ### Calls on request
 
@@ -160,8 +174,11 @@ hour", "@Clanker call @Petr at 9 pm and remind him to press the button".
 - One planned call per target per originating chat: asking again replaces it, "stop calling" cancels
   it, even while it's ringing.
 - An unanswered call is tried once more, then the chat is told.
-- A call made for someone else ends with a short report in the chat that asked; the person
-  called is told a report goes out.
+- The recipient is told about the report. An isolated model selects exact excerpts of
+  their speech intended for the group. A separate writer receives the assignment and
+  those excerpts. Rust checks the excerpts against the transcript and rechecks access;
+  interpreting someone's intent still depends on the model. Incomplete recognition
+  or a rejected selection gives a connection status instead.
 - Times are local (`LOCAL_UTC_OFFSET`). Planned calls live in memory, so a restart drops them.
 
 ### Personas
@@ -169,7 +186,8 @@ hour", "@Clanker call @Petr at 9 pm and remind him to press the button".
 Upload Tavern character cards (V1, V2, V3) per chat and Crawly speaks as one of them in
 everything it writes and says: replies, stay mode, summaries, searches, fact-checks, voice and
 calls. Lorebooks, macros and prompt order follow SillyTavern. Each group and each DM has its own
-list, and the picked persona survives restarts.
+list, and the picked persona survives restarts. Earlier characters' replies remain
+attributed history, separate from the current character's examples and instructions.
 
 **Adding a card:** send the card's PNG, tagging the bot in groups. Signal recompresses pictures
 and strips the card data, so send it as a file: on desktop rename it to end in `.card`; on a
@@ -212,16 +230,23 @@ Everything above also works by just asking. These are shortcuts. In groups, tag 
 
 Built for small groups of friends who don't want their chats anywhere they didn't choose.
 
-- **Zero data retention.** Every model request carries the routing field
-  `"provider": {"zdr": true, "data_collection": "deny"}`, so routers that support it only use
-  providers that keep nothing and don't train on your data, and fail rather than fall back.
-  Speech requests carry it too. Backends that reject unknown fields: `REQUIRE_ZDR=false`.
+- **Zero data retention.** By default chat completions request
+  `"provider": {"zdr": true, "data_collection": "deny"}`. Use a gateway and providers
+  that enforce it for cloud requests. Speech requests also request ZDR.
+  `REQUIRE_ZDR=false` is for trusted local backends that reject unknown fields.
+- **Participant identity.** DMs use the Signal account UUID (ACI). Older number-keyed
+  history is reused only when the retained inbound authors establish one unambiguous
+  account. Display labels come from Signal profiles, not local address-book names.
+  Equal names never merge accounts. A name, style, mention or quoted statement doesn't
+  establish a participant's identity, role or agreement.
 - **Signal history is opt-in.** By default the archive disappears on restart. With
   `SIGNAL_HISTORY=true`, the bot keeps a separate authenticated, encrypted record for each
   retained message under `BOT_STORE_PATH` with the extension replaced by `.history`.
   The state key and Signal account must stay stable. No prior history can be downloaded.
-  No Open WebUI chat is created. Drafts, call transcripts, working summaries, inferred
-  annotations and planned calls are not persisted. The local index is rebuilt on restart.
+  No Open WebUI chat is created. Eligible indefinite records can include separately
+  sealed claim pointers, types and dates. Drafts, call transcripts, dependent DM replies,
+  working summaries, vectors, inferred aliases and planned calls stay in memory.
+  The local index is rebuilt on restart, without sending the archive to a model.
 - **Signal controls retention.** Zero timer means no age limit. For disappearing messages
   the bot uses the message timestamp plus its timer, conservatively earlier than read-based
   expiration. Changes apply to new messages; outgoing replies inherit the observed timer.
@@ -247,7 +272,7 @@ Built for small groups of friends who don't want their chats anywhere they didn'
 - **Repetition and recall.** Inferred matches favor passages that add new phrases.
   Exact Signal reply paths and the archive remain available. Ordinary text drafts
   with substantial overlap, or in ongoing quoted exchanges, can get one extra
-  tool-free model check against up to four delivered answers. A failed check
+  tool-free model check against the incoming speaker and up to four delivered answers. A failed check
   leaves the original answer intact. This does not change when the bot responds.
   In groups, the prompt distinguishes ordinary stay traffic from direct requests.
   Identical delivered replies are shown once per context window with references
@@ -260,26 +285,21 @@ Built for small groups of friends who don't want their chats anywhere they didn'
   Repeated passages count once for sampling, with only explicit quotes treated
   as replies. The card builder looks for habits across independent situations.
   With `self`, people can only make a persona of themselves; with `admins`, explicitly
-  listed owners can also make one of anyone in the chat. These two modes additionally read their own lines
-  (up to 300, no one else's words) from other chats, matched by their Signal UUID and any
-  number seen with it: groups the asker is in now, only from while the asker has been a
-  member, and their DM with the bot only when they ask for themselves. Those lines shape
-  how the persona writes; facts and lore come only from the chat it's made in.
-  `SIGNAL_HISTORY` makes all of this reach further back. The model writes new example lines
-  in their style instead of copying messages. The card is stored
-  like any character card, encrypted, and an export leaves the bot, so it goes wherever the
-  file goes.
+  listed owners can also make one of anyone in the chat. Every mode uses this chat alone.
+  A generated card depends on its samples and their quoted parents. It is retired if
+  support changes, expires, is deleted or becomes hidden by `forget`. On restart the
+  sources must still be available. Older generated cards without provenance are removed
+  from selection but kept sealed. A previously exported file can't be recalled.
 - **No identifiers to models.** Phone numbers and UUIDs are replaced by display names, and any
   phone number left in a prompt is redacted. Logs never contain message content, prompts,
   numbers or group names.
 - **Calls hide your IP**: media is relayed through Signal's servers, so no participant learns
   the server's address. Group calls verify Signal's call server against Signal's own root
   certificate.
-- **Tools can't leak through injected text.** Anything the model reads can carry instructions,
-  so:
+- **Tool boundaries.** Anything the model reads can carry instructions, so:
   - pages open only from links in the conversation or in search results;
-  - message lookups never cross chats;
-  - the profile picture tool is owner-only and disabled in memory portrait mode;
+  - the model's graph tool can only read the current chat;
+  - the profile picture tool follows `BOT_ADMINS` and is disabled in memory portrait mode;
   - searches and images are capped per answer.
 
   MCP servers receive whatever the model writes, which can include message content, so only
@@ -381,7 +401,7 @@ Everything is set through environment variables. Only the first two are required
 | `OPEN_WEBUI_URL` | `http://open-webui:8080` | Open WebUI, on localhost or a private network (plain HTTP) |
 | `OLLAMA_MODEL` | | Chat models in priority order, comma separated (`own-box-model, hosted-model`): the first that answers wins, and when one is offline or fails the next takes over. One that just failed is skipped for a minute. A chat's `use <model>` goes first, the list after it; `use default` resets that |
 | `CONNECTIONS` | | Named hosts with their models, `Home PC=local-model;Cloud=model-a,model-b,model-c`. Chats pick one with `connection <n>` and its models with `use a`, `use b`, ...; a picked connection is the only one used, and it stays picked |
-| `CALL_TRACE` | off | Per-second call diagnostics: who is talking, audio levels, recognition queue, generation and playback. **While on, recognised speech and replies are logged too; use only for debugging** |
+| `CALL_TRACE` | off | Call timing, audio levels, queue and playback diagnostics. No speech, replies or participant names. Disabled for delegated calls. |
 | `CALL_MODEL` | the chat's | Models for calls instead, same format: e.g. without a slow thinking model, since calls need the first words fast |
 | `BOT_STATE_KEY` | the API key | Encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |
 | `SIGNAL_HISTORY` | `false` | Persist encrypted Signal messages across restarts. Requires a separate random `BOT_STATE_KEY` of at least 32 bytes. |

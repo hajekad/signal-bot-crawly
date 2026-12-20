@@ -796,18 +796,6 @@ impl Card {
         line
     }
 
-    /// The character definition: everything SillyTavern puts before the chat history.
-    /// `recent` (oldest first) is scanned for lorebook keys.
-    pub fn definition(
-        &self,
-        setting: &Setting,
-        recent: &[String],
-        assistant_turns: usize,
-    ) -> String {
-        let lore = self.lore(setting, recent, assistant_turns);
-        self.definition_with(setting, &lore)
-    }
-
     fn lore(
         &self,
         setting: &Setting,

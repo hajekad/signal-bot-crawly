@@ -95,6 +95,24 @@ fn is_leap_year(y: u64) -> bool {
     (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
 }
 
+/// Strict UTC calendar date for an explicitly dated Signal observation.
+pub fn iso_day_ms(s: &str) -> Option<i64> {
+    if s.len() != 10 || !s.is_ascii() {
+        return None;
+    }
+    let year: u64 = s[..4].parse().ok()?;
+    let month: u64 = s[5..7].parse().ok()?;
+    let day: u64 = s[8..].parse().ok()?;
+    if !(1970..9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || format!("{year:04}-{month:02}-{day:02}") != s
+    {
+        return None;
+    }
+    Some((ymd_to_days(year, month, day) * 86_400_000) as i64)
+}
+
 fn days_in_month(y: u64, m: u64) -> u64 {
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,

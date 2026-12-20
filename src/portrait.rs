@@ -14,6 +14,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, SyncSender},
         Arc, Mutex,
     },
@@ -45,16 +46,59 @@ struct Cloud {
     edges: Vec<Edge>,
 }
 
+// A withdrawal may reach the event loop while a layout or a failed upload
+// is outstanding. Invalidate the worker immediately, before the next refresh.
+static EDITION: AtomicU64 = AtomicU64::new(0);
+
+pub fn invalidate() {
+    EDITION.fetch_add(1, Ordering::AcqRel);
+}
+
+#[derive(Clone, Copy)]
+struct Stamp {
+    edition: u64,
+    until: i64,
+}
+
+impl Stamp {
+    fn current(self) -> bool {
+        self.edition == EDITION.load(Ordering::Acquire) && self.until > retention::now()
+    }
+
+    fn retire(self) {
+        // Request a fresh snapshot without cancelling a newer one.
+        let _ = EDITION.compare_exchange(
+            self.edition,
+            self.edition.wrapping_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn publishable(self) -> bool {
+        if !self.current() {
+            return false;
+        }
+        if crate::signal::any_pending_withdrawal() {
+            self.retire();
+            return false;
+        }
+        // The pending check may have waited for the chat RPC lock.
+        self.current()
+    }
+}
+
+type Snapshot = (Stamp, Vec<Mesh>);
 pub struct Publisher {
     tx: SyncSender<()>,
-    latest: Arc<Mutex<Option<Vec<Mesh>>>>,
-    sent: Option<u64>,
+    latest: Arc<Mutex<Option<Snapshot>>>,
+    sent: Option<(u64, u64)>,
 }
 impl Publisher {
     pub fn start(endpoint: rpc::Endpoint) -> Option<Self> {
         let dir = directory()?;
         let (tx, rx) = mpsc::sync_channel(1);
-        let latest = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(None::<Snapshot>));
         let inbox = latest.clone();
         std::thread::spawn(move || {
             let mut retry = None;
@@ -67,38 +111,69 @@ impl Publisher {
                 };
                 match update {
                     Ok(()) => {
-                        let Some(meshes) = inbox.lock().unwrap().take() else {
+                        let Some((stamp, meshes)) = inbox.lock().unwrap().take() else {
                             continue;
                         };
-                        let clouds = layout(meshes);
-                        let html = include_str!("portrait.html")
-                            .replace("__CLOUDS__", &serde_json::to_string(&clouds).unwrap());
-                        save(&dir, "memory.html", html.as_bytes());
-                        retry = jpeg(&clouds);
-                        if let Some(image) = &retry {
-                            save(&dir, "avatar.jpg", image);
-                        } else {
-                            eprintln!("Memory portrait encoder failed");
+                        retry = None;
+                        if !stamp.current() {
                             continue;
                         }
+                        let clouds = layout(meshes);
+                        if !stamp.current() {
+                            continue;
+                        }
+                        let html = include_str!("portrait.html")
+                            .replace("__CLOUDS__", &serde_json::to_string(&clouds).unwrap());
+                        let Some(image) = jpeg(&clouds) else {
+                            eprintln!("Memory portrait encoder failed");
+                            stamp.retire();
+                            continue;
+                        };
+                        if !stamp.current() {
+                            continue;
+                        }
+                        retry = Some((stamp, html, image));
+                        backoff = 5;
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => return,
+                }
+                let Some((stamp, html, image)) = &retry else {
+                    continue;
+                };
+                if !stamp.publishable() {
+                    retry = None;
+                    continue;
+                }
+                match save(&dir, html.as_bytes(), image, || stamp.publishable()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        retry = None;
+                        continue;
+                    }
+                    Err(_) => {
+                        eprintln!("Cannot write private memory portrait; retrying");
+                        backoff = (backoff * 2).min(300);
+                        continue;
+                    }
                 }
                 // Separate, unsubscribed connection: an avatar upload must not
                 // take the chat RPC lock or delay typing and incoming calls.
                 let data = format!(
                     "data:image/jpeg;filename=graph.jpg;base64,{}",
-                    STANDARD.encode(retry.as_ref().unwrap())
+                    STANDARD.encode(image)
                 );
-                let result =
-                    rpc::Rpc::connect(&endpoint, Duration::from_secs(2)).and_then(|mut rpc| {
-                        rpc.call("updateProfile", serde_json::json!({"avatar":data}))
-                    });
+                let params = serde_json::json!({"avatar":data});
+                let result = match rpc::Rpc::connect(&endpoint, Duration::from_secs(2)) {
+                    Ok(mut rpc) => rpc.call_when("updateProfile", params, |_| stamp.publishable()),
+                    Err(e) => Err(e),
+                };
                 if result.is_ok() {
                     println!("Memory portrait updated");
                     retry = None;
                     backoff = 5;
+                } else if !stamp.current() {
+                    retry = None;
                 } else {
                     eprintln!("Memory portrait update failed; retrying");
                     backoff = (backoff * 2).min(300);
@@ -112,31 +187,69 @@ impl Publisher {
         })
     }
     pub fn refresh(&mut self, archive: &Archive, key: &str) {
-        if self.sent == Some(archive.revision) {
+        self.refresh_unless(archive, key, crate::signal::any_pending_withdrawal);
+    }
+
+    fn refresh_unless(&mut self, archive: &Archive, key: &str, pending: impl FnOnce() -> bool) {
+        let revision = archive.revision();
+        if self.sent == Some((revision, EDITION.load(Ordering::Acquire))) {
+            return;
+        }
+        let stamp = Stamp {
+            edition: EDITION.fetch_add(1, Ordering::AcqRel) + 1,
+            until: archive
+                .chats
+                .values()
+                .map(|g| g.deadline())
+                .min()
+                .unwrap_or(i64::MAX),
+        };
+        // Deferred events can already have invalidated the previous edition
+        // while the archive still contains the withdrawn records.
+        if pending() || !stamp.current() {
             return;
         }
         let meshes = snapshot(archive, key);
         let mut latest = self.latest.lock().unwrap();
-        *latest = Some(meshes);
+        *latest = Some((stamp, meshes));
         // One wake-up is enough. Never queue obsolete graphs behind an upload.
         let _ = self.tx.try_send(());
-        self.sent = Some(archive.revision);
+        self.sent = Some((revision, stamp.edition));
     }
 }
 
-fn save(dir: &Path, name: &str, bytes: &[u8]) {
-    let tmp = dir.join(format!(".{name}.tmp"));
-    let result = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(bytes))
-        .and_then(|_| fs::rename(tmp, dir.join(name)));
-    if result.is_err() {
-        eprintln!("Cannot write private memory portrait");
+fn save(
+    dir: &Path,
+    html: &[u8],
+    image: &[u8],
+    mut current: impl FnMut() -> bool,
+) -> std::io::Result<bool> {
+    let files = [("memory.html", html), ("avatar.jpg", image)]
+        .map(|(name, bytes)| (dir.join(format!(".{name}.tmp")), dir.join(name), bytes));
+    let result = (|| {
+        for (tmp, _, bytes) in &files {
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(tmp)?
+                .write_all(bytes)?;
+        }
+        for (tmp, dest, _) in &files {
+            if !current() {
+                return Ok(false);
+            }
+            fs::rename(tmp, dest)?;
+        }
+        Ok(true)
+    })();
+    if !matches!(result, Ok(true)) {
+        for (tmp, _, _) in files {
+            let _ = fs::remove_file(tmp);
+        }
     }
+    result
 }
 
 fn snapshot(archive: &Archive, key: &str) -> Vec<Mesh> {
@@ -602,6 +715,87 @@ mod tests {
     }
 
     #[test]
+    fn obsolete_layout_and_retry_lose_publication_rights() {
+        let mut archive = Archive::default();
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let mut publisher = Publisher {
+            tx,
+            latest: Arc::default(),
+            sent: None,
+        };
+        publisher.refresh(&archive, "synthetic");
+        let first = publisher.latest.lock().unwrap().take().unwrap().0;
+        archive.insert(
+            "room",
+            Message {
+                group_id: Some("room".into()),
+                timestamp: retention::now(),
+                ttl: Some(60),
+                ..Default::default()
+            },
+        );
+        publisher.refresh(&archive, "synthetic");
+        let second = publisher.latest.lock().unwrap().take().unwrap().0;
+        assert!(!first.current());
+        assert!(second.current() && second.until < i64::MAX);
+        assert!(!Stamp {
+            until: retention::now(),
+            ..second
+        }
+        .current());
+        invalidate();
+        assert!(!second.current());
+
+        // A deferred withdrawal blocks the second refresh of the same tick.
+        // Even a no-op withdrawal must allow another try at the same revision.
+        publisher.refresh_unless(&archive, "synthetic", || true);
+        assert!(publisher.latest.lock().unwrap().is_none());
+        publisher.refresh_unless(&archive, "synthetic", || false);
+        let third = publisher.latest.lock().unwrap().take().unwrap().0;
+        second.retire();
+        assert!(third.current());
+        third.retire();
+        publisher.refresh_unless(&archive, "synthetic", || false);
+        assert!(publisher.latest.lock().unwrap().take().unwrap().0.current());
+    }
+
+    #[test]
+    fn withdrawal_after_staging_stops_each_remaining_rename() {
+        let dir = std::env::temp_dir().join(format!(
+            "portrait-{}-{}",
+            std::process::id(),
+            retention::now()
+        ));
+        fs::create_dir(&dir).unwrap();
+        for allowed in 0..=2 {
+            fs::write(dir.join("memory.html"), b"old").unwrap();
+            fs::write(dir.join("avatar.jpg"), b"old").unwrap();
+            let mut checks = 0;
+            let published = save(&dir, b"html", b"jpeg", || {
+                if checks == 0 {
+                    assert_eq!(fs::read(dir.join(".memory.html.tmp")).unwrap(), b"html");
+                    assert_eq!(fs::read(dir.join(".avatar.jpg.tmp")).unwrap(), b"jpeg");
+                }
+                checks += 1;
+                checks <= allowed
+            })
+            .unwrap();
+            assert_eq!(published, allowed == 2);
+            assert_eq!(
+                fs::read_to_string(dir.join("memory.html")).unwrap(),
+                if allowed > 0 { "html" } else { "old" }
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("avatar.jpg")).unwrap(),
+                if allowed > 1 { "jpeg" } else { "old" }
+            );
+            assert!(!dir.join(".memory.html.tmp").exists());
+            assert!(!dir.join(".avatar.jpg.tmp").exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn independent_forces_and_stronger_links_reduce_separation() {
         let gap = |t: &Topology, topics| {
             let p = settle(t, topics);
@@ -699,6 +893,7 @@ mod tests {
             text: "never export this".into(),
         };
         let message = |timestamp| Message {
+            group_id: Some(chat.into()),
             sender: quote.author.clone(),
             timestamp,
             text: quote.text.clone(),
@@ -717,7 +912,13 @@ mod tests {
                 ..message(3)
             },
         );
-        archive.insert("second", message(4));
+        archive.insert(
+            "second",
+            Message {
+                group_id: Some("second".into()),
+                ..message(4)
+            },
+        );
         let clouds = layout(snapshot(&archive, "secret"));
         assert_eq!(clouds[0].hue, grey[0].hue);
         assert_ne!(clouds[0].hue, clouds[1].hue);

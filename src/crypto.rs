@@ -24,16 +24,18 @@ pub fn derive(secret: &str, scope: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
 }
 
+pub fn random_secret() -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(XNonce::generate())
+}
+
 /// Ephemeral working state. Never write these buffers or this key to disk.
 #[derive(Clone)]
 pub struct Private(Vec<u8>);
 
 impl Private {
     fn key() -> &'static str {
-        static KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            use base64::Engine;
-            base64::engine::general_purpose::STANDARD.encode(XNonce::generate())
-        });
+        static KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(random_secret);
         &KEY
     }
 

@@ -15,6 +15,13 @@ use zeroize::Zeroizing;
 #[derive(Default, Serialize, Deserialize)]
 pub struct Policy {
     pub boundary: usize,
+    /// Old deliveries remain evidence, never examples of the current character.
+    #[serde(default)]
+    pub voice_boundary: usize,
+    /// Independent, disposable key for non-textual source annotations only.
+    /// Kept in the encrypted policy, never in the message it annotates.
+    #[serde(default)]
+    pub annotation_key: Option<String>,
     pub timer: Option<u64>,
     pub updated: i64,
 }
@@ -109,11 +116,63 @@ impl Files {
         )
         .expect("Cannot save sealed message");
     }
+    /// Same authenticated record and lifetime as the source, with an optional
+    /// independently revocable payload. Older readers ignore the extra field.
+    pub fn annotate(&self, id: usize, m: &Message, secret: &str, data: &[u8]) {
+        use base64::Engine;
+        #[derive(Serialize)]
+        struct Annotated<'a> {
+            #[serde(flatten)]
+            message: &'a Message,
+            hints: String,
+        }
+        let sealed = crypto::seal(&crypto::derive(secret, &id.to_le_bytes()), data);
+        let row = Annotated {
+            message: m,
+            hints: base64::engine::general_purpose::STANDARD.encode(sealed),
+        };
+        store::write_sealed(
+            &self.path(id),
+            &self.key(id),
+            &Zeroizing::new(serde_json::to_vec(&row).unwrap()),
+        )
+        .expect("Cannot save sealed annotations");
+    }
+
+    pub fn restore(
+        &self,
+        id: usize,
+        secret: Option<&str>,
+    ) -> (Message, Option<Zeroizing<Vec<u8>>>) {
+        use base64::Engine;
+        #[derive(Deserialize)]
+        struct Annotated {
+            #[serde(flatten)]
+            message: Message,
+            hints: Option<String>,
+        }
+        let bytes = Zeroizing::new(
+            store::read_sealed(&self.path(id), &self.key(id)).expect("Cannot authenticate message"),
+        );
+        let mut row: Annotated = serde_json::from_slice(&bytes).expect("Invalid message record");
+        row.message.strip_legacy_labels();
+        let hints = row.hints.zip(secret).and_then(|(text, secret)| {
+            let sealed = base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .ok()?;
+            crypto::open(&crypto::derive(secret, &id.to_le_bytes()), &sealed)
+                .ok()
+                .map(Zeroizing::new)
+        });
+        (row.message, hints)
+    }
     pub fn read(&self, id: usize) -> Message {
         let bytes = Zeroizing::new(
             store::read_sealed(&self.path(id), &self.key(id)).expect("Cannot authenticate message"),
         );
-        serde_json::from_slice(&bytes).expect("Invalid message record")
+        let mut m: Message = serde_json::from_slice(&bytes).expect("Invalid message record");
+        m.strip_legacy_labels();
+        m
     }
     pub fn remove(&self, id: usize) {
         fs::remove_file(self.path(id)).expect("Cannot expire message");
@@ -195,7 +254,26 @@ pub fn change(env: &serde_json::Value) -> Option<(String, Change)> {
     } else {
         return None;
     };
-    Some((chat.to_owned(), change))
+    let chat = if dm["groupInfo"]["groupId"].is_string() {
+        if !matches!(
+            crate::signal::Thread::of(chat),
+            crate::signal::Thread::Group(_)
+        ) {
+            return None;
+        }
+        chat.to_owned()
+    } else {
+        let aci = if sync.is_object() {
+            sync["destinationUuid"].as_str()
+        } else {
+            env["sourceUuid"].as_str()
+        };
+        if !dm["groupInfo"].is_null() || !crate::signal::is_aci(aci.unwrap_or(chat)) {
+            return None;
+        }
+        crate::signal::dm_chat(chat, aci)
+    };
+    Some((chat, change))
 }
 
 #[cfg(test)]

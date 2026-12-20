@@ -11,6 +11,10 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
+/// This error is returned only before writing any bytes. Other failures
+/// may have happened after delivery and must not trigger a duplicate send.
+pub const DEFERRED: &str = "Signal delivery deferred";
+
 /// Where the daemon listens: `signal-cli daemon --socket PATH` or `--tcp HOST:PORT`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Endpoint {
@@ -111,6 +115,17 @@ impl Rpc {
 
     /// Call `method` with `params`, a JSON object (or `Value::Null` for none).
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_when(method, params, |_| true)
+    }
+
+    /// Validate under the connection lock, after serializing a potentially
+    /// large attachment, immediately before committing bytes to the socket.
+    pub fn call_when(
+        &mut self,
+        method: &str,
+        params: Value,
+        current: impl FnOnce(&mut Self) -> bool,
+    ) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         let mut request = json!({"jsonrpc": "2.0", "method": method, "id": id});
@@ -119,6 +134,9 @@ impl Rpc {
         }
         let line = Zeroizing::new(request.to_string() + "\n");
         drop(request);
+        if !current(self) {
+            return Err(DEFERRED.into());
+        }
         self.conn
             .write_all(line.as_bytes())
             .and_then(|_| self.conn.flush())
@@ -136,8 +154,9 @@ impl Rpc {
             if msg["id"].as_u64() == Some(id) {
                 let err = &msg["error"];
                 if !err.is_null() {
-                    let text = err["message"].as_str().unwrap_or("unknown error");
-                    return Err(format!("{}: {}", method, text));
+                    // signal-cli can echo a parameter or a contact label here.
+                    let code = err["code"].as_i64().unwrap_or_default();
+                    return Err(format!("{method}: Signal RPC error {code}"));
                 }
                 return Ok(msg["result"].clone());
             }
@@ -164,11 +183,50 @@ impl Rpc {
         }
     }
 
+    /// Include messages that arrived during a blocking provider request,
+    /// even if we haven't needed a Signal RPC since. Preserve delivery order.
+    /// A partial notification, overloaded stream or socket failure cannot
+    /// establish that the context is still valid.
+    pub fn queued(&mut self, predicate: impl Fn(&Value) -> bool) -> bool {
+        if self.pending.iter().any(|entry| predicate(&entry.read())) {
+            return true;
+        }
+        if self
+            .conn
+            .set_read_timeout(Duration::from_millis(1))
+            .is_err()
+        {
+            return true;
+        }
+        let mut blocked = true;
+        for _ in 0..512 {
+            match self.read_message() {
+                Ok(Some(n)) if !n["method"].is_null() => {
+                    self.pending.push_back(crate::crypto::Private::new(&n));
+                    if predicate(&n) {
+                        break;
+                    }
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => {
+                    blocked = !self.buf.is_empty();
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        self.conn.set_read_timeout(self.tick).is_err() || blocked
+    }
+
     /// Drain an already-arrived event without waiting a full tick. The normal timeout is
     /// restored even when reading fails, so periodic waits behave exactly as before.
     pub fn next_event_now(&mut self) -> Result<Event, String> {
+        self.next_event_for(Duration::from_millis(1))
+    }
+
+    pub fn next_event_for(&mut self, timeout: Duration) -> Result<Event, String> {
         self.conn
-            .set_read_timeout(Duration::from_millis(1))
+            .set_read_timeout(timeout)
             .map_err(|e| e.to_string())?;
         let result = self.next_event();
         let restored = self
@@ -238,6 +296,39 @@ mod tests {
 
     /// The daemon may push notifications between a request and its response.
     #[test]
+    fn disclosure_check_preserves_pending_and_fresh_notifications() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let mut rpc = Rpc {
+            conn: Conn::Unix(reader),
+            buf: vec![],
+            next_id: 0,
+            tick: Duration::from_millis(10),
+            pending: VecDeque::new(),
+        };
+        writer
+            .write_all(b"{\"method\":\"receive\",\"n\":1}\n{\"method\":\"receive\",\"n\":")
+            .unwrap();
+        assert!(rpc.queued(|n| n["n"] == 2));
+        writer.write_all(b"2}\n").unwrap();
+        assert!(rpc
+            .call_when("send", json!({"message":"withdrawn"}), |r| !r
+                .queued(|n| n["n"] == 2))
+            .is_err());
+        writer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            writer.read(&mut [0u8; 1]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(!rpc.queued(|n| n["n"] == 3));
+        for i in [1, 2] {
+            let Event::Notification(n) = rpc.next_event().unwrap() else {
+                panic!()
+            };
+            assert_eq!(n["n"], i);
+        }
+    }
+
+    #[test]
     fn test_call_queues_interleaved_notifications() {
         let path = sock_path("interleave");
         let listener = UnixListener::bind(&path).unwrap();
@@ -301,7 +392,11 @@ mod tests {
         let mut rpc =
             Rpc::connect(&Endpoint::Unix(path.clone()), Duration::from_millis(20)).unwrap();
         let err = rpc.call("send", json!({"groupId": "x"})).unwrap_err();
-        assert!(err.contains("Invalid group id"), "{}", err);
+        assert!(
+            err.contains("error -1") && !err.contains("Invalid group id"),
+            "{}",
+            err
+        );
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
     }

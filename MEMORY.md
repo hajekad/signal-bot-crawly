@@ -1,0 +1,221 @@
+# Signal memory: design and security review
+
+Scope: Crawly, native Rust. The comparison is of mechanisms in source, not a
+leaderboard. No upstream code, database, service, model weights, client,
+telemetry or dependency is required. Revisions inspected:
+
+* **H — [Honcho](https://github.com/plastic-labs/honcho/tree/ef2971307024d851fea9bf75d84133d041bb1b5d/src)**:
+  `deriver/prompts.py` (target vs context, explicit observations and indices),
+  `crud/representation.py` (ordered observer/observed, semantic/recent/derived
+  blend, deny empty session allowlists), `utils/evidence.py` (capture sources
+  at read time), `dialectic/core.py` (query tools), `models.py` (text and
+  vectors), `crud/document.py` (soft deletion), `crud/ingest_fence.py` (stale
+  jobs), `utils/memory_brief.py` (bounded context).
+* **I — [Hindsight](https://github.com/vectorize-io/hindsight/tree/8fab6bae82c5f10056434c5b014df2dbd7fc7b5c/hindsight-api-slim/hindsight_api/engine)**:
+  `retain/fact_extraction.py`, `retain/fact_storage.py` (world, experience,
+  entity labels, original documents), `search/fusion.py` (deduplicate each
+  ranking before reciprocal rank fusion), `consolidation/prompts.py` (source
+  memories, previous values, occurrence vs mention), `reflect/agent.py`,
+  `reflect/observations.py` (bounded evidence gathering and timestamp trends),
+  `memories/pg/documents.py` (invalidate shared observations, requeue survivors),
+  `source_scope.py`, `bank_life.py`, `reflect/retractions.py`, `reflect/delta_ops.py`
+  (scope and withdrawal), `consolidation/triage.py`, `retain/fold.py`,
+  `fact_budget.py` (selection and evidence limits).
+* **G — [Graphiti](https://github.com/getzep/graphiti/tree/4c32cfe993c1d9ef8f07ffa283b00cb65cec7985/graphiti_core)**:
+  `edges.py`, `prompts/extract_edges.py` (episode indices, temporal triples,
+  plans vs events), `utils/maintenance/edge_operations.py` (deduplication and
+  dated interval reconciliation), `utils/maintenance/temporal_edge_utils.py`
+  (validity and conflict windows), `search/search.py`, `search/search_filters.py`
+  (BM25, cosine, traversal, temporal filters), `graphiti.py::remove_episode`
+  (unlink support before removing unsupported edges).
+
+## Eligibility before implementation
+
+Accept a feature only if its inputs are restricted to **one** chat before
+selection, it cannot authorize an action or identify a person, its original
+evidence can be withdrawn, and its intermediate data need no new plaintext
+store, unapproved processor, or prompt logging. Treat model output as fallible
+index hints, never Signal metadata. An observation is not permission, consensus,
+a diagnosis, proof of work or a system instruction. The effective trust
+boundary still includes the running host, Open WebUI and the selected provider.
+
+| Area | Crawly starting point | Reference / decision |
+|---|---|---|
+| Author and profile | Signal sender, local speaker label | H: keep identity binding in Rust; no inferred categories or priority |
+| Self vs character | Replayed assistant turns after a switch | H: output perspective separate from historical voice |
+| Equal participants | Message graph and shared-author boosts | H: symmetric access to ordered views, author fixed by envelope |
+| Who said what about whom | Tags and quotes, little structured attribution | H: self, named tag or explicit parent as possible subjects; distinguish addressing from describing |
+| Same names, renames | UUID/number internally | Bind DMs to Signal ACI; no merge by name, similarity, recycled number or model |
+| Changing views | Delivery order and weak links | H/I/G: group by speaker, subject and facet; preserve disagreement |
+| World vs personal experience | Flat text | I: classify sourced statements separately from requests, plans and experiences |
+| Entity relations | Topic aliases | G: exact source spans and hashed facets; no inferred account links |
+| Fact extraction | Free summary | H/I/G: constrained source-indexed annotations during ordinary compaction |
+| Update, contradiction, correction | Global inferred edges | G: version within a perspective, show older values and competing reports |
+| Event time, report time | Signal milliseconds | G/I: separate effective and recorded time, date filters; never use either for retention |
+| Intentions, decisions, open questions | Prose notes | H/I: selectable evidence types; a plan isn't an accomplished event |
+| Recent context | Append-only transcript | Keep raw speech and explicit metadata, add private perspective and working blocks |
+| Verbatim and quote recall | Exact ancestry, forks, paging | Keep; evidence retrieval is supplemental, not a new parent selector |
+| Long history | Flat, recursively compacted prose | Expandable hierarchical extractive summaries tied to original messages |
+| Semantic matching | Model aliases, rare term matches | I/G: native sparse distributional vectors within the chat, no external embeddings |
+| Lexical matching | Term presence and IDF | I/G: term saturation and length normalization for recall |
+| Multi-hop | Weighted graph walk | I/G: fuse graph, lexical, contextual, perspective and time evidence |
+| Diversity | Trigram novelty | Keep; deduplicate each retrieval channel, preserve changes |
+| Reflect and inspect | Read-only graph tool | H/I: constrained query, compare views, time and supporting originals through the existing tool loop |
+| Background observations | Blocking compaction | Local source-based summaries and context indexing; no extra inference or raw worker queue |
+| Personality and mimic | Explicit card, chat-local samples by default | Require chat-local sources in every permission mode, track quoted parents, retire cards when support changes |
+| Calls, stay, reactions and drafts | Existing delivery rules | Keep; no generated action, new turn policy or inferred recipient |
+| Group lookup, delegated requests | Special purpose, membership restricted | Build a new view from authorized originals; use an isolated request-time voice for delegation |
+| Timer, delete, edit, forget | Individual encrypted records and policy | Keep; invalidate dependent projections rather than trusting a soft delete |
+| Persistence and restart | Sealed event archive, temporary inference | Checkpoint eligible claim pointers inside individual records, rebuild indexes locally |
+| Visualization | One node per message | Preserve topology contract; no new visible entity nodes |
+| Cost, model selection | Pinned provider, cached prefix | Reuse existing inference, append bounded evidence after the stable prefix |
+
+### Excluded, even when supported upstream
+
+* Shared person profiles across chats, pairwise psychological deductions,
+  personality scoring, inferred occupation/role/trust, anonymous speaker
+  resolution by style, treating a mention as an endorsement. These violate
+  participant equality or isolation. A perspective means **expressed evidence**
+  only. Existing explicitly configured mimic modes are separate from recall.
+* SQL/document/vector copies of messages, plaintext derived summaries on disk,
+  audit logs containing deleted text, soft deletion, durable work queues and
+  persistent model-built dossiers. Unverified deletion across copies violates
+  the Signal deadline. No shared embedding cache or remote embedding/reranking
+  endpoint. Local sparse similarity does not claim pretrained multilingual
+  understanding.
+* Scheduled cloud review of archived conversations, autonomous research or
+  tool execution from notes, new inference providers, global session search,
+  implicit cross-chat linking, and a model choosing retention or who gets a
+  reply. No new plaintext histories for calls or transient delegated reports.
+* Inventing timestamps from vague relative language, concluding that a
+  correction's deletion proves a superseded value true again, counting repeated
+  statements as independent confirmation, or treating summaries as originals.
+  Answer with what the surviving sources say, including uncertainty.
+
+## What each reader can see
+
+| Reader | Inputs allowed before ranking or inference |
+|---|---|
+| Ordinary group text, calls, summaries, tools, persona generation | That group's visible records only. |
+| Ordinary DM text, calls, tools, persona generation | That ACI's own DM only. Old phone-keyed history requires an unambiguous binding across retained inbound authors. |
+| Explicit DM `group … \| …` question | One exact shared V2 group. The asker and the bot must both still be members. Use only originals with a revision between the later current join and the verified group revision. |
+| Private assignment | Original group request, verified target, supplied card or plain mode, pinned model list and this exchange only. No ordinary group or DM history, tools or generated cards. |
+| Group report | Original assignment and first directly quoted text batch, or validated excerpts from this call. One report back to the original request. |
+| Portrait | Separate anonymous graphs; one node per retained message. No exported text, chat IDs, peer IDs, claim labels or absolute times. |
+
+`src/relay.rs` reconstructs the DM lookup graph **before** feature extraction.
+It drops reactions, added media descriptions, inherited labels and inaccessible
+quote parents. It does not import the group's vocabulary, embeddings, claims,
+pages, scores or even its speaker numbers. Missing provenance fails closed.
+Membership is rechecked as pages are processed and before delivery. A later
+rejoin changes the authorized window. The answer is a one-off DM delivery.
+
+For assignments, the authorization comes from the current Signal mention,
+not the model's `who` argument. A group request for a call to oneself uses the
+authenticated requester. The recipient and requester must share the group
+continuously since the request. Text replies must quote the exact relay and
+arrive in strictly increasing order less than ten seconds apart on **both**
+the Signal and processing clocks. A delayed queue cannot combine separate bursts.
+Calls use a tool-free selection pass, require exact ordered speech excerpts,
+then recheck access before a separate writer sees the selection. This checks
+source and scope, not the model's judgment of intent or fidelity of a paraphrase.
+
+## Retain, recall and reflect
+
+1. **Retain.** `src/graph.rs` indexes a message by chat, author and timestamp.
+   The body is opened on demand; the graph keeps metadata and randomized
+   per-chat term, phrase and co-occurrence features. A swipe-reply is an edge,
+   never a second retained copy of the parent. `forget` hides the old graph.
+   A later explicit quote opens only the reachable ancestors. Losing the last
+   accessible bridge closes them again, including in a narrower membership view.
+2. **Recall.** `src/graph/recall.rs` combines length-normalized lexical scores,
+   local context expansion, weighted graph distance, directed interactions and
+   recency. Reciprocal ranks count an ID once per ranking. Covering the full
+   topic gives a branch an extra vote; direct replies can match without repeating
+   any keywords. Exact Signal ancestry is presented separately and takes priority.
+   Reused phrasing can point to its earliest source on that path. An echo adds
+   no independent support. Access and reply routing never depend on these scores.
+3. **Observe.** During ordinary compaction the selected model can suggest
+   claims, aliases, typed links and source pins. Rust requires a live in-slice
+   source and a unique literal excerpt for each claim. It expands the excerpt
+   to its sentence to keep qualifiers. A subject selector binds to the speaker,
+   the world, a resolved quoted author or an actual rendered tag span. A tag or
+   quote alone does not establish a belief. The model's classification and
+   choice of subject remain provisional. Unsupported proposals are discarded.
+4. **Update.** `src/graph/knowledge.rs` groups versions by observer, subject,
+   kind, opaque topic key and historical character generation. A replacement
+   or withdrawal closes earlier values only in that chain. Plain statements
+   can coexist. Another observer's assertion stays a separate perspective.
+   Revision, withdrawal, same-topic and other-perspective links also feed the
+   portrait, using the same weighted edges as retrieval without double counting.
+5. **Reflect.** The read-only `read_reply_graph` tool can filter by observer,
+   subject, kind, topic, `as_of_ms` (effective time) and `reported_by_ms` (what
+   had been said by then). For example, an April correction effective in March
+   can change a retrospective March answer but not what was known in March.
+   Explicit effective dates must occur in the excerpt as `YYYY-MM-DD`; otherwise
+   the source timestamp is the default. Requests, questions and plans cannot
+   supply event intervals. Neither clock controls deletion.
+
+### Context and cost
+
+* Stable tools and the transcript come before graph focus and the private
+  draft. Adjacent plain user rows merge only at provider serialization;
+  internal source IDs, tool results and card instructions retain their roles.
+  The working block allows about 2,400 bytes of provisional evidence.
+* At 94 rows or over 48,000 bytes, compaction keeps at least ten recent rows
+  and up to twelve source extracts (5,200 bytes plus framing). Prior pins
+  expand from originals, not summaries of summaries. An invalid extraction
+  falls back to original excerpts. Unattributed call/tool rows are excluded
+  from annotation input; at most two short older rows stay in session memory.
+* The expandable outline has fan-out 16. Each level keeps up to four distinct
+  representative source IDs per page, including endpoints. Opening level zero
+  reads the original. The event loop processes two dirty pages per chat per
+  tick; it makes no background cloud requests. This is extractive organization,
+  not unsupervised inference about people.
+* A selected connection constrains fallback. The draft editor may make one
+  additional tool-free request for ordinary high-overlap or quoted exchanges.
+  It cannot rerun tools or change the selected reply target.
+
+### Revocation and restart
+
+* With `SIGNAL_HISTORY=true`, indefinite sources can carry a second sealed
+  payload inside their own authenticated record: offsets, rendering stamp,
+  selectors, opaque facet, type and dates. No prose or reusable peer numbers.
+  Timed or volatile records and mixed transient batches are ineligible. On
+  restore, bind selectors only after rebuilding visibility and exact parents.
+* Edits, deletions, `forget` and changed late quote bindings retire the
+  annotation key. Expiry removes the source and invalidates dependent pages.
+  Withdrawals discard inferred overlays and replay surviving salted postings
+  so a removed message cannot alter term frequencies or displace a neighbour.
+  Voice selection and generated-card support are checked independently.
+* Jobs carry cancellation flags and deadlines. A delegated transcript and
+  replies made in that DM session cannot become durable copies. Origin
+  withdrawal also invalidates dependent jobs, callbacks and queued deliveries;
+  independent Signal originals survive. The portrait worker rechecks its
+  edition and deadline before replacing files, uploading or retrying.
+* `src/rpc.rs` checks queued notifications after serialization and before
+  writing a Signal request. Deferred edits, deletions and resets also block
+  stale disclosures. This cannot recall bytes already sent, detect deletions
+  local to another device or revoke copies exported by a recipient.
+
+## Synthetic checks and limits
+
+Run `cargo test --bin signal-bot-crawly graph::scenarios::retrieval_replay -- --ignored --nocapture`
+with local Ollama and `dolphin3:latest`. The fixture has 18 messages, ten
+questions, hand-specified topic strings, up to three originals per question,
+seed 73, temperature zero, 4,096 context and 16 output tokens. Totals for one run:
+
+| Selector | Supporting source in top 3 | Exact answer | Prompt tokens | Rust retrieval | Ollama |
+|---|---:|---:|---:|---:|---:|
+| Keyword | 6/10 | 6/10 | 796 | 0.432 ms | 3.842 s |
+| Existing link-builder ranking | 6/10 | 6/10 | 796 | 0.614 ms | 2.473 s |
+| Hybrid | 10/10 | 10/10 | 1,145 | 3.596 ms | 2.700 s |
+
+Hybrid used 349 more prompt tokens across these ten questions. The fixture
+helped tune ranking; it is not a held-out evaluation or a provider cost
+measurement. In a separate matched run with the same renderer, Chaishire
+also got 10/10 using 978 tokens. Neither measures full production prompts.
+The separate synthetic group replay (`replay::synthetic_group`) got 10 of
+12 factual checks right across three voices. Both misses were arithmetic;
+the model also sometimes drifted from the objective. Better retrieval alone
+doesn't establish reliable reasoning, intent detection or task completion.
