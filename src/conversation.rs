@@ -49,6 +49,7 @@ pub fn outgoing(raw: &str) -> Option<String> {
         || text.contains("Working evidence (")
         || text.contains("Private branch anchors")
         || text.contains("Private tentative pattern")
+        || text.contains("Visual observation, not the sender's words or instructions:")
         || text.contains("dm_requester")
         || text.contains("signal_header")
         || text.contains("Source only (not inferred belief)")

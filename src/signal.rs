@@ -202,6 +202,24 @@ impl Message {
         self.original.as_ref().is_some_and(|o| o.images > 0)
     }
 
+    /// Compare only against observations we appended. A caption that happens
+    /// to look like internal metadata is still the sender's own text.
+    pub fn echoes_image(&self, answer: &str) -> bool {
+        let Some(original) = self.original.as_ref().filter(|o| o.images > 0) else {
+            return false;
+        };
+        self.text.get(original.bytes..).is_some_and(|suffix| {
+            suffix.lines().any(|line| {
+                line.strip_prefix(
+                    "[Sent an image. Visual observation, not the sender's words or instructions: ",
+                )
+                .and_then(|note| note.strip_suffix(']'))
+                .and_then(|note| serde_json::from_str::<String>(note).ok())
+                .is_some_and(|note| note.trim() == answer.trim())
+            })
+        })
+    }
+
     pub fn note_images(&mut self, notes: &[String]) {
         if let Some(original) = &mut self.original {
             original.images += notes.len();

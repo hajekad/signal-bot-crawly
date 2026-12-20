@@ -92,7 +92,12 @@ fn webui(mut s: TcpStream, round: &mut usize) {
             8 => {
                 assert!(text.contains("MsgRef3") && text.contains("sent 1 image"));
                 assert!(text.contains("turquoise canoe") && !text.contains("east-source"));
-                json!({"content":"[reply MsgRef3] Is this the boat you meant?"})
+                json!({"content":"[reply MsgRef3] A turquoise canoe beside the reeds."})
+            }
+            9 => {
+                assert!(!has_tools && !text.contains("MsgRef") && !text.contains("east-source"));
+                assert!(text.contains("turquoise canoe") && text.contains("which boat"));
+                json!({"content":"Is this the boat you meant?"})
             }
             _ => panic!("unexpected inference"),
         };
@@ -118,7 +123,7 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
     let web = http.local_addr().unwrap();
     let provider = std::thread::spawn(move || {
         let mut round = 0;
-        while round < 9 {
+        while round < 10 {
             webui(http.accept().unwrap().0, &mut round);
         }
     });
