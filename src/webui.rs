@@ -571,7 +571,9 @@ pub fn chat(
         ChatMessage::new("system", system_prompt),
         ChatMessage::new("user", user_message),
     ];
-    complete(host, port, api_key, model, &messages, Some(0.3))
+    complete(host, port, api_key, model, &messages, Some(0.3)).and_then(|s| {
+        crate::conversation::outgoing(&s).ok_or_else(|| "Invalid chat reply format".into())
+    })
 }
 
 /// Search the web via Open WebUI's SearXNG integration.

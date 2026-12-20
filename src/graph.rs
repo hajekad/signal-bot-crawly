@@ -405,7 +405,10 @@ impl Graph {
             .map_or_else(|| name.into(), |n| format!("{name} (p{n})"))
     }
     pub fn header(&self, m: &Message) -> String {
-        let label = self.id(m).map(|id| format!("M{id} ")).unwrap_or_default();
+        let label = self
+            .id(m)
+            .map(|id| format!("MsgRef{id} "))
+            .unwrap_or_default();
         let mut header = format!(
             "{label}{} at {}",
             self.person(identity(m), sender_label(m)),
@@ -415,7 +418,7 @@ impl Graph {
             if let Some(id) = self.resolve(q) {
                 let p = &self.nodes[&id];
                 header.push_str(&format!(
-                    " replying to {} at {} M{id}",
+                    " replying to {} at {} MsgRef{id}",
                     self.person(identity(p), sender_label(p)),
                     q.id
                 ));
@@ -814,11 +817,11 @@ impl Graph {
             } else {
                 (b, a)
             };
-            label = format!("M{child} quotes M{parent}");
+            label = format!("MsgRef{child} quotes MsgRef{parent}");
             w += 3.;
         }
         if !kind.is_empty() {
-            label.push_str(&format!(" M{new} {kind} M{old}"));
+            label.push_str(&format!(" MsgRef{new} {kind} MsgRef{old}"));
         }
         if [(a, b), (b, a)].iter().any(|&(from, to)| {
             self.nodes[&from]
@@ -953,7 +956,7 @@ mod tests {
         let graph = archive.graph("g");
         let near = graph.nearest(&HashSet::from([4]));
         assert_eq!(near.iter().map(|x| x.0).collect::<Vec<_>>(), [2, 1, 3]);
-        assert_eq!(near[1].1.trim(), "M2 supersedes M1 w=2.00 d=0.83");
+        assert_eq!(near[1].1.trim(), "MsgRef2 supersedes MsgRef1 w=2.00 d=0.83");
         assert!(near[2].1.contains("related_to"));
         assert_eq!(graph.parent(4), Some(2));
         assert_eq!(graph.parent(2), None);

@@ -730,7 +730,7 @@ impl Voicer {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.tx.as_ref()?;
         let rest = std::mem::take(&mut st.buf);
-        if !rest.trim().is_empty() {
+        if !st.held && !rest.trim().is_empty() {
             self.send(&mut st, &rest);
         }
         st.tx = None;
