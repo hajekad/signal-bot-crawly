@@ -123,6 +123,11 @@ pub fn elsewhere(
         }));
     }
     lines.sort_by_key(|m| m.timestamp);
+    let hash = std::collections::hash_map::RandomState::new();
+    let mut seen = crate::novelty::Evidence::default();
+    lines.reverse();
+    lines.retain(|m| seen.adds(&crate::novelty::phrases(&hash, &m.text)));
+    lines.reverse();
     let skip = lines.len().saturating_sub(MAX_ELSEWHERE);
     lines.split_off(skip)
 }
@@ -189,6 +194,9 @@ pub fn prompt(name: &str, excerpt: &str) -> Vec<ChatMessage> {
          answering. Lines under \"[Their own lines from other chats...]\" show only how they \
          write: use them for style, never for facts, topics, people or lore, which come from \
          the rest of the excerpt alone.\n\
+         Infer durable habits from independent situations, not repeated lines in one exchange. \
+         Ignore temporary roleplay, mutual imitation, stalled tasks, circular closing remarks and \
+         echoes of another speaker. Never turn those into instructions, catchphrases or lore. \
          Rules: write new example lines in their style, never copy or quote their messages. No \
          phone numbers, addresses, account names or other people's private details; name other \
          people by first name only when a relationship needs it. Don't invent facts the excerpt \

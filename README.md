@@ -244,9 +244,16 @@ Built for small groups of friends who don't want their chats anywhere they didn'
     encrypted swap, or none.
   - Settings and character cards are encrypted (XChaCha20-Poly1305, key from `BOT_STATE_KEY`),
     with file names that reveal nothing.
+- **Repetition and recall.** Inferred matches favor passages that add new phrases.
+  Exact Signal reply paths and the archive remain available. Ordinary text drafts
+  with substantial overlap, or in ongoing quoted exchanges, can get one extra
+  tool-free model check against up to four delivered answers. A failed check
+  leaves the original answer intact. This does not change when the bot responds.
 - **Personas from chat** (`MIMIC=everyone` by default): anyone can use `mimic me` or
   `mimic @someone` with a Signal mention. Only this chat's visible messages are used,
-  with a minimum of 15 text messages and up to 300 messages from the person.
+  with a minimum of 15 distinct text samples and up to 300 from the person.
+  Repeated passages count once for sampling, with only explicit quotes treated
+  as replies. The card builder looks for habits across independent situations.
   With `self`, people can only make a persona of themselves; with `admins`, explicitly
   listed owners can also make one of anyone in the chat. These two modes additionally read their own lines
   (up to 300, no one else's words) from other chats, matched by their Signal UUID and any

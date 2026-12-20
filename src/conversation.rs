@@ -146,6 +146,7 @@ impl ChainPages {
         messages: &[ChatMessage],
         chat: &str,
         graph: &Graph,
+        used_tools: &std::cell::Cell<bool>,
     ) -> Result<String, String> {
         let tool = json!({"type":"function","function":{
             "name":"read_reply_graph","description":"Read retained messages in this chat only. By default follow this turn's quote graph. Use beginning=true for the earliest available conversation or topic for earlier related discussions. Page numbers start at 1.",
@@ -162,6 +163,7 @@ impl ChainPages {
                 tweak: &|_| {},
                 on_text: None,
                 run: &|name, args| {
+                    used_tools.set(true);
                     (name == "read_reply_graph").then(|| {
                         self.read(graph, args)
                             .unwrap_or_else(|| "Unknown page".into())

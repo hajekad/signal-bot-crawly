@@ -40,6 +40,7 @@ pub struct Graph {
     people: HashMap<String, usize>,
     hash: RandomState,
     words: HashMap<u64, Vec<usize>>,
+    phrases: HashMap<usize, Vec<u64>>,
     concepts: HashMap<u64, Vec<usize>>,
     links: BTreeMap<(usize, usize), (&'static str, f64)>,
 }
@@ -116,6 +117,7 @@ impl Archive {
         g.recalled.clear();
         g.links.clear();
         g.words.clear();
+        g.phrases.clear();
         g.concepts.clear();
         self.revision += 1;
         self.save_policy(chat);
@@ -298,6 +300,8 @@ impl Graph {
         self.nodes.insert(id, m);
     }
     fn index_terms(&mut self, id: usize, m: &Message) {
+        self.phrases
+            .insert(id, crate::novelty::phrases(&self.hash, &m.text));
         for (other, strength) in self.matches(m, id).into_iter().take(3) {
             self.link(id, other, ("related_to", strength));
         }
@@ -310,6 +314,7 @@ impl Graph {
             self.files.as_ref().unwrap().remove(id);
         }
         self.sizes.remove(&id);
+        self.phrases.remove(&id);
         let m = self.nodes.remove(&id).unwrap();
         self.deadlines.remove(&(retention::deadline(&m), id));
         self.recalled.remove(&id);
@@ -549,8 +554,26 @@ impl Graph {
             }
             let mut order: Vec<_> = rank.into_iter().collect();
             order.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
-            for (i, (id, mass)) in order
+            let mut seen = crate::novelty::Evidence::default();
+            let mut distinct = Vec::new();
+            let mut copies = Vec::new();
+            for (id, mass) in order {
+                if self.phrases.get(&id).is_none_or(|keys| seen.adds(keys)) {
+                    distinct.push((id, mass));
+                    if before != usize::MAX && distinct.len() == 6 {
+                        break;
+                    }
+                } else {
+                    copies.push((id, mass * 0.1))
+                }
+            }
+            // In a recurring thread keep a route back to its first occurrence.
+            if before != usize::MAX {
+                copies.reverse();
+            }
+            for (i, (id, mass)) in distinct
                 .into_iter()
+                .chain(copies)
                 .take(if before == usize::MAX { usize::MAX } else { 6 })
                 .enumerate()
             {
@@ -602,6 +625,9 @@ impl Graph {
     /// but never changes the directed Signal path returned by `path`.
     pub fn nearest(&self, seeds: &HashSet<usize>) -> Vec<(usize, String)> {
         let mut nearby = Vec::new();
+        let mut seen = crate::novelty::Evidence::default();
+        let mut origin = None;
+        let mut visits = 0;
         walk(
             seeds.iter().copied(),
             |id| {
@@ -618,6 +644,17 @@ impl Graph {
             },
             |cost, id, via| {
                 if id != via {
+                    visits += 1;
+                    let correction = self
+                        .links
+                        .get(&(id, via))
+                        .is_some_and(|(kind, _)| matches!(*kind, "supersedes" | "contradicts"));
+                    if !correction && self.phrases.get(&id).is_some_and(|keys| !seen.adds(keys)) {
+                        if origin.is_none_or(|(old, _, _)| id < old) {
+                            origin = Some((id, via, cost));
+                        }
+                        return visits < NEIGHBORS * 8;
+                    }
                     let (relation, w) = self.connection(id, via);
                     nearby.push((
                         id,
@@ -627,12 +664,21 @@ impl Graph {
                 nearby.len() < NEIGHBORS
             },
         );
+        if nearby.len() < NEIGHBORS {
+            if let Some((id, via, cost)) = origin {
+                let (relation, w) = self.connection(id, via);
+                nearby.push((
+                    id,
+                    format!("{relation} w={w:.2} d={:.2}", cost as f64 / 1e6),
+                ));
+            }
+        }
         nearby
     }
 
     /// What `who` said in this chat that is still visible and unexpired, oldest first, each
-    /// with what it answered: the quoted message, else the latest earlier one by someone else.
-    /// At most `limit`, the most recent.
+    /// with its explicit quote, never a guess based on adjacency. Take the
+    /// newest distinct samples so one looping exchange cannot fill the card.
     pub fn spoken_by(
         &self,
         who: &[&str],
@@ -641,24 +687,25 @@ impl Graph {
     ) -> Vec<(Option<Message>, Message)> {
         let live = |id: &usize, m: &Message| self.visible(*id) && retention::deadline(m) > now;
         let mut said = Vec::new();
-        let mut before: Option<usize> = None;
-        for (&id, m) in &self.nodes {
+        let mut seen = crate::novelty::Evidence::default();
+        for (&id, m) in self.nodes.iter().rev() {
+            if said.len() >= limit {
+                break;
+            }
             if !live(&id, m) {
                 continue;
             }
-            if who.contains(&identity(m)) {
+            if who.contains(&identity(m))
+                && self.phrases.get(&id).is_none_or(|keys| seen.adds(keys))
+            {
                 let answered = self
                     .parent(id)
-                    .filter(|p| *p != id && self.nodes.get(p).is_some_and(|pm| live(p, pm)))
-                    .or(before);
+                    .filter(|p| *p != id && self.nodes.get(p).is_some_and(|pm| live(p, pm)));
                 said.push((answered, id));
-            } else {
-                before = Some(id);
             }
         }
-        let skip = said.len().saturating_sub(limit);
         said.into_iter()
-            .skip(skip)
+            .rev()
             .map(|(answered, id)| (answered.map(|a| self.message(a)), self.message(id)))
             .collect()
     }
@@ -884,6 +931,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_turns_cannot_fill_the_topic_page_or_mimic_sample() {
+        let mut a = Archive::default();
+        for ts in 1..=32 {
+            a.insert(
+                "room",
+                Message {
+                    sender: "member".into(),
+                    timestamp: ts,
+                    text: if ts == 1 {
+                        "train tickets are refundable"
+                    } else {
+                        "the train will arrive when it arrives"
+                    }
+                    .into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let g = a.graph("room");
+        let page = g.lookup(Some("train"), 0).unwrap();
+        assert!(page.lines().take(2).any(|s| s.contains("refundable")));
+        let sample = g.spoken_by(&["member"], 33, 10);
+        assert_eq!(sample.len(), 2);
+        assert_eq!(sample[0].1.timestamp, 1);
+        assert_eq!(g.nodes.len(), 32);
+    }
+
+    #[test]
     fn spoken_by_pairs_each_message_with_what_it_answered() {
         let mut archive = Archive::default();
         let say = |timestamp: i64, who: &str, text: &str, quote: Option<i64>| Message {
@@ -912,9 +987,9 @@ mod tests {
         assert_eq!(
             pairs,
             [
-                (Some("dinner?"), "pizza"),
+                (None, "pizza"),
                 (Some("dinner?"), "yes to dinner"),
-                (Some("sure"), "and the movie"),
+                (None, "and the movie"),
             ]
         );
         // The limit keeps the most recent; other people's messages are never subjects

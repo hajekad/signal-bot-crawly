@@ -11,6 +11,7 @@ mod json;
 mod mcp;
 mod memory;
 mod mimic;
+mod novelty;
 mod portrait;
 mod relay;
 mod retention;
@@ -1226,12 +1227,18 @@ fn main() {
                     history
                 };
                 messages[0].content.push_str(conversation::GRAPH_RULES);
+                messages[0].content.push('\n');
+                messages[0].content.push_str(novelty::GUIDANCE);
                 let clean = |text: &str| {
                     let reply = persona.as_ref().map(|card| card.clean_reply(text));
                     conversation::outgoing(reply.as_deref().unwrap_or(text))
                 };
-                let answer = agent::with_assignment(msg,||pages.complete(&model, &messages, chat, &archive.chats[chat])).and_then(|text| {
+                let used_tools=std::cell::Cell::new(false);
+                let answer = agent::with_assignment(msg,||pages.complete(&model, &messages, chat, &archive.chats[chat],&used_tools)).and_then(|text| {
                     if let Some(reply) = clean(&text) {
+                        if !used_tools.get() && deadline>retention::now() {
+                            if let Some(new)=review_reply(&model,turn,&log,&reply,clean){return Ok(new)}
+                        }
                         return Ok(reply);
                     }
                     // Retry without tools so completed actions cannot repeat.
@@ -1722,6 +1729,51 @@ const DM_REACT_HINT: &str = "New messages are numbered #N. Normally write one pl
      the whole current conversation; to quote a specific message instead, start with [reply #N]. \
      You can react to their message with any emoji, like people do, when it fits: write [react 😂] \
      anywhere in your answer. An answer can be just a reaction when that says it all.";
+
+/// Only ordinary text can be revised. Preserve the selected reply target;
+/// commands, reactions, alternate branches and tool results are not edits.
+fn review_reply(
+    model: &str,
+    turn: &Pending,
+    log: &[memory::ChatMessage],
+    reply: &str,
+    clean: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if reply.contains(['@', '/', '{']) || reply.contains("[react") {
+        return None;
+    }
+    let previous: Vec<_> = log
+        .iter()
+        .rev()
+        .filter(|m| m.role == "assistant")
+        .take(4)
+        .map(|m| m.content.as_str())
+        .collect();
+    let candidates = turn.candidates();
+    let parsed = parse_answer(reply, &candidates);
+    let msg = turn.target();
+    if parsed
+        .reply_to
+        .is_some_and(|m| m.timestamp != msg.timestamp || m.sender != msg.sender)
+    {
+        return None;
+    }
+    let prefix = reply.strip_suffix(&parsed.text)?;
+    let request = novelty::review_request(&msg.text, &parsed.text, &previous, msg.quote.is_some())?;
+    let raw = agent::complete_plain(
+        model,
+        &[memory::ChatMessage::new("user", &request)],
+        Some(0.1),
+    )
+    .ok()?;
+    let safe = clean(&novelty::revision(
+        &raw,
+        &msg.text,
+        &parsed.text,
+        &previous,
+    )?)?;
+    (!safe.contains("[reply") && !safe.contains("[react")).then(|| format!("{prefix}{safe}"))
+}
 
 /// What the model asked for besides its text: the message to swipe-reply to and emoji
 /// reactions, both picked from the numbered `candidates` (no number: the default target).
