@@ -7,7 +7,6 @@ use crate::{
     graph::{Archive, Graph},
     memory::ChatMessage,
     retention::{self, Change},
-    signal,
     tavern::{Card, Setting},
 };
 use serde_json::json;
@@ -22,7 +21,8 @@ pub fn tagged<'a>(m: &'a Message, bot: &str) -> Option<&'a channel::Mention> {
     m.group_id.as_ref()?;
     let mut others = m.mentions.iter().filter(|x| x.uuid != bot);
     let target = others.next()?;
-    (others.next().is_none() && signal::is_aci(&target.uuid)).then_some(target)
+    (others.next().is_none() && crate::channel::active().is_account_id(&target.uuid))
+        .then_some(target)
 }
 
 fn text_recipient<'a>(m: &'a Message, bot: &str) -> Option<&'a channel::Mention> {
@@ -312,7 +312,12 @@ impl Relays {
             {
                 return None;
             }
-            let sent = signal::isolated_dm(&to.uuid, &text, Some(group), retention::deadline(m))?;
+            let sent = crate::channel::active().isolated_dm(
+                &to.uuid,
+                &text,
+                Some(group),
+                retention::deadline(m),
+            )?;
             let dm = crate::channel::active().dm_chat(&to.uuid, None);
             let outgoing = Message {
                 sender: bot.into(),

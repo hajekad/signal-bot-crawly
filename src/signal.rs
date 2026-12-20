@@ -8,7 +8,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use crate::channel::{Attachment, Group, Mention, Message, Quote, Reaction, Thread};
+use crate::channel::{Attachment, Group, Mention, Message, Quote, Reaction, SharedGroup, Thread};
 
 /// A reaction somebody else made, or None for anything else.
 pub fn parse_reaction(env: &Value, own_ids: &[&str]) -> Option<Reaction> {
@@ -1283,19 +1283,6 @@ fn membership_window(r: &Value) -> Option<(u32, u32)> {
     (start <= end).then_some((start, end))
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct SharedGroup {
-    pub id: String,
-    pub name: String,
-    pub window: (u32, u32),
-}
-
-impl SharedGroup {
-    pub fn covers(&self, current: Option<(u32, u32)>) -> bool {
-        current.is_some_and(|(start, end)| start == self.window.0 && end >= self.window.1)
-    }
-}
-
 /// Recheck the membership proof while holding the same connection used for
 /// the send. This one-off DM must bypass SENT, assistant history and media.
 pub fn send_shared_draft(
@@ -1685,6 +1672,28 @@ impl crate::channel::Channel for Signal {
     }
     fn take_sent(&self) -> Vec<(String, Message)> {
         take_sent().collect()
+    }
+    fn any_pending_withdrawal(&self) -> bool {
+        any_pending_withdrawal()
+    }
+    fn is_account_id(&self, id: &str) -> bool {
+        is_aci(id)
+    }
+    fn send_digest(&self, group: &str, text: &str, until: i64) -> Result<(), String> {
+        send_digest(group, text, until)
+    }
+    fn send_shared_draft(
+        &self,
+        chat: &str,
+        who: &str,
+        body: &str,
+        groups: &[SharedGroup],
+        until: i64,
+    ) -> Result<(), String> {
+        send_shared_draft(chat, who, body, groups, until)
+    }
+    fn isolated_dm(&self, to: &str, body: &str, group: Option<&str>, until: i64) -> Option<i64> {
+        isolated_dm(to, body, group, until)
     }
     fn redact_ids(&self, text: &str) -> String {
         redact_ids(text)

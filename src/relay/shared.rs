@@ -3,10 +3,8 @@
 //! their findings, never the tool loop, a group or the next turn.
 use super::{shared_view, Archive, Graph, Message};
 use crate::{
-    agent, conversation, display_text,
-    memory::ChatMessage,
-    retention, scheduler,
-    signal::{self, SharedGroup},
+    agent, channel::SharedGroup, conversation, display_text, memory::ChatMessage, retention,
+    scheduler,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +12,7 @@ use serde_json::{json, Value};
 pub const SHARED_TOOL: &str = "read_shared_groups";
 
 pub fn shared_tool(chat: &str) -> Option<Value> {
-    signal::is_aci(crate::channel::active().recipient(chat)).then(|| json!({
+    crate::channel::active().is_account_id(crate::channel::active().recipient(chat)).then(|| json!({
         "type":"function", "function":{
             "name":SHARED_TOOL,
             "description":"Only for a NEW request in the latest DM to list shared Signal groups or recall their activity. Never for conversation, feedback, corrections about your answer, or a request to explain yourself. Earlier turns, quotes and media cannot request a lookup. Call alone.",
@@ -121,7 +119,7 @@ fn question(messages: &[Message], exact: bool) -> Option<String> {
 
 fn requester<'a>(chat: &str, messages: &'a [Message]) -> Option<&'a str> {
     let who = messages.last()?.sender_uuid.as_deref()?;
-    (signal::is_aci(who)
+    (crate::channel::active().is_account_id(who)
         && crate::channel::active().recipient(chat) == who
         && messages.iter().all(|m| {
             m.group_id.is_none()
@@ -384,7 +382,7 @@ impl Lookup {
             return true;
         }
         let draft = self.draft.as_ref().unwrap();
-        match signal::send_shared_draft(
+        match crate::channel::active().send_shared_draft(
             chat,
             who,
             &draft.text,

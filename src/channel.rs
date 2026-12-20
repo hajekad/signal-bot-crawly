@@ -248,6 +248,20 @@ impl Message {
     }
 }
 
+/// A group someone was proven to be in, and the membership revisions that proof covers.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SharedGroup {
+    pub id: String,
+    pub name: String,
+    pub window: (u32, u32),
+}
+
+impl SharedGroup {
+    pub fn covers(&self, current: Option<(u32, u32)>) -> bool {
+        current.is_some_and(|(start, end)| start == self.window.0 && end >= self.window.1)
+    }
+}
+
 /// What someone's typing indicator did.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TypingAction {
@@ -437,6 +451,40 @@ pub trait Channel: Send + Sync {
     /// Messages the account sent from another device, to add to the archive
     fn take_sent(&self) -> Vec<(String, Message)> {
         Vec::new()
+    }
+    /// A deletion arrived anywhere and isn't applied yet
+    fn any_pending_withdrawal(&self) -> bool {
+        false
+    }
+    /// Whether `id` is a verified account id, which person-addressed features require.
+    /// Unknown formats are not, so those features stay off.
+    fn is_account_id(&self, _id: &str) -> bool {
+        false
+    }
+    /// A scheduled summary to a group, only while `until` hasn't passed
+    fn send_digest(&self, group: &str, text: &str, _until: i64) -> Result<(), String> {
+        self.send_message(group, text)
+    }
+    /// A draft visible to `who` in DM `chat`, covering what they share in `groups`
+    fn send_shared_draft(
+        &self,
+        _chat: &str,
+        _who: &str,
+        _body: &str,
+        _groups: &[SharedGroup],
+        _until: i64,
+    ) -> Result<(), String> {
+        Err("shared drafts aren't supported here".to_string())
+    }
+    /// A DM to `to` kept apart from their ordinary DM history; its timestamp when sent
+    fn isolated_dm(
+        &self,
+        _to: &str,
+        _body: &str,
+        _group: Option<&str>,
+        _until: i64,
+    ) -> Option<i64> {
+        None
     }
     /// `text` with the service's ids replaced, safe for logs
     fn redact_ids(&self, text: &str) -> String {

@@ -63,7 +63,7 @@ impl Stamp {
         if !self.current() {
             return false;
         }
-        if signal::any_pending_withdrawal() {
+        if crate::channel::active().any_pending_withdrawal() {
             self.retire();
             return false;
         }

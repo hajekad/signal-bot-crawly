@@ -8,7 +8,7 @@
 
 use crate::mcp;
 use crate::memory::ChatMessage;
-use crate::{audio, channel, http, signal, webui};
+use crate::{audio, channel, http, webui};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -326,7 +326,7 @@ fn schedule_call_before(chat: &str, args: &Value, deadline: i64) -> String {
         let mut target = if is_self_target(who) {
             // The authenticated sender is already identified by Signal. Never
             // redirect a failed third-party assignment to the sender.
-            if !signal::is_aci(&asker_id)
+            if !crate::channel::active().is_account_id(&asker_id)
                 || m.mentions
                     .iter()
                     .any(|t| t.uuid != bot && t.uuid != asker_id)
