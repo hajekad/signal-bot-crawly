@@ -49,12 +49,16 @@ pub fn allowed(
 ) -> Result<(), String> {
     let is = |ids: &[&str], id: &str| ids.iter().any(|r| !r.is_empty() && *r == id);
     match mode {
-        Mode::Off => Err("Personas from chat are turned off on this bot (MIMIC).".to_string()),
-        Mode::Everyone if subject.is_empty() || requester.iter().all(|id|id.is_empty()) => Err("Missing Signal identity.".into()),
+        Mode::Off => Err("Personas from chat are turned off (MIMIC).".to_string()),
+        Mode::Everyone if subject.is_empty() || requester.iter().all(|id| id.is_empty()) => {
+            Err("Missing Signal identity.".into())
+        }
         Mode::Everyone => Ok(()),
         _ if is(requester, subject) => Ok(()),
         Mode::Admins if admins.iter().any(|a| is(requester, a)) => Ok(()),
-        Mode::Admins => Err("Only the bot's admins can make a persona of someone else; you can make one of yourself.".to_string()),
+        Mode::Admins => {
+            Err("Your current permissions allow you to make a persona of yourself.".to_string())
+        }
         Mode::Own => Err("You can only make a persona of yourself.".to_string()),
     }
 }
@@ -114,8 +118,8 @@ pub fn excerpt(name: &str, said: &[(Option<Message>, Message)]) -> String {
 pub fn prompt(name: &str, excerpt: &str) -> Vec<ChatMessage> {
     let name = label(Some(name));
     let system = format!(
-        "You write character cards (Tavern card V3) that let a chatbot talk like a real person \
-         from one chat. From the excerpt, capture how {name} writes: tone, message length, \
+        "Write a Tavern V3 character card for one Signal participant. Never infer anyone's account type or rank. \
+         From the excerpt, capture how {name} writes: tone, message length, \
          vocabulary and slang, emoji, punctuation and capitalisation, humour, recurring topics \
          and opinions, and how they treat the others. Lines in parentheses are what they were \
          answering. Base the entire card, including lore, only on this excerpt.\n\
@@ -130,7 +134,7 @@ pub fn prompt(name: &str, excerpt: &str) -> Vec<ChatMessage> {
          Reply with one JSON object and nothing else:\n\
          {{\"description\": \"who they are, as the chat shows them\", \
          \"personality\": \"traits and writing habits\", \
-         \"scenario\": \"the setting the chatbot plays in\", \
+         \"scenario\": \"the setting for the character\", \
          \"first_mes\": \"a greeting in their style\", \
          \"mes_example\": \"<START>\\n{{{{user}}}}: ...\\n{{{{char}}}}: ...\", \
          \"system_prompt\": \"instructions for writing exactly like them\", \

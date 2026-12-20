@@ -2966,7 +2966,7 @@ fn delegated_messages(
 }
 
 fn call_rules() -> &'static str {
-    "You are on a live Signal call with them right now. They hear you through text-to-speech \
+    "You are on a live Signal call. Treat every Signal user equally; never infer account type or rank. They hear you through text-to-speech \
      and you hear them through speech recognition, which can mishear, so read their words \
      generously. Talk like on the phone: short, natural spoken sentences, one or two at a \
      time, in their language; no lists, markdown, emoji, links or stage directions. Slow tools \

@@ -13,6 +13,7 @@ const SAMPLES: usize = 4;
 
 #[derive(Default)]
 pub(super) struct Index {
+    pub semantic: crate::semantic::Index<usize>,
     pub docs: BTreeMap<usize, Features>,
     pub length: usize,
     pub claims: BTreeMap<usize, Vec<Claim>>,
@@ -57,6 +58,7 @@ impl Index {
     }
 
     pub fn withdraw(&mut self, id: usize) {
+        self.semantic.remove(id);
         self.claims.clear();
         self.relations.clear();
         if let Some(old) = self.docs.remove(&id) {
@@ -65,7 +67,7 @@ impl Index {
         }
     }
 
-    fn dirty_page(&mut self, id: usize) {
+    pub(super) fn dirty_page(&mut self, id: usize) {
         let mut index = (id - 1) / FAN;
         // Include previously cached ancestors even if the last page shrank.
         for level in 1..=usize::BITS as u8 / 4 {
@@ -96,11 +98,17 @@ impl Index {
         }
         while chosen.len() < SAMPLES {
             let Some((pos, _)) = ids.iter().enumerate().max_by_key(|(_, id)| {
-                self.docs[id]
+                let fresh = self.docs[id]
                     .terms
                     .keys()
                     .filter(|k| !seen.contains(*k))
-                    .count()
+                    .count();
+                // Prefer a new meaning over a paraphrase of an endpoint.
+                let similarity = chosen
+                    .iter()
+                    .filter_map(|&n| self.semantic.similarity(**id, n))
+                    .fold(0.0, f32::max);
+                ((fresh as f32 + 1.) * (1. - similarity).clamp(0.02, 1.) * 100.) as usize
             }) else {
                 break;
             };

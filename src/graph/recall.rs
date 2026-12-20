@@ -122,6 +122,11 @@ impl Graph {
                     .parent(*id)
                     .is_none_or(|p| self.live(p) && overlap(p) == terms.terms.len())
         };
+        let dense = self
+            .knowledge
+            .semantic
+            .rank(text, |id| self.live(id) && on_topic(&id));
+        fuse(&mut scores, dense.iter().copied(), 0.85);
         fuse(
             &mut scores,
             self.distributional(&terms).into_iter().filter(on_topic),
@@ -131,6 +136,7 @@ impl Graph {
             literal
                 .iter()
                 .map(|p| p.0)
+                .chain(dense.iter().copied())
                 .filter(|id| !full_match || complete(*id))
                 .take(4)
                 .collect()
@@ -348,14 +354,39 @@ impl Graph {
         if self.deadline() <= retention::now() {
             return String::new();
         }
-        if self.knowledge.claims.is_empty() && presented.len() == self.knowledge.docs.len() {
-            return String::new();
-        }
         let seeds: Vec<_> = messages
             .iter()
             .filter_map(|m| self.id(m))
             .filter(|n| self.live(*n))
             .collect();
+        let mut rows = Vec::new();
+        let mut authors = HashSet::new();
+        for &seed in seeds.iter().rev() {
+            let Some(author) = self.author(seed) else {
+                continue;
+            };
+            if !authors.insert(author) {
+                continue;
+            }
+            for pattern in self
+                .knowledge
+                .semantic
+                .patterns(self.nodes[&seed].timestamp, |id| {
+                    self.live(id)
+                        && self.author(id) == Some(author)
+                        && self.nodes[&id].voice_generation == self.nodes[&seed].voice_generation
+                })
+            {
+                let [a, b] = pattern.sources;
+                rows.push(format!("Private tentative pattern for p{author} here: {} (MsgRef{a}, MsgRef{b}). Adapt gently; never state this inference or override their present words.",pattern.label));
+            }
+            if rows.len() >= 2 {
+                break;
+            }
+        }
+        if self.knowledge.claims.is_empty() && presented.len() == self.knowledge.docs.len() {
+            return rows.join("\n");
+        }
         let text = messages
             .iter()
             .map(|m| m.text.as_str())
@@ -366,7 +397,7 @@ impl Graph {
             topic: Some(text),
             ..Default::default()
         };
-        let mut rows = self.observations(&q, &ranked, 0, 6);
+        rows.extend(self.observations(&q, &ranked, 0, 6));
         let mut seen = crate::novelty::Evidence::default();
         for id in presented {
             if let Some(keys) = self.phrases.get(id) {

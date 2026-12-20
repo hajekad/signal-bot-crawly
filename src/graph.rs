@@ -59,6 +59,7 @@ pub struct Graph {
     links: BTreeMap<(usize, usize), (&'static str, f64)>,
     knowledge: knowledge::Index,
     projection_revision: u64,
+    dense_changed: bool,
 }
 
 fn identity(m: &Message) -> &str {
@@ -186,9 +187,55 @@ impl Archive {
     /// Bounded background work on the loop tick. No plaintext queue, worker
     /// snapshots, model requests or asynchronous writes racing erasure.
     pub fn reflect(&mut self) {
+        let start = std::time::Instant::now();
         for g in self.chats.values_mut() {
             if g.deadline() > retention::now() {
                 g.knowledge.reflect(2);
+            }
+        }
+        // The archive remains the sole owner throughout inference. No worker
+        // can reinsert a stale result after an edit, expiry or reset.
+        if crate::call::active() {
+            return;
+        }
+        for _ in 0..4 {
+            if start.elapsed().as_millis() >= 65 {
+                break;
+            }
+            let mut work = false;
+            for (chat, g) in &mut self.chats {
+                if !g.knowledge.semantic.busy() || g.deadline() <= retention::now() {
+                    continue;
+                }
+                if crate::signal::pending_withdrawal(&[chat]) {
+                    continue;
+                }
+                let Some(id) = g.knowledge.semantic.next() else {
+                    continue;
+                };
+                work = true;
+                if g.live(id) {
+                    let mut m = g.message(id);
+                    let original = m.restrict_to_original().is_some();
+                    let personal =
+                        original && m.sender_uuid.as_deref().is_some_and(crate::signal::is_aci);
+                    g.dense_changed |=
+                        g.knowledge
+                            .semantic
+                            .observe(id, m.timestamp, &m.text, personal);
+                    g.knowledge.dirty_page(id);
+                }
+                // Coalesce the cold rebuild into one extra portrait per chat.
+                if !g.knowledge.semantic.busy() && g.dense_changed {
+                    g.projection_revision += 1;
+                    g.dense_changed = false;
+                }
+                if start.elapsed().as_millis() >= 65 {
+                    break;
+                }
+            }
+            if !work {
+                break;
             }
         }
     }
@@ -552,6 +599,12 @@ impl Graph {
     }
     fn index_terms(&mut self, id: usize, m: &Message) {
         self.knowledge.retain(id, &m.text, &self.hash);
+        if !self.session_deliveries.contains(&id)
+            && m.voice_generation != Some(0)
+            && !m.text.trim().is_empty()
+        {
+            self.knowledge.semantic.enqueue(id);
+        }
         self.phrases
             .insert(id, crate::novelty::phrases(&self.hash, &m.text));
         for (other, strength) in self.matches(m, id, false).into_iter().take(3) {
@@ -1097,6 +1150,16 @@ impl Graph {
                     .filter(|(pair, _)| !self.links.contains_key(pair))
                     .map(|(&(_, n), _)| n),
             )
+            .chain(
+                self.knowledge
+                    .semantic
+                    .links(id)
+                    .map(|p| p.0)
+                    .filter(move |&n| {
+                        !self.links.contains_key(&(id, n))
+                            && !self.knowledge.relations.contains_key(&(id, n))
+                    }),
+            )
     }
 
     /// Claude-loops' weighted adjacency, with inverse strength as traversal
@@ -1265,12 +1328,7 @@ impl Graph {
                 a: ids[&a],
                 b: ids[&b],
                 weight: self.connection(a, b).1,
-                semantic: match self.links.get(&(a, b)) {
-                    Some(("related_to", weight)) => (*weight
-                        - self.knowledge.relations.get(&(a, b)).map_or(0., |e| e.1))
-                    .max(0.),
-                    _ => 0.,
-                },
+                semantic: self.topic_strength(a, b),
             })
             .collect();
         // Participant forces are anonymous sets of message indices. They never
@@ -1318,6 +1376,16 @@ impl Graph {
         }
     }
 
+    fn topic_strength(&self, a: usize, b: usize) -> f64 {
+        let (lexical, typed) = match self.links.get(&(a, b)) {
+            Some(("related_to", w)) => (*w, 0.),
+            Some((_, w)) => (0., *w),
+            None => (0., 0.),
+        };
+        let version = self.knowledge.relations.get(&(a, b)).map_or(0., |e| e.1);
+        (lexical.max(self.knowledge.semantic.strength(a, b)) - version.max(typed)).max(0.)
+    }
+
     fn connection(&self, a: usize, b: usize) -> (String, f64) {
         let (new, old) = (a.max(b), a.min(b));
         let (kind, mut w) = self.links.get(&(new, old)).copied().unwrap_or(("", 0.));
@@ -1340,6 +1408,18 @@ impl Graph {
             // A model link and its underlying version chain are not
             // independent evidence. Do not double count them.
             w += (weight - self.links.get(&(a, b)).map_or(0., |e| e.1)).max(0.);
+        }
+        let dense = self.knowledge.semantic.strength(a, b);
+        let existing = self
+            .links
+            .get(&(a, b))
+            .map_or(0., |e| e.1)
+            .max(self.knowledge.relations.get(&(a, b)).map_or(0., |e| e.1));
+        if dense > existing {
+            w += dense - existing;
+            if kind.is_empty() {
+                label.push_str(&format!(" MsgRef{new} similar_topic MsgRef{old}"));
+            }
         }
         if [(a, b), (b, a)].iter().any(|&(from, to)| {
             self.nodes[&from]

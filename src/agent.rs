@@ -331,7 +331,7 @@ fn schedule_call_before(chat: &str, args: &Value, deadline: i64) -> String {
                     .iter()
                     .any(|t| t.uuid != bot && t.uuid != asker_id)
             {
-                return "No call scheduled: for a call to yourself, tag only the bot.".into();
+                return "No call scheduled: for a call to yourself, tag only me.".into();
             }
             Target::Person {
                 id: asker_id.clone(),
@@ -1208,7 +1208,7 @@ fn execute(name: &str, arguments: &str, job: &Job) -> String {
         },
         Route::ViewProfile => view_profile(s, job, &args),
         Route::SetProfilePicture if !ADMIN_CHAT.with(|a| a.get()) => {
-            "Only the bot's owner can change its profile picture, in a direct message.".to_string()
+            "Changing my profile picture requires permission and a direct message.".to_string()
         }
         Route::SetProfilePicture => match image_source(to) {
             Some((source, png, _)) => set_profile_picture(job, &source, &png),

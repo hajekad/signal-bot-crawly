@@ -407,6 +407,7 @@ Everything is set through environment variables. Only the first two are required
 | `SIGNAL_HISTORY` | `false` | Persist encrypted Signal messages across restarts. Requires a separate random `BOT_STATE_KEY` of at least 32 bytes. |
 | `MIMIC` | `everyone` | Anyone can make a persona of anyone in the current chat. Also accepts `self`, `admins` or `off`. |
 | `MEMORY_MAP_DIR` | off | Auto-update the Signal avatar and write `avatar.jpg` and `memory.html` here (private tmpfs recommended, requires ffmpeg). |
+| `MEMORY_MODEL_DIR` | off | Read-only directory with the [pinned MiniLM weights and tokenizer](MEMORY.md#local-multilingual-memory). Enables in-process semantic indexing and provisional interaction patterns. |
 | `BOT_STORE_PATH` | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; cards go in `cards/` next to it |
 | `BOT_NAME` | its Signal profile name | Only for a profile without a name |
 | `DM_ALLOW` | `*` (anyone) | Numbers or UUIDs that get answers in DMs, comma separated |

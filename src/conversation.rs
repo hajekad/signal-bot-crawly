@@ -48,6 +48,7 @@ pub fn outgoing(raw: &str) -> Option<String> {
         || text.contains("Delivered reply follows.")
         || text.contains("Working evidence (")
         || text.contains("Private branch anchors")
+        || text.contains("Private tentative pattern")
         || text.contains("Source only (not inferred belief)")
         || text.contains("[Private source extracts;")
         || text.contains("\"source\"") && text.contains("\"facet\"") && text.contains("\"about\"")

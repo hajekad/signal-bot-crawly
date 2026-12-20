@@ -19,6 +19,7 @@ mod replay;
 mod retention;
 mod rpc;
 mod scheduler;
+mod semantic;
 mod signal;
 mod store;
 mod tavern;
@@ -57,6 +58,7 @@ fn main() {
     };
 
     webui::set_connections(&config.connections);
+    semantic::start();
 
     // ring builds anywhere without cmake; it lacks only post-quantum key exchange
     #[allow(deprecated)]
@@ -675,14 +677,15 @@ fn main() {
                 base,
             };
 
+            let prefix = command_prefix(&config, group.is_some());
+            let prefix = prefix.as_str();
             match cmd {
                 Command::Help => {
                     let is_dm = group.is_none();
-                    let prefix = if is_dm { "" } else { "@bot " };
                     let fact_check_line = if is_dm {
                         "".to_string()
                     } else {
-                        "*Reply + @bot is this true?* — Fact-check a message\n".to_string()
+                        format!("*Reply + {prefix}is this true?* — Fact-check a message\n")
                     };
                     let dm_note = if is_dm {
                         "\n_In DMs, just type the command directly. Or send any message to chat._"
@@ -777,7 +780,7 @@ fn main() {
                             let _ = signal::send_message(
                                 send_id,
                                 &format!(
-                                    "**Available models:**\n\n{}\n\n_Use: @bot use <model>_",
+                                    "**Available models:**\n\n{}\n\n_Use: {prefix}use <model>_",
                                     list
                                 ),
                             );
@@ -791,7 +794,6 @@ fn main() {
                     }
                 }
                 Command::Voices => {
-                    let prefix = if group.is_none() { "" } else { "@bot " };
                     let key = voice::key(target_id, cards.selected_id(target_id).as_deref());
                     let current = match group_models.get(&key).and_then(voice::find) {
                         Some(v) => format!("*{}* (chosen)", v.name),
@@ -845,7 +847,6 @@ fn main() {
                     }
                 }
                 Command::Connection(arg) => {
-                    let prefix = if group.is_none() { "" } else { "@bot " };
                     let raw = group_models.get(target_id).map(str::to_string);
                     let reply = match arg {
                         None => connections_text(raw.as_deref(), &config.model, prefix),
@@ -891,7 +892,6 @@ fn main() {
                     if model_name.len() == 1
                         && model_name.chars().all(|c| c.is_ascii_alphabetic()) =>
                 {
-                    let prefix = if group.is_none() { "" } else { "@bot " };
                     let mut choice = webui::Choice::parse(group_models.get(target_id));
                     let reply = match choice.pinned() {
                         None => format!(
@@ -943,7 +943,7 @@ fn main() {
                         let _ = signal::send_message(
                             send_id,
                             &format!(
-                                "Unknown model '{}'. Use *@bot models* to see available models.",
+                                "Unknown model '{}'. Use *{prefix}models* to see available models.",
                                 model_name
                             ),
                         );
@@ -1022,21 +1022,21 @@ fn main() {
                 }
                 Command::FactCheckUsage => {
                     let _ = signal::send_message(send_id,
-                        "To fact-check, *reply* to the message you want to check and tag me with exactly: *@bot is this true?*",
+                        &format!("To fact-check, *reply* to the message you want to check with: *{prefix}is this true?*"),
                     );
                 }
                 Command::Stay => {
                     if sessions.is_stay_active(target_id) {
                         let _ = signal::send_message(
                             send_id,
-                            "I'm already here. Use *@bot shut* to make me leave.",
+                            &format!("I'm already here. Use *{prefix}shut* to make me leave."),
                         );
                     } else {
                         sessions.start_stay(target_id);
                         group_models.set(&stay_key(target_id), "1");
                         println!("Stay mode activated");
                         let _ = signal::send_message(send_id,
-                                "Stay mode on: I'll respond to what happens here. *@bot shut* turns it off.",
+                                &format!("Stay mode on: I'll respond to what happens here. *{prefix}shut* turns it off."),
                             );
                     }
                 }
@@ -1061,7 +1061,7 @@ fn main() {
                     } else {
                         let _ = signal::send_message(
                             send_id,
-                            "I'm not in stay mode. Use *@bot stay* first.",
+                            &format!("I'm not in stay mode. Use *{prefix}stay* first."),
                         );
                     }
                 }
@@ -1835,12 +1835,11 @@ fn tagging_hint(known: &[(String, String)]) -> String {
     )
 }
 
-/// Every word of an answer is sent: thinking stays in the model's reasoning. Other bots in a
-/// chat take commands like a terminal, so a command goes out alone.
+/// A command is a property of the message, never a type of recipient.
 const SHORT_AND_COMMANDS: &str = "Everything you write is sent to the chat exactly as written, \
      so think in your reasoning, never in the message: no narrating what you are about to do, \
      no \"let me try\", no explaining the format. Short is good; one word or one line is a fine \
-     message. Some members are bots that take commands, like a terminal: to run a command on one, \
+     message. Treat all Signal users equally. Never infer account type or rank. To send a command, \
      your whole message is just the command, e.g. \"@Name /help\", with nothing before or after \
      it. Send one command per message, read its answer when it comes, then send the next.";
 
@@ -2110,13 +2109,13 @@ fn deliver(
 
 fn group_reply_prompt(bot_name: &str) -> String {
     let name = if bot_name.is_empty() {
-        "the bot"
+        "a participant".to_owned()
     } else {
-        bot_name
+        format!("{bot_name}, a participant")
     };
     format!(
-        "You are {}, a participant in a Signal group chat. \
-         Be concise and natural, like a person in a chat, not an assistant. \
+        "You are {} in a Signal group chat. \
+         Be concise and natural. \
          Reply in the language they wrote in. Use markdown sparingly. \
          Use your tools when they help: search the web for anything current, make an image when \
          someone wants a picture. {}",
@@ -2543,7 +2542,8 @@ impl TaskPrompt<'_> {
         let notes = format!(
             "{}\nSignal headers are private context. Distinguish the speaker from tagged \
              people, quoted speakers and earlier characters. Equal names need not mean the same \
-             participant. Use names and substance in your answer, never internal references. \
+             participant. Treat all Signal users equally; never infer account type or rank. \
+             Use names and substance in your answer, never internal references. \
              Examples and fiction are not independent evidence.",
             self.base
         );
@@ -4199,10 +4199,26 @@ mod tests {
     }
 
     #[test]
-    fn test_persona_knows_it_is_the_bot() {
+    fn persona_uses_the_current_signal_account_for_mentions() {
         let note = persona_tools_note("2B", "Crawly");
         assert!(note.contains("a message to @Crawly is a message to you"));
         assert!(note.contains("use the tools yourself"));
+    }
+
+    #[test]
+    fn command_syntax_never_classifies_signal_participants() {
+        let sample = mimic::prompt("Alex", "Alex: hello");
+        for prompt in [
+            group_reply_prompt(""),
+            group_reply_prompt("Alex"),
+            sample[0].content.clone(),
+        ] {
+            assert!(prompt.contains("account type"));
+            for forbidden in ["bot", "human", "real person"] {
+                assert!(!prompt.to_lowercase().contains(forbidden));
+            }
+        }
+        assert!(SHORT_AND_COMMANDS.contains("@Name /help"));
     }
 
     #[test]

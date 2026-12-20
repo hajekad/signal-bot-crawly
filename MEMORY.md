@@ -56,12 +56,12 @@ boundary still includes the running host, Open WebUI and the selected provider.
 | Recent context | Append-only transcript | Keep raw speech and explicit metadata, add private perspective and working blocks |
 | Verbatim and quote recall | Exact ancestry, forks, paging | Keep; evidence retrieval is supplemental, not a new parent selector |
 | Long history | Flat, recursively compacted prose | Expandable hierarchical extractive summaries tied to original messages |
-| Semantic matching | Model aliases, rare term matches | I/G: native sparse distributional vectors within the chat, no external embeddings |
+| Semantic matching | Model aliases, rare term matches | I/G: native sparse vectors plus a local multilingual transformer, no remote embeddings |
 | Lexical matching | Term presence and IDF | I/G: term saturation and length normalization for recall |
 | Multi-hop | Weighted graph walk | I/G: fuse graph, lexical, contextual, perspective and time evidence |
 | Diversity | Trigram novelty | Keep; deduplicate each retrieval channel, preserve changes |
 | Reflect and inspect | Read-only graph tool | H/I: constrained query, compare views, time and supporting originals through the existing tool loop |
-| Background observations | Blocking compaction | Local source-based summaries and context indexing; no extra inference or raw worker queue |
+| Background observations | Blocking compaction | Local source-based summaries and incremental CPU inference; only source IDs wait in memory |
 | Personality and mimic | Explicit card, chat-local samples by default | Require chat-local sources in every permission mode, track quoted parents, retire cards when support changes |
 | Calls, stay, reactions and drafts | Existing delivery rules | Keep; no generated action, new turn policy or inferred recipient |
 | Group lookup, delegated requests | Special purpose, membership restricted | Build a new view from authorized originals; use an isolated request-time voice for delegation |
@@ -81,8 +81,7 @@ boundary still includes the running host, Open WebUI and the selected provider.
   audit logs containing deleted text, soft deletion, durable work queues and
   persistent model-built dossiers. Unverified deletion across copies violates
   the Signal deadline. No shared embedding cache or remote embedding/reranking
-  endpoint. Local sparse similarity does not claim pretrained multilingual
-  understanding.
+  endpoint.
 * Scheduled cloud review of archived conversations, autonomous research or
   tool execution from notes, new inference providers, global session search,
   implicit cross-chat linking, and a model choosing retention or who gets a
@@ -197,6 +196,46 @@ source and scope, not the model's judgment of intent or fidelity of a paraphrase
   writing a Signal request. Deferred edits, deletions and resets also block
   stale disclosures. This cannot recall bytes already sent, detect deletions
   local to another device or revoke copies exported by a recipient.
+
+## Local multilingual memory
+
+Point `MEMORY_MODEL_DIR` at an administrator-owned, read-only directory containing
+these two files from [paraphrase-multilingual-MiniLM-L12-v2, revision e8f8c211](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/tree/e8f8c211226b894fcb81acc59f3b34ba3efd5f42):
+
+| File | Required SHA-256 |
+|---|---|
+| `model.safetensors` | `eaa086f0ffee582aeb45b36e34cdd1fe2d6de2bef61f8a559a1bbc9bd955917b` |
+| `tokenizer.json` | `2c3387be76557bd40970cec13153b3bbf80407865484b209e655e5e4729076b8` |
+
+The process verifies both files before use. An absent or mismatched checkpoint
+leaves sparse recall available. `src/semantic/encoder.rs` runs twelve attention
+layers, approximate GELU, mean pooling and normalization in Rust. It reads word
+rows from the open checkpoint. Each input is limited to 4,096 bytes and 128
+tokens. Longer originals remain available through existing retrieval. The
+tokenizer's literal cache is disabled. Neither the checkpoint nor the process
+has a shared store of conversation vectors. No input is sent to a model hub.
+
+On each tick the graph opens eligible originals briefly, newest first. Work
+yields during calls. The resulting 384-dimensional vectors, nearest neighbours
+and interaction hypotheses live only in that graph. A message nominates up to
+three neighbours at cosine 0.64 or higher. Their undirected union is used for
+both traversal and portrait layout. Similarity takes the maximum of overlapping
+signals rather than multiplying a topic's weight. A withdrawn source also
+vacates its slot in other messages' neighbour lists. The expandable outline
+favours semantically distinct extracts.
+
+Interaction patterns are **tentative psychological interpretations**, not
+profile fields or identity classes. Contrastive examples cover evidence versus
+intuition, planning, collaboration, emotional versus practical support and
+detail preferences. A short first-person statement or request must match an
+example with a margin over other interpretations. Two distinct messages by
+the same Signal account at least 30 minutes apart within 90 days are needed.
+Contrary evidence can interrupt the pattern. Source deletion, edits, expiry
+and forget remove support. No cross-chat comparison, ranking of users or
+authority inference. The selected reply model can see a bounded private hint
+with its supporting references; the interpretation is not written into a card.
+The sentence encoder is multilingual; the first-person filters are narrower
+and can miss or misread irony, roleplay, negation and context.
 
 ## Synthetic checks and limits
 

@@ -807,11 +807,63 @@ fn shared_context_can_bridge_a_vocabulary_change_but_disappears_on_deletion() {
     assert!(a.graph("a").recall("automobile", &[]).is_empty());
 }
 
+#[test]
+#[ignore = "requires pinned local MEMORY_MODEL_DIR"]
+fn multilingual_graph_follows_originals() {
+    crate::semantic::start();
+    let mut a = Archive::default();
+    let who = "00000000-0000-0000-0000-0000000000aa";
+    let other = "00000000-0000-0000-0000-0000000000bb";
+    for (i, (sender, text)) in [
+        (who, "Můj pes se ztratil v lese."),
+        (other, "My dog got lost in the woods."),
+        (who, "I prefer a short answer without extra details."),
+        (who, "Please get straight to the point in a sentence."),
+        (other, "What's happening?"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut m = say((i as i64 + 1) * 3_600_000, sender, text);
+        m.profile_labels(&Default::default());
+        a.insert("a", m);
+    }
+    while a.graph("a").knowledge.semantic.busy() {
+        a.reflect();
+    }
+    let g = a.graph("a");
+    let edge = g
+        .topology(retention::now())
+        .edges
+        .into_iter()
+        .find(|e| e.a == 0 && e.b == 1)
+        .unwrap();
+    assert!(edge.semantic > 0.64);
+    assert_eq!(edge.weight, g.connection(1, 2).1);
+    assert!(g.nearest(&HashSet::from([1])).iter().any(|e| e.0 == 2));
+    let hints = |g: &Graph, id| g.working(&[g.message(id)], &g.nodes.keys().copied().collect());
+    assert!(hints(g, 4).contains("MsgRef3, MsgRef4"));
+    assert!(hints(g, 5).is_empty());
+    assert!(a.graph("b").lookup(Some("lost puppy"), 0).is_none());
+    a.change("a", Change::Delete(quote(3 * 3_600_000, who)));
+    assert!(hints(a.graph("a"), 4).is_empty());
+    a.change(
+        "a",
+        Change::Edit(quote(3_600_000, who), "A red clock.".into()),
+    );
+    assert_eq!(a.graph("a").knowledge.semantic.strength(1, 2), 0.);
+    a.forget("a");
+    a.reflect();
+    assert!(!a.graph("a").knowledge.semantic.busy());
+    assert!(a.graph("a").lookup(Some("lost puppy"), 0).is_none());
+}
+
 /// Matched budgets: top three originals and the same model, prompt, context,
 /// sampling and output cap. Deliberately small, diagnostic, not a leaderboard.
 #[test]
 #[ignore = "synthetic local Ollama retrieval replay"]
 fn retrieval_replay() {
+    crate::semantic::start();
     let mut a = Archive::default();
     let mut history = vec![];
     let sources = [
@@ -841,6 +893,9 @@ fn retrieval_replay() {
             m.quote = Some(quote(parent as i64, sources[parent - 1].0));
         }
         add(&mut a, "a", &mut history, m);
+    }
+    while a.graph("a").knowledge.semantic.busy() {
+        a.reflect();
     }
     let g = a.graph("a");
     let questions = [

@@ -316,8 +316,8 @@ impl Config {
         });
 
         let dm_prompt = env::var("DM_PROMPT").unwrap_or_else(|_| {
-            "You are {bot_name}, a helpful AI assistant available through Signal direct messages.\n\n\
-             Role: Respond to the user's message as a knowledgeable, general-purpose assistant. You remember this conversation until it goes idle or the bot restarts.\n\n\
+            "You are {bot_name} in a Signal direct message. Treat every Signal user equally; never infer account type or rank.\n\n\
+             Role: Give knowledgeable, helpful answers using the available conversation history.\n\n\
              Tone: Friendly and conversational but concise. Match the formality level of the user — casual if they are casual, precise if they ask a technical question. Avoid corporate-speak and filler phrases.\n\n\
              Output format:\n\
              - Keep responses short and scannable — this is a mobile chat, not an essay.\n\
