@@ -2084,7 +2084,9 @@ fn capabilities(tools: &[Value]) -> String {
         .collect();
     format!(
         "Your abilities on this host (as tools):\n{}\n\n\
-         Act on your own. People don't know these tools exist and shouldn't have to: never tell \
+         For conversation, feedback or reactions, respond directly. History provides context; \
+         only act on a current request. When a task needs tools, act on your own. \
+         People don't know these tools exist and shouldn't have to: never tell \
          them to use a command or ask them to confirm each step. A request is an instruction, \
          not an invitation: deliver the result in this reply. Don't offer to do it, don't ask \
          whether they want it, and don't end with offers of more. Work out what they want and do \
@@ -2289,7 +2291,7 @@ pub fn complete_with(
                 Some(&session),
                 on_text,
             )?,
-            None => webui::complete_message(
+            None => webui::complete_message_when(
                 &s.webui_host,
                 s.webui_port,
                 &s.webui_api_key,
@@ -2299,6 +2301,7 @@ pub fn complete_with(
                 Some(tools.as_slice()),
                 offer,
                 Some(&session),
+                || !signal::pending_withdrawal(&[to]) && crate::retention::now() < hooks.deadline,
             )?,
         };
         let calls = message["tool_calls"]

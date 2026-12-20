@@ -23,7 +23,7 @@ impl Drop for Running {
     }
 }
 
-fn webui(mut s: TcpStream, round: &mut usize, rejected: &mut bool) {
+fn webui(mut s: TcpStream, round: &mut usize) {
     let mut r = BufReader::new(&s);
     let mut headers = Vec::new();
     for line in r.by_ref().lines() {
@@ -47,14 +47,14 @@ fn webui(mut s: TcpStream, round: &mut usize, rejected: &mut bool) {
         if !matches!(*round, 4 | 5) {
             assert!(!text.contains("east-answer") && !text.contains("west-answer"));
         }
-        if *round >= 13 {
+        if *round >= 14 {
             assert!(!text.contains("turquoise canoe") && !text.contains("Visual details unavailable"));
         }
-        if *round >= 17 {
+        if *round >= 19 {
             assert!(!text.contains("riverbank") && !text.contains("private-clip-note"));
         }
         let message = match *round {
-            0 => {
+            1 => {
                 assert!(text.contains("our shared groups"));
                 assert!(body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "read_shared_groups"));
                 assert!(!text.contains("east-source") && !text.contains("west-source"));
@@ -63,13 +63,14 @@ fn webui(mut s: TcpStream, round: &mut usize, rejected: &mut bool) {
                     {"id":"2","function":{"name":"read_shared_groups","arguments":"{\"action\":\"all\"}"}}
                 ]})
             }
-            1 | 14 | 18 | 21 | 24 => {
+            0 | 6 | 15 | 19 | 21 | 24 => {
                 assert!(!has_tools && text.contains("Classify just this new Signal DM"));
                 let utterance = body["messages"][1]["content"].as_str().unwrap();
                 let (expected, answer) = match *round {
-                    1 => ("What happened in our shared groups?", "all"),
-                    14 => ("Any images in West?", "read"),
-                    18 => (PEOPLE, "chat"),
+                    0 => ("What happened in our shared groups?", "all"),
+                    6 => ("ordinary follow-up", "other"),
+                    15 => ("Any images in West?", "read"),
+                    19 => (PEOPLE, "chat"),
                     21 => (REACTION, "chat"),
                     _ => (BEHAVIOR, "chat"),
                 };
@@ -96,11 +97,11 @@ fn webui(mut s: TcpStream, round: &mut usize, rejected: &mut bool) {
                 assert!(!text.contains("east-source") && !text.contains("west-source"));
                 json!({"content":if *round == 4 {"east-answer"} else {"One trip was delayed."}})
             }
-            6 | 7 => {
+            7 | 8 => {
                 assert!(!text.contains("east-source") && !text.contains("west-source"));
                 assert!(text.contains("ordinary follow-up"));
                 assert!(!text.contains("What happened in our shared groups?"));
-                if *round == 6 {
+                if *round == 7 {
                     assert!(has_tools);
                     assert!(text.contains("already replied privately"));
                     json!({"content":"[Signal: MsgRef5] rejected draft"})
@@ -109,37 +110,37 @@ fn webui(mut s: TcpStream, round: &mut usize, rejected: &mut bool) {
                     json!({"content":"ordinary answer"})
                 }
             }
-            8 => {
+            9 => {
                 assert!(!has_tools);
                 assert!(text.contains("west-source") && text.contains("passive-correction"));
                 assert!(text.contains("replying to") && text.contains("signal_header"));
                 assert!(!text.contains("ordinary follow-up") && !text.contains("east-source"));
                 json!({"content":"The crossing was postponed."})
             }
-            9 => {
+            10 => {
                 assert!(text.contains("data:image/jpeg;base64,") && text.contains("riverbank"));
                 assert!(!has_tools && !text.contains("west-source"));
                 json!({"content":"A turquoise canoe beside the reeds."})
             }
-            10 => {
+            11 => {
                 assert!(has_tools && text.contains("read_reply_graph"));
                 json!({"tool_calls":[{"id":"3","function":{"name":"read_reply_graph","arguments":"{\"beginning\":true}"}}]})
             }
-            11 => {
+            12 => {
                 assert!(text.contains("MsgRef3") && text.contains("sent 1 image"));
                 assert!(text.contains("turquoise canoe") && !text.contains("east-source"));
                 json!({"content":"[reply MsgRef3] A turquoise canoe beside the reeds."})
             }
-            12 => {
+            13 => {
                 assert!(!has_tools && !text.contains("MsgRef") && !text.contains("east-source"));
                 assert!(text.contains("turquoise canoe") && text.contains("which boat"));
                 json!({"content":"Is this the boat you meant?"})
             }
-            13 => {
+            14 => {
                 assert!(has_tools && text.contains("Any images in West?") && !text.contains("riverbank"));
                 json!({"tool_calls":[{"id":"4","function":{"name":"read_shared_groups","arguments":{"action":"read","group":"West"}}}]})
             }
-            15 => {
+            16 | 17 => {
                 assert!(!has_tools && !text.contains("east-source") && !text.contains("ordinary follow-up"));
                 let input = body["messages"][1]["content"].as_str().unwrap();
                 let rows: Vec<Value> = input.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
@@ -150,14 +151,14 @@ fn webui(mut s: TcpStream, round: &mut usize, rejected: &mut bool) {
                 assert_eq!(clip["text"], "");
                 assert_eq!(clip["sender"], "the asker");
                 assert_eq!(clip["images"], 0);
-                if *rejected {
+                if *round == 17 {
                     assert!(text.contains("Start fresh.") && !text.contains("MsgRef999"));
                     json!({"content":"private-clip-note"})
                 } else {
                     json!({"content":"MsgRef999 shows the video."})
                 }
             }
-            16 => {
+            18 => {
                 assert!(!has_tools && text.contains("private-clip-note") && !text.contains("riverbank"));
                 let facts: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
                 assert_eq!(facts["verified_titles"],json!(["West"]));
@@ -166,20 +167,15 @@ fn webui(mut s: TcpStream, round: &mut usize, rejected: &mut bool) {
                     json!({"videos":1,"photos":1,"by_asker":{"videos":1,"photos":0}}));
                 json!({"content":"You sent a video there."})
             }
-            17 | 20 | 23 => {
+            23 => {
                 assert!(has_tools);
-                if *round == 20 {
-                    assert!(text.contains("which Signal groups you share, not people"));
-                    assert!(text.contains(REACTION));
-                    assert!(!text.contains("Any images in West?"));
-                }
                 // Repeat the mistaken directory proposal from the real conversation.
                 json!({"tool_calls":[{"id":"5","function":{"name":"read_shared_groups","arguments":{"action":"list"}}}]})
             }
-            19 | 22 | 25 => {
+            20 | 22 | 25 => {
                 assert!(!has_tools && text.contains("No new group lookup"));
                 assert!(!text.contains("east-source") && !text.contains("west-source"));
-                if *round == 19 {
+                if *round == 20 {
                     assert!(text.contains(PEOPLE) && !text.contains("Any images in West?"));
                 }
                 if *round == 22 {
@@ -187,7 +183,7 @@ fn webui(mut s: TcpStream, round: &mut usize, rejected: &mut bool) {
                     assert!(!text.contains("Any images in West?") && text.contains(PEOPLE));
                 }
                 json!({"content":match *round {
-                    19 => "Tebe znám z tohohle chatu.",
+                    20 => "Tebe znám z tohohle chatu.",
                     22 => "Jo, to byly názvy skupin.",
                     _ => "Reaguju na zprávy, když mě někdo osloví.",
                 }})
@@ -200,11 +196,7 @@ fn webui(mut s: TcpStream, round: &mut usize, rejected: &mut bool) {
             }
             _ => panic!("unexpected inference"),
         };
-        if *round == 15 && !*rejected {
-            *rejected = true;
-        } else {
-            *round += 1;
-        }
+        *round += 1;
         json!({"choices":[{"message": message}]})
     } else {
         assert!(headers[0].starts_with("GET "));
@@ -226,9 +218,8 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
     let web = http.local_addr().unwrap();
     let provider = std::thread::spawn(move || {
         let mut round = 0;
-        let mut rejected = false;
         while round < 27 {
-            webui(http.accept().unwrap().0, &mut round, &mut rejected);
+            webui(http.accept().unwrap().0, &mut round);
         }
     });
     let home = std::env::temp_dir().join(format!("crawly-synthetic-{}", std::process::id()));

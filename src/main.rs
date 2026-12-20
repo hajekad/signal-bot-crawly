@@ -1322,7 +1322,8 @@ fn main() {
                 let mut history = log.clone();
                 // After a private lookup render this turn once, after the
                 // action cue. Otherwise extend the stable transcript prefix.
-                if turn.previous_lookup(graph).is_none() {
+                let follow_up = turn.previous_lookup(graph).is_some();
+                if !follow_up {
                     for m in &turn.messages {
                         graph.append(&mut history, m, false);
                     }
@@ -1376,33 +1377,44 @@ fn main() {
                     })
                 };
                 let used_tools=std::cell::Cell::new(false);
-                let completion = agent::with_assignment(msg,cards.selected_id(chat),||pages.complete(&model, &messages, chat, &archive.chats[chat],&used_tools));
-                let answer = match completion {
-                    Ok(agent::Completion::Handoff(args)) => {
-                        if let Some(mut lookup) = relay::Lookup::from_tool(&args)
-                            .filter(|lookup| lookup.requested(chat, msg, &dm_reply)) {
-                            let hold = lookup.hold(chat, &turn.messages, &mut archive, &dm_reply, &mut ready);
-                            if hold {
-                                turn.draft = None;
-                                turn.lookup = Some(lookup);
-                                *sealed = crypto::Private::new(turn);
-                            }
-                            return hold;
-                        }
-                        // A mistaken proposal is not an action. Continue the
-                        // actual conversation, with no side effects or tools.
-                        used_tools.set(true);
-                        if turn.draft.is_none() && turn.previous_lookup(&archive.chats[chat]).is_some() {
-                            messages = retry_messages(turn, &archive.chats[chat], persona.as_ref(), user, &config);
-                            messages[0].content.push_str(DM_GROUP_CONTEXT);
-                        }
-                        messages[0].content.push_str("\nNo new group lookup is needed. Reply directly in the language of their new message. Keep prior questions settled. Don't discuss tools, access or searches, or invent contacts.");
-                        agent::complete_plain_when(&model, &messages, None, || {
-                            !signal::pending_withdrawal(&[chat]) && deadline > retention::now()
-                        })
+                let intent = std::cell::LazyCell::new(|| dm_reply.intent(chat, msg));
+                let converse = |mut prompt: Vec<memory::ChatMessage>| {
+                    if follow_up && turn.draft.is_none() {
+                        prompt = retry_messages(turn, &archive.chats[chat], persona.as_ref(), user, &config);
+                        prompt[0].content.push_str(DM_GROUP_CONTEXT);
                     }
-                    Ok(agent::Completion::Text(text)) => Ok(text),
-                    Err(e) => Err(e),
+                    prompt[0].content.push_str("\nNo new group lookup is needed. Reply directly in the language of their new message. Keep prior questions settled. Don't discuss tools, access or searches, or invent contacts.");
+                    agent::complete_plain_when(&model, &prompt, None, || {
+                        !signal::pending_withdrawal(&[chat]) && deadline > retention::now()
+                    })
+                };
+                // A reaction to a private answer can otherwise trigger even
+                // the local history tool and reopen the question we just closed.
+                // New tasks, quotes, bursts and media retain the full tool loop.
+                let answer = if follow_up && turn.messages.len() == 1 && turn.draft.is_none()
+                    && !msg.has_visual_media() && msg.original.as_ref().is_some_and(|o| o.bytes == msg.text.len())
+                    && intent.as_ref().is_some_and(|i| i.conversational()) {
+                    converse(messages)
+                } else {
+                    let completion = agent::with_assignment(msg,cards.selected_id(chat),||pages.complete(&model, &messages, chat, &archive.chats[chat],&used_tools,deadline));
+                    match completion {
+                        Ok(agent::Completion::Handoff(args)) => {
+                            if let Some(mut lookup) = relay::Lookup::from_tool(&args)
+                                .filter(|lookup| intent.as_ref().is_some_and(|i| lookup.requested(i))) {
+                                let hold = lookup.hold(chat, &turn.messages, &mut archive, &dm_reply, &mut ready);
+                                if hold {
+                                    turn.draft = None;
+                                    turn.lookup = Some(lookup);
+                                    *sealed = crypto::Private::new(turn);
+                                }
+                                return hold;
+                            }
+                            used_tools.set(true);
+                            converse(messages)
+                        }
+                        Ok(agent::Completion::Text(text)) => Ok(text),
+                        Err(e) => Err(e),
+                    }
                 }.and_then(|text| {
                     let (historical, body) = historical_reply(&text);
                     let selected = historical.and_then(|id| archive.chats[chat].quote_target(id));
@@ -1412,7 +1424,7 @@ fn main() {
                             return Ok((reply, historical));
                         }
                         if !used_tools.get() && deadline>retention::now() && !signal::pending_withdrawal(&[chat]) {
-                            if let Some(new)=review_reply(&model,turn,&log,&reply,clean){return Ok((new,None))}
+                            if let Some(new)=review_reply(&model,turn,&log,&reply,clean,deadline){return Ok((new,None))}
                         }
                         return Ok((reply,None));
                     }
@@ -2079,6 +2091,7 @@ fn review_reply(
     log: &[memory::ChatMessage],
     reply: &str,
     clean: impl Fn(&str) -> Option<String>,
+    deadline: i64,
 ) -> Option<String> {
     if reply.contains(['@', '/', '{']) || reply.contains("[react") {
         return None;
@@ -2101,10 +2114,11 @@ fn review_reply(
     }
     let prefix = reply.strip_suffix(&parsed.text)?;
     let request = novelty::review_request(&msg.text, &parsed.text, &previous, msg.quote.is_some())?;
-    let raw = agent::complete_plain(
+    let raw = agent::complete_plain_when(
         model,
         &[memory::ChatMessage::new("user", &request)],
         Some(0.1),
+        || !signal::pending_withdrawal(&[&chat_of(msg)]) && deadline > retention::now(),
     )
     .ok()?;
     let safe = clean(&novelty::revision(

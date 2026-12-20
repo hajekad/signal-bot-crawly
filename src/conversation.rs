@@ -55,6 +55,7 @@ pub fn outgoing(raw: &str) -> Option<String> {
         || text.contains("private_findings")
         || text.contains("media_in_available_posts")
         || text.contains("by_asker")
+        || text.contains("local_time_now")
         || text.contains("verified_titles")
         || text.contains("current_dm")
         || text.contains("recent_dm")
@@ -190,6 +191,7 @@ impl ChainPages {
         chat: &str,
         graph: &Graph,
         used_tools: &std::cell::Cell<bool>,
+        deadline: i64,
     ) -> Result<agent::Completion, String> {
         let tool = json!({"type":"function","function":{
             "name":"read_reply_graph","description":"Read retained messages in this chat only. By default follow this turn's quote graph. Use beginning=true for the earliest available conversation or topic for earlier related discussions. Page numbers start at 1.",
@@ -216,7 +218,7 @@ impl ChainPages {
             None,
             chat,
             &agent::Hooks {
-                deadline: graph.deadline(),
+                deadline: deadline.min(graph.deadline()),
                 extra_tools,
                 handoff,
                 tweak: &|_| {},
