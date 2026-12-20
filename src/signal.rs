@@ -1453,6 +1453,57 @@ pub fn account_uuid(phone: &str) -> Option<String> {
         .find_map(|s| first_str(s, &["uuid"]))
 }
 
+/// Someone else's typing indicator, or a message that ends their typing.
+pub fn typing_event(env: &Value, own_ids: &[&str]) -> Option<crate::channel::TypingEvent> {
+    use crate::channel::{TypingAction, TypingEvent};
+    let sender = ["sourceNumber", "source", "sourceUuid"]
+        .iter()
+        .filter_map(|k| env[*k].as_str())
+        .find(|s| !s.is_empty())?;
+    let who = env["sourceUuid"].as_str().unwrap_or(sender);
+    if own_ids
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(who) || id.eq_ignore_ascii_case(sender))
+    {
+        return None;
+    }
+    let typing = &env["typingMessage"];
+    let dm = &env["dataMessage"];
+    let group = typing["groupId"]
+        .as_str()
+        .or_else(|| dm["groupInfo"]["groupId"].as_str());
+    let chat = match group {
+        Some(id) if matches!(Thread::of(id), Thread::Group(_)) => id.to_owned(),
+        None if is_aci(who) => dm_chat(sender, Some(who)),
+        _ => return None,
+    };
+    let action = match typing["action"].as_str() {
+        Some("STARTED") => TypingAction::Started,
+        Some("STOPPED") => TypingAction::Stopped,
+        _ if dm.is_object() && dm["reaction"].is_null() => TypingAction::Sent,
+        _ => return None,
+    };
+    Some(TypingEvent {
+        chat,
+        who: who.into(),
+        action,
+    })
+}
+
+/// Everything one envelope carries, in the order the bot handles it.
+fn inbound(env: &Value, own_ids: &[&str]) -> Vec<crate::channel::Inbound> {
+    use crate::channel::Inbound;
+    let mut out: Vec<Inbound> = typing_event(env, own_ids)
+        .map(Inbound::Typing)
+        .into_iter()
+        .collect();
+    out.extend(attachment_ids(env).into_iter().map(Inbound::File));
+    out.extend(parse_envelope(env, own_ids).map(|m| Inbound::Message(Box::new(m))));
+    out.extend(parse_reaction(env, own_ids).map(Inbound::Reaction));
+    out.extend(crate::retention::change(env).map(|(chat, c)| Inbound::Change(chat, c)));
+    out
+}
+
 /// Signal as a `Channel`, over the signal-cli daemon this module talks to.
 pub struct Signal;
 pub static SIGNAL: Signal = Signal;
@@ -1474,6 +1525,21 @@ impl crate::channel::Channel for Signal {
     }
     fn own_id(&self, account: &str) -> Option<String> {
         account_uuid(account)
+    }
+    fn receive(
+        &self,
+        own_ids: &[&str],
+        wait: bool,
+    ) -> Result<Option<Vec<crate::channel::Inbound>>, String> {
+        let event = if wait { next_event() } else { next_event_now() }?;
+        Ok(match event {
+            Event::Notification(n) => Some(
+                envelope(&n)
+                    .map(|env| inbound(env, own_ids))
+                    .unwrap_or_default(),
+            ),
+            Event::Idle => None,
+        })
     }
     fn recipient<'a>(&self, chat: &'a str) -> &'a str {
         recipient(chat)
@@ -1720,6 +1786,42 @@ mod tests {
 
     fn env(s: &str) -> Value {
         serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn inbound_turns_one_envelope_into_ordered_events() {
+        use crate::channel::{Inbound, TypingAction};
+        let them = "00000000-0000-4000-8000-0000000000a1";
+        let e = env(&format!(
+            r#"{{"sourceNumber":null,"sourceUuid":"{them}","source":"{them}","timestamp":5,
+               "dataMessage":{{"timestamp":5,"message":"hello",
+                 "attachments":[{{"id":"file-1","contentType":"image/png","size":3}}]}}}}"#
+        ));
+        let events = inbound(&e, &[ME]);
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|i| match i {
+                Inbound::Typing(t) if t.action == TypingAction::Sent => "typing-sent",
+                Inbound::Typing(_) => "typing",
+                Inbound::File(_) => "file",
+                Inbound::Message(_) => "message",
+                Inbound::Reaction(_) => "reaction",
+                Inbound::Change(..) => "change",
+            })
+            .collect();
+        assert_eq!(kinds, ["typing-sent", "file", "message"]);
+        match &events[2] {
+            Inbound::Message(m) => assert_eq!(m.text, "hello"),
+            _ => unreachable!(),
+        }
+        // The bot's own envelope is no event
+        let own = env(&format!(
+            r#"{{"sourceUuid":"{ME}","source":"{ME}","timestamp":6,
+               "dataMessage":{{"timestamp":6,"message":"mine"}}}}"#
+        ));
+        assert!(inbound(&own, &[ME])
+            .iter()
+            .all(|i| !matches!(i, Inbound::Message(_) | Inbound::Typing(_))));
     }
 
     fn history_row(

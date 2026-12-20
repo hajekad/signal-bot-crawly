@@ -564,55 +564,27 @@ pub struct Typing(HashMap<(String, String), Instant>);
 
 impl Typing {
     pub fn observe(&mut self, env: &Value, own_ids: &[&str], now: Instant) {
-        let Some(sender) = ["sourceNumber", "source", "sourceUuid"]
-            .iter()
-            .filter_map(|k| env[*k].as_str())
-            .find(|s| !s.is_empty())
-        else {
-            return;
-        };
-        let who = env["sourceUuid"].as_str().unwrap_or(sender);
-        if own_ids
-            .iter()
-            .any(|id| id.eq_ignore_ascii_case(who) || id.eq_ignore_ascii_case(sender))
-        {
-            return;
+        if let Some(event) = crate::signal::typing_event(env, own_ids) {
+            self.apply(event, now);
         }
-        let typing = &env["typingMessage"];
-        let dm = &env["dataMessage"];
-        let group = typing["groupId"]
-            .as_str()
-            .or_else(|| dm["groupInfo"]["groupId"].as_str());
-        let chat = match group {
-            Some(id)
-                if matches!(
-                    crate::channel::Thread::of(id),
-                    crate::channel::Thread::Group(_)
-                ) =>
-            {
-                id.to_owned()
-            }
-            None if crate::signal::is_aci(who) => {
-                crate::channel::active().dm_chat(sender, Some(who))
-            }
-            _ => return,
-        };
-        let key = (chat, who.into());
+    }
+    pub fn apply(&mut self, event: crate::channel::TypingEvent, now: Instant) {
+        use crate::channel::TypingAction;
+        let key = (event.chat, event.who);
         let grace = Duration::from_secs(10);
-        match typing["action"].as_str() {
+        match event.action {
             // Signal refreshes active indicators; allow for a lost STOPPED.
-            Some("STARTED") => {
+            TypingAction::Started => {
                 self.0.insert(key, now + Duration::from_secs(15) + grace);
             }
-            Some("STOPPED") => {
+            TypingAction::Stopped => {
                 self.0.insert(key, now + grace);
             }
-            _ if dm.is_object() && dm["reaction"].is_null() => {
+            TypingAction::Sent => {
                 if let Some(deadline) = self.0.get_mut(&key).filter(|d| **d > now) {
                     *deadline = now + grace;
                 }
             }
-            _ => {}
         }
     }
     pub fn expire(&mut self, now: Instant) {

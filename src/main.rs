@@ -293,17 +293,16 @@ fn main() {
         let mut messages = std::mem::take(&mut deferred_messages);
         let mut reactions: Vec<channel::Reaction> = std::mem::take(&mut deferred_reactions);
         while messages.len() < MAX_BATCH {
-            match signal::next_event() {
-                Ok(rpc::Event::Notification(n)) => {
-                    if let Some(env) = signal::envelope(&n) {
-                        typing.observe(env, &own_ids, Instant::now());
-                        received_files.extend(signal::attachment_ids(env));
-                        messages.extend(signal::parse_envelope(env, &own_ids).map(queue_message));
-                        reactions.extend(signal::parse_reaction(env, &own_ids));
-                        changes.extend(retention::change(env));
-                    }
-                }
-                Ok(rpc::Event::Idle) => break,
+            match channel::active().receive(&own_ids, true) {
+                Ok(Some(batch)) => route_inbound(
+                    batch,
+                    &mut messages,
+                    &mut reactions,
+                    &mut received_files,
+                    &mut typing,
+                    &mut changes,
+                ),
+                Ok(None) => break,
                 Err(e) => {
                     // The service manager restarts us; with manual receive mode nothing is lost
                     eprintln!("{}", e);
@@ -2712,18 +2711,28 @@ fn drain_deferred_events(
     typing: &mut Typing,
     changes: &mut Vec<(String, retention::Change)>,
 ) -> Result<(), String> {
-    loop {
-        match signal::next_event_now()? {
-            rpc::Event::Notification(n) => {
-                if let Some(env) = signal::envelope(&n) {
-                    typing.observe(env, own_ids, Instant::now());
-                    files.extend(signal::attachment_ids(env));
-                    messages.extend(signal::parse_envelope(env, own_ids).map(queue_message));
-                    reactions.extend(signal::parse_reaction(env, own_ids));
-                    changes.extend(retention::change(env));
-                }
-            }
-            rpc::Event::Idle => return Ok(()),
+    while let Some(batch) = channel::active().receive(own_ids, false)? {
+        route_inbound(batch, messages, reactions, files, typing, changes);
+    }
+    Ok(())
+}
+
+/// Sort what a service received into this round's lists.
+fn route_inbound(
+    batch: Vec<channel::Inbound>,
+    messages: &mut Vec<(String, crypto::Private)>,
+    reactions: &mut Vec<channel::Reaction>,
+    files: &mut Vec<String>,
+    typing: &mut Typing,
+    changes: &mut Vec<(String, retention::Change)>,
+) {
+    for item in batch {
+        match item {
+            channel::Inbound::Typing(event) => typing.apply(event, Instant::now()),
+            channel::Inbound::File(id) => files.push(id),
+            channel::Inbound::Message(m) => messages.push(queue_message(*m)),
+            channel::Inbound::Reaction(r) => reactions.push(r),
+            channel::Inbound::Change(chat, change) => changes.push((chat, change)),
         }
     }
 }

@@ -248,6 +248,34 @@ impl Message {
     }
 }
 
+/// What someone's typing indicator did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TypingAction {
+    Started,
+    Stopped,
+    /// They sent a message, which ends typing
+    Sent,
+}
+
+/// Someone else's typing indicator in a chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypingEvent {
+    pub chat: String,
+    pub who: String,
+    pub action: TypingAction,
+}
+
+/// One thing a service received, in the order it arrived.
+pub enum Inbound {
+    Typing(TypingEvent),
+    /// A file the service stored, deleted once the round is handled
+    File(String),
+    Message(Box<Message>),
+    Reaction(Reaction),
+    /// An edit, a deletion or a timer change, for the chat it happened in
+    Change(String, crate::retention::Change),
+}
+
 /// What a service can do. Features that need a missing ability stay off for its chats.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Capabilities {
@@ -272,6 +300,11 @@ pub trait Channel: Send + Sync {
     /// Short name for logs and prefixed ids ("signal", "tg", ...)
     fn name(&self) -> &'static str;
     fn capabilities(&self) -> Capabilities;
+
+    // ── Receiving ──
+    /// What arrived next, or None once nothing did. With `wait`, waits up to one loop tick.
+    /// `own_ids` are the bot's own ids, whose messages are not events.
+    fn receive(&self, own_ids: &[&str], wait: bool) -> Result<Option<Vec<Inbound>>, String>;
 
     // ── Chats and people ──
     /// The bot's own id on this service, when the service can tell it
@@ -443,6 +476,9 @@ mod tests {
         }
         fn own_id(&self, _: &str) -> Option<String> {
             None
+        }
+        fn receive(&self, _: &[&str], _: bool) -> Result<Option<Vec<Inbound>>, String> {
+            Ok(None)
         }
         fn list_groups(&self) -> Result<Vec<Group>, String> {
             Ok(Vec::new())
