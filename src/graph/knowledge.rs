@@ -394,7 +394,7 @@ impl Graph {
     fn validate(&self, p: &Proposed) -> Option<Claim> {
         let mut m = self.message(p.source);
         m.reactions.clear();
-        if m.has_images() {
+        if m.has_visual_media() {
             m.restrict_to_original()?;
         }
         // A separate agent reporting back isn't the account's own view.
@@ -552,7 +552,7 @@ impl Graph {
     pub(super) fn evidence(&self, id: usize) -> String {
         let mut message = self.message(id);
         message.reactions.clear();
-        if message.has_images() && message.restrict_to_original().is_none() {
+        if message.has_visual_media() && message.restrict_to_original().is_none() {
             return String::new();
         }
         crate::display_text(&message)

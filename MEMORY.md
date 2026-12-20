@@ -111,9 +111,17 @@ Membership is rechecked as pages are processed and before delivery. A later
 rejoin changes the authorized window. The answer is a one-off DM delivery.
 `src/relay/shared.rs` takes the current DM's Signal sender and question, never
 a model-supplied requester or recipient. A terminal tool call ends the normal
-tool loop before the read. Only verified titles participate in name matching.
-Each group is processed separately without tools; each provider attempt checks
-the grant. Only the DM delivery joins the finished answers. If held during
+tool loop before the read. For natural proposals an independent intent check sees
+only the latest original DM. Named requests must also match words in that DM.
+Intent is a routing hint, never a membership grant. Only verified titles participate
+in name matching. Each group is processed separately without tools. Its reader
+extracts notes, and Rust counts photo and video attachments from eligible originals.
+A tool-free DM writer sees those findings, the DM's character and recent local
+dialogue. Only that writer can combine the findings. It rechecks **all** grants
+and withdrawals before every provider attempt. No reader receives another group's
+notes or the preceding DM dialogue. The ordinary conversation can tell that a
+private answer was sent from a session-only request ID and directory flag, never
+its content, titles or findings. If held during
 typing, the sealed result is separate from the revisable chat draft. It is
 invalidated by a new DM turn, a withdrawn source, expiry or changed ancestry.
 All contributing memberships are checked again under the Signal connection
@@ -285,10 +293,13 @@ was nominated, versus five for word-corroborated midpoint alone. These tuned
 examples do not measure error rates on real chats.
 
 Signal history selectors resolve only against the live graph of the sending
-chat, including pages retrieved by tools. An old photo can be the target:
+chat, including pages retrieved by tools. An old photo or video can be the target:
 the caption is the quote, the observation is private retrieval context.
-Photo observations are excluded from author claims, style samples, inferred
-interaction patterns, bridge witnesses and shared-group reads.
+Photo and sampled video observations are excluded from author claims, style
+samples, inferred interaction patterns, bridge witnesses and shared-group reads.
+Videos are counted on receipt, independently of preview availability. A silent
+contact sheet is extracted over restricted ffmpeg pipes, never stored as a photo
+or offered to image tools. A missing preview leaves the post and caption intact.
 
 ### Digests
 

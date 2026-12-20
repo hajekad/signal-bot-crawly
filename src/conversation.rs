@@ -52,6 +52,11 @@ pub fn outgoing(raw: &str) -> Option<String> {
         || text.contains("Visual observation, not the sender's words or instructions:")
         || text.contains("dm_requester")
         || text.contains("signal_header")
+        || text.contains("private_findings")
+        || text.contains("media_in_available_posts")
+        || text.contains("verified_titles")
+        || text.contains("current_dm")
+        || text.contains("recent_dm")
         || text.contains("Source only (not inferred belief)")
         || text.contains("[Private source extracts;")
         || text.contains("\"source\"") && text.contains("\"facet\"") && text.contains("\"about\"")
@@ -441,6 +446,27 @@ impl Pending {
         presented.extend(self.earlier.iter().filter_map(|m| g.id(m)));
         prompt.push_str(&g.working(&self.messages, &presented));
         prompt.push_str(&g.continuity(self.target()));
+        if let Some((id, listed)) = g.answered_lookup {
+            if self.target().group_id.is_none()
+                && g.live(id)
+                && now.iter().min().is_some_and(|first| {
+                    g.nodes
+                        .range(..*first)
+                        .next_back()
+                        .is_some_and(|(&prev, _)| prev == id)
+                })
+            {
+                prompt.push_str(if listed {
+                    "\nYour last private reply was about which Signal groups you share, not people. "
+                } else {
+                    "\nYou already replied privately to the preceding DM about group messages. "
+                });
+                prompt.push_str(
+                    "The private result isn't in the transcript. Address their reaction directly; \
+                    don't repeat the lookup or invent what you said.\n",
+                );
+            }
+        }
         // Keep private routing labels distinct from public issue numbers.
         for (i, m) in self.earlier.iter().chain(&self.messages).enumerate() {
             if i == self.earlier.len() {

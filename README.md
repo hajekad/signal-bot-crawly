@@ -66,6 +66,11 @@ through open standards:
   configured vision model. The same sealed message records who sent the image, the caption
   and a fallible visual observation. A swipe-reply quotes only the caption. Tag the bot for
   a response in its own voice. `VISION_MODEL=none` disables vision.
+- **Videos**: a clip counts as a video even without a caption or a working preview.
+  For supported MP4/MOV and WebM/Matroska clips up to 20 MiB, ffmpeg samples up to
+  six frames from the opening seconds locally. With vision enabled, the model sees
+  that one silent preview. The clip itself is deleted after handling. View-once
+  messages are excluded from memory.
 - **Stickers** are seen like pictures.
 - **Profiles**: ask about someone and it can look at their profile: name, about text and what
   their picture shows, or the group's name and description. Never their phone number or
@@ -154,15 +159,19 @@ through open standards:
 - Each group has only its own history. In a DM, ask “Which groups do we share?”,
   “When did we agree to meet in Hiking?” or “What did I say in our groups yesterday?”
   The shortcuts `groups` and `group Exact group name | When are we meeting?` work
-  without relying on the model to select a tool. For a question across several
-  groups, each is answered independently and the results are listed in the DM.
+  without relying on the model to select a tool. Natural lookups require a new
+  request in the latest DM. Each group is read independently; the DM's active
+  character uses the findings to write one conversational reply. Only the literal
+  `groups` shortcut returns a directory directly.
   The daemon must verify both current memberships before retrieval and again before
   sending. The later of the two join revisions is the starting point. Ambiguous names,
   missing proof, messages without verified revisions or original-text boundaries, and
   sources from before a rejoin are excluded. This includes older archives and local
   outgoing records. Crawly builds a temporary index from eligible originals alone,
   without inherited summaries, names, inferred links, reactions, tools or other histories.
-  The private answer stays out of normal DM memory and tool results.
+  A shared read can use the sender's caption and photo/video counts, including
+  captionless posts, but not private vision notes. A gap in coverage doesn't
+  mean nobody posted. The private answer stays out of DM history and tool results.
 - In a group: `@Clanker text @Petr: Are you coming?` Use actual Signal mentions.
   Petr can swipe-reply to the delivered DM. Only text directly quoting that message
   is eligible for one report to the originating group after ten seconds of quiet.
@@ -448,7 +457,7 @@ Everything is set through environment variables. Only the first two are required
 |---|---|---|
 | `IMAGE_API_URL` / `IMAGE_API_KEY` | Open WebUI's engine | OpenAI-compatible image API (needed for model choice and negative prompts) |
 | `IMAGE_MODEL` / `IMAGE_MODELS` | `z-image-turbo` / all | Default image model / comma-separated models the bot may pick and fall back to |
-| `VISION_MODEL` | `moonshotai/kimi-k3.1-pro` | Model (in Open WebUI) that looks at pictures, stickers and camera frames; `none` = off |
+| `VISION_MODEL` | `moonshotai/kimi-k3.1-pro` | Model (in Open WebUI) that looks at pictures, video previews, stickers and camera frames; `none` = off |
 | `AUDIO_MODEL` | `xiaomi/mimo-v2.6-pro` | Model (in Open WebUI) that listens to voice messages and music; `none` = off |
 | `SONG_API_URL` / `SONG_API_KEY` | off | Music endpoint: `POST {"model", "input"}` with a bearer key |
 | `SONG_MODELS` | `google/lyria-3-pro` | Music models in order; later ones are fallbacks |

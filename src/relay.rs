@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod scenarios;
 mod shared;
-pub use shared::{shared_tool, Lookup, SHARED_TOOL};
+pub use shared::{shared_tool, DmReply, Lookup, SHARED_TOOL};
 
 pub fn tagged<'a>(m: &'a Message, bot: &str) -> Option<&'a signal::Mention> {
     m.group_id.as_ref()?;
@@ -44,12 +44,17 @@ fn text_recipient<'a>(m: &'a Message, bot: &str) -> Option<&'a signal::Mention> 
 
 fn eligible(g: &Graph, group: &str, window: (u32, u32)) -> Vec<usize> {
     let now = retention::now();
-    g.scoped(|m| {
-        m.original.is_some()
-            && m.group_id.as_deref() == Some(group)
+    g.scoped(|id, m| {
+        m.group_id.as_deref() == Some(group)
             && m.group_revision
                 .is_some_and(|r| (window.0..=window.1).contains(&r))
             && retention::deadline(m) > now
+            // An invalid boundary cannot disclose a local note, suppress
+            // other valid rows, or wake a forgotten quote ancestor.
+            && m.original.as_ref().is_some_and(|o| {
+                let size = g.sizes[&id];
+                o.bytes == size || (o.bytes < size && g.message(id).text.is_char_boundary(o.bytes))
+            })
     })
 }
 
@@ -67,8 +72,7 @@ fn shared_view(g: &Graph, group: &str, window: (u32, u32)) -> Option<Graph> {
     let mut scoped = Archive::default();
     for id in ids {
         let mut m = g.message(id);
-        m.reactions.clear();
-        m.restrict_to_original()?;
+        m.restrict_to_event()?;
         if g.parent(id).is_none_or(|p| !allowed.contains(&p)) {
             m.quote = None;
         }
@@ -527,6 +531,7 @@ mod tests {
                         bytes: 0,
                         named: false,
                         images: 0,
+                        videos: 0,
                         named_tags: vec![],
                     }),
                     ..Default::default()

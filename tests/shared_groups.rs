@@ -10,6 +10,9 @@ use std::{
 
 const WHO: &str = "00000000-0000-4000-8000-000000000101";
 const OTHER: &str = "00000000-0000-4000-8000-000000000102";
+const PEOPLE: &str = "A koho tady vlastně znáš?";
+const REACTION: &str = "To mi připadá jako seznam skupin.";
+const BEHAVIOR: &str = "A proč v těch skupinách jsi, co tam děláš?";
 
 struct Running(Child, std::path::PathBuf);
 impl Drop for Running {
@@ -37,10 +40,19 @@ fn webui(mut s: TcpStream, round: &mut usize) {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["provider"], json!({"zdr":true, "data_collection":"deny"}));
         let text = body["messages"].to_string();
-        for forbidden in ["prejoin", "not-shared", "west-answer", "east-answer"] {
+        for forbidden in ["prejoin", "not-shared", "One trip was delayed.", "You sent a video there."] {
             assert!(!text.contains(forbidden));
         }
         let has_tools = body["tools"].is_array();
+        if !matches!(*round, 4 | 5) {
+            assert!(!text.contains("east-answer") && !text.contains("west-answer"));
+        }
+        if *round >= 13 {
+            assert!(!text.contains("turquoise canoe") && !text.contains("Visual details unavailable"));
+        }
+        if *round >= 17 {
+            assert!(!text.contains("riverbank") && !text.contains("private-clip-note"));
+        }
         let message = match *round {
             0 => {
                 assert!(text.contains("our shared groups"));
@@ -51,10 +63,24 @@ fn webui(mut s: TcpStream, round: &mut usize) {
                     {"id":"2","function":{"name":"read_shared_groups","arguments":"{\"action\":\"all\"}"}}
                 ]})
             }
-            1 | 2 => {
+            1 | 14 | 18 | 21 | 24 => {
+                assert!(!has_tools && text.contains("Classify just this new Signal DM"));
+                let utterance = body["messages"][1]["content"].as_str().unwrap();
+                let (expected, answer) = match *round {
+                    1 => ("What happened in our shared groups?", "all"),
+                    14 => ("Any images in West?", "read"),
+                    18 => (PEOPLE, "chat"),
+                    21 => (REACTION, "chat"),
+                    _ => (BEHAVIOR, "chat"),
+                };
+                assert_eq!(utterance, json!(expected).to_string());
+                json!({"content":answer})
+            }
+            2 | 3 => {
                 assert!(!has_tools);
+                assert!(text.contains("private factual notes"));
                 assert!(text.contains("our shared groups"));
-                let east = *round == 1;
+                let east = *round == 2;
                 assert_eq!(text.contains("east-source"), east);
                 assert_eq!(text.contains("west-source"), !east);
                 let input = body["messages"][1]["content"].as_str().unwrap();
@@ -62,42 +88,100 @@ fn webui(mut s: TcpStream, round: &mut usize) {
                 assert_eq!(row["dm_requester"], east);
                 json!({"content": if east {"east-answer"} else {"west-answer"}})
             }
-            3 | 4 => {
+            4 | 5 => {
+                // Only the final DM voice gets the findings together. Force
+                // a copied note once: neither version may enter DM history.
+                assert!(!has_tools && text.contains("synthetic DM voice"));
+                assert!(text.contains("private_findings") && text.contains("east-answer") && text.contains("west-answer"));
+                assert!(!text.contains("east-source") && !text.contains("west-source"));
+                json!({"content":if *round == 4 {"east-answer"} else {"One trip was delayed."}})
+            }
+            6 | 7 => {
                 assert!(!text.contains("east-source") && !text.contains("west-source"));
                 assert!(text.contains("ordinary follow-up"));
-                if *round == 3 {
+                if *round == 6 {
                     assert!(has_tools);
+                    assert!(text.contains("already replied privately"));
                     json!({"content":"[Signal: MsgRef5] rejected draft"})
                 } else {
                     assert!(!has_tools && !text.contains("MsgRef") && !text.contains("rejected draft"));
                     json!({"content":"ordinary answer"})
                 }
             }
-            5 => {
+            8 => {
                 assert!(!has_tools);
                 assert!(text.contains("west-source") && text.contains("passive-correction"));
                 assert!(text.contains("replying to") && text.contains("signal_header"));
                 assert!(!text.contains("ordinary follow-up") && !text.contains("east-source"));
                 json!({"content":"The crossing was postponed."})
             }
-            6 => {
+            9 => {
                 assert!(text.contains("data:image/jpeg;base64,") && text.contains("riverbank"));
                 assert!(!has_tools && !text.contains("west-source"));
                 json!({"content":"A turquoise canoe beside the reeds."})
             }
-            7 => {
+            10 => {
                 assert!(has_tools && text.contains("read_reply_graph"));
                 json!({"tool_calls":[{"id":"3","function":{"name":"read_reply_graph","arguments":"{\"beginning\":true}"}}]})
             }
-            8 => {
+            11 => {
                 assert!(text.contains("MsgRef3") && text.contains("sent 1 image"));
                 assert!(text.contains("turquoise canoe") && !text.contains("east-source"));
                 json!({"content":"[reply MsgRef3] A turquoise canoe beside the reeds."})
             }
-            9 => {
+            12 => {
                 assert!(!has_tools && !text.contains("MsgRef") && !text.contains("east-source"));
                 assert!(text.contains("turquoise canoe") && text.contains("which boat"));
                 json!({"content":"Is this the boat you meant?"})
+            }
+            13 => {
+                assert!(has_tools && text.contains("Any images in West?") && !text.contains("riverbank"));
+                json!({"tool_calls":[{"id":"4","function":{"name":"read_shared_groups","arguments":{"action":"read","group":"West"}}}]})
+            }
+            15 => {
+                assert!(!has_tools && !text.contains("east-source") && !text.contains("ordinary follow-up"));
+                let input = body["messages"][1]["content"].as_str().unwrap();
+                let rows: Vec<Value> = input.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+                let photo = rows.iter().find(|row| row["text"] == "riverbank").unwrap();
+                assert_eq!(photo["images"], 1);
+                assert_eq!(photo["dm_requester"], false);
+                let clip = rows.iter().find(|row| row["videos"] == 1).unwrap();
+                assert_eq!(clip["text"], "");
+                assert_eq!(clip["dm_requester"], true);
+                assert_eq!(clip["images"], 0);
+                json!({"content":"private-clip-note"})
+            }
+            16 => {
+                assert!(!has_tools && text.contains("private-clip-note") && !text.contains("riverbank"));
+                let facts: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(facts["verified_titles"],json!(["West"]));
+                assert!(facts["recent_dm"].to_string().contains("ordinary answer"));
+                assert_eq!(facts["private_findings"][0]["media_in_available_posts"],
+                    json!({"videos":1,"photos":1,"by_asker":{"videos":1,"photos":0}}));
+                json!({"content":"You sent a video there."})
+            }
+            17 | 20 | 23 => {
+                assert!(has_tools);
+                if *round == 20 {
+                    assert!(text.contains("which Signal groups you share, not people"));
+                }
+                // Repeat the mistaken directory proposal from the real conversation.
+                json!({"tool_calls":[{"id":"5","function":{"name":"read_shared_groups","arguments":{"action":"list"}}}]})
+            }
+            19 | 22 | 25 => {
+                assert!(!has_tools && text.contains("No new group lookup"));
+                assert!(!text.contains("east-source") && !text.contains("west-source"));
+                json!({"content":match *round {
+                    19 => "Tebe znám z tohohle chatu.",
+                    22 => "Jo, to byly názvy skupin.",
+                    _ => "Reaguju na zprávy, když mě někdo osloví.",
+                }})
+            }
+            26 => {
+                assert!(!has_tools && text.contains("synthetic DM voice"));
+                let facts: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(facts["private_findings"],json!([{"group":"Quiet","available":false}]));
+                json!({"content":"I can't tell whether you shared a clip there."})
             }
             _ => panic!("unexpected inference"),
         };
@@ -123,7 +207,7 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
     let web = http.local_addr().unwrap();
     let provider = std::thread::spawn(move || {
         let mut round = 0;
-        while round < 10 {
+        while round < 27 {
             webui(http.accept().unwrap().0, &mut round);
         }
     });
@@ -138,6 +222,7 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
             .env("OPEN_WEBUI_URL", format!("http://{web}"))
             .env("OPEN_WEBUI_API_KEY", "synthetic")
             .env("VISION_MODEL", "synthetic-vision")
+            .env("DM_PROMPT", "synthetic DM voice")
             .env("BOT_UUID", "00000000-0000-4000-8000-000000000103")
             .env("SIGNAL_PHONE_NUMBER", "+15550001000")
             .env("SIGNAL_CLI_TCP", signal.local_addr().unwrap().to_string())
@@ -175,9 +260,17 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
                 json!(1)
             }
             "listGroups" if params["memberUuid"].is_null() => {
-                json!([{"id":"e","name":"East"},{"id":"w","name":"West"},{"id":"n","name":"Hidden"}])
+                if sent == 10 {
+                    json!([{"id":"q","name":"Quiet"}])
+                } else {
+                    json!([{"id":"e","name":"East"},{"id":"w","name":"West"},{"id":"n","name":"Hidden"}])
+                }
             }
             "listGroups" => {
+                assert!(
+                    !matches!(sent, 6 | 8 | 9),
+                    "an ordinary DM must not start discovery"
+                );
                 assert_eq!(params["memberUuid"], WHO);
                 if params["groupId"][0] == "n" {
                     json!({})
@@ -193,6 +286,13 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
                 assert_eq!(params["quoteMessage"], "riverbank");
                 assert_eq!(params["message"], "Is this the boat you meant?");
                 sent += 1;
+                // Captionless video, stay off, no usable preview. A DM
+                // about photos should still learn that it was a video.
+                let media = json!({"timestamp":518400019,"attachments":[{"id":"clip","contentType":"video/mp4","size":30000000}],
+                    "groupInfo":{"groupId":"w","revision":5}});
+                writeln!(socket,"{}",json!({"method":"receive","params":{"result":{"envelope":{"sourceUuid":WHO,"dataMessage":media}}}})).unwrap();
+                let dm = json!({"timestamp":518400020,"message":"Any images in West?"});
+                writeln!(socket,"{}",json!({"method":"receive","params":{"result":{"envelope":{"sourceUuid":WHO,"dataMessage":dm}}}})).unwrap();
                 json!({"timestamp":518400018})
             }
             "send" if sent == 3 => {
@@ -222,13 +322,35 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
                 assert_eq!(params["recipient"], json!([WHO]));
                 let expected = [
                     "• East\n• West",
-                    "East:\neast-answer\n\nWest:\nwest-answer",
+                    "One trip was delayed.",
                     "ordinary answer",
+                    "",
+                    "",
+                    "You sent a video there.",
+                    "Tebe znám z tohohle chatu.",
+                    "• East\n• West",
+                    "Jo, to byly názvy skupin.",
+                    "Reaguju na zprávy, když mě někdo osloví.",
+                    "I can't tell whether you shared a clip there.",
                 ];
                 assert_eq!(params["message"], expected[sent]);
                 sent += 1;
                 if sent == 2 {
                     event(7, WHO, "ordinary follow-up", Value::Null);
+                }
+                if (6..=10).contains(&sent) {
+                    event(
+                        518400020 + sent,
+                        WHO,
+                        [
+                            PEOPLE,
+                            "groups",
+                            REACTION,
+                            BEHAVIOR,
+                            "group Quiet | Did I send a video?",
+                        ][sent - 6],
+                        Value::Null,
+                    );
                 }
                 if sent == 3 {
                     // Stay was never enabled. One earlier and one same-batch
@@ -252,10 +374,10 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
             _ => json!([]),
         };
         writeln!(socket, "{}", json!({"id":req["id"],"result":result})).unwrap();
-        if sent == 5 {
+        if sent == 11 {
             break;
         }
     }
-    assert_eq!(sent, 5);
+    assert_eq!(sent, 11);
     provider.join().unwrap();
 }

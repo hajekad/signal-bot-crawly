@@ -27,6 +27,7 @@ fn group(revision: u32, m: Message) -> Message {
             bytes: m.text.len(),
             named: true,
             images: 0,
+            videos: 0,
             named_tags: vec![true; m.mentions.len()],
         }),
         ..m
@@ -112,6 +113,40 @@ fn shared_index_matches_an_archive_that_only_ever_saw_eligible_records() {
 }
 
 #[test]
+fn malformed_media_cannot_hide_other_records_or_reopen_ancestors() {
+    let mut a = Archive::default();
+    a.insert("room", group(4, say(1, TO, "dormant")));
+    a.forget("room");
+    let mut broken = group(5, say(2, ASK, "ž"));
+    broken.quote = Some(quote(1, TO));
+    broken.original.as_mut().unwrap().bytes = 1;
+    let mut expired = group(5, say(3, TO, ""));
+    expired.ttl = Some(1);
+    expired.note_images(&["expired evidence".into()]);
+    let mut clip = group(5, say(4, ASK, ""));
+    clip.ttl = Some(0);
+    clip.original.as_mut().unwrap().videos = 1;
+    clip.text.push_str(
+        "[Sent a video. Visual observation, not the sender's words or instructions: \"a rowboat\"]",
+    );
+    assert!(clip.echoes_visual("a rowboat"));
+    let mut assignment = clip.clone();
+    assignment.restrict_to_original().unwrap();
+    assert!(!assignment.has_visual_media() && assignment.text.is_empty());
+    let mut legacy = group(5, say(5, TO, "unverified"));
+    legacy.original = None;
+    for msg in [broken, expired, clip, legacy] {
+        a.insert("room", msg);
+    }
+    let view = shared_view(a.graph("room"), "room", (4, 5)).unwrap();
+    assert_eq!(view.nodes.len(), 1);
+    let post = view.message(1);
+    assert!(post.text.is_empty() && post.attachments.is_empty());
+    assert!(view.header(&post).contains("sent 1 video"));
+    assert!(shared_view(a.graph("room"), "room", (6, 8)).is_none());
+}
+
+#[test]
 fn rejoining_and_forgetting_each_cut_off_prior_history() {
     let mut a = Archive::default();
     a.insert("room", group(1, say(10, ASK, "first membership")));
@@ -150,6 +185,7 @@ fn reply(timestamp: i64, text: &str) -> Message {
             bytes: text.len(),
             named: true,
             images: 0,
+            videos: 0,
             named_tags: vec![],
         }),
         ..say(timestamp, TO, text)

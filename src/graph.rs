@@ -61,8 +61,11 @@ pub struct Graph {
     links: BTreeMap<(usize, usize), (&'static str, f64)>,
     knowledge: knowledge::Index,
     projection_revision: u64,
-    /// Invalidates temporary scoped reads on edits, removals and changed ancestry.
+    /// Invalidates held scoped reads when records arrive, change or disappear.
     pub(crate) source_generation: u64,
+    /// Local request ID and whether it asked for a directory, never a
+    /// shared group's identity or the answer.
+    pub(crate) answered_lookup: Option<(usize, bool)>,
     dense_changed: bool,
 }
 
@@ -226,7 +229,7 @@ impl Archive {
                     let mut m = g.message(id);
                     // Describe the image in this message's search vector, not
                     // in the sender's preferences or reply-bridge evidence.
-                    let original = !m.has_images() && m.restrict_to_original().is_some();
+                    let original = !m.has_visual_media() && m.restrict_to_original().is_some();
                     let personal =
                         original && m.sender_uuid.as_deref().is_some_and(crate::signal::is_aci);
                     g.dense_changed |=
@@ -320,10 +323,11 @@ impl Archive {
             g.session_deliveries.insert(g.next);
         }
         g.save(g.next, m);
+        // A newly arrived post can also invalidate a held "nothing found".
+        g.source_generation += 1;
         if relinked {
             // A late parent can complete a dormant path or disambiguate
             // previous context. Old annotations were inferred without it.
-            g.source_generation += 1;
             g.knowledge.claims.clear();
             g.knowledge.relations.clear();
             g.refresh_ancestry();
@@ -475,10 +479,10 @@ impl Graph {
 
     /// Visibility in a narrower view: an otherwise inaccessible bridge
     /// (e.g. a pre-join quote) cannot wake a dormant branch for a DM.
-    pub fn scoped(&self, allowed: impl Fn(&Message) -> bool) -> Vec<usize> {
+    pub fn scoped(&self, allowed: impl Fn(usize, &Message) -> bool) -> Vec<usize> {
         let mut ids = BTreeSet::new();
         for (&id, m) in self.nodes.range((self.policy.boundary + 1)..) {
-            if !allowed(m) {
+            if !allowed(id, m) {
                 continue;
             }
             ids.insert(id);
@@ -486,7 +490,7 @@ impl Graph {
             while let Some(p) = self.parent(tip) {
                 if p > self.policy.boundary
                     || !self.visible(p)
-                    || !allowed(&self.nodes[&p])
+                    || !allowed(p, &self.nodes[&p])
                     || !ids.insert(p)
                 {
                     break;
@@ -521,11 +525,47 @@ impl Graph {
             );
         }
     }
+
+    /// A little conversational context for the final DM writer. No group
+    /// reader gets this. Stop at a character change, forgotten branch or
+    /// isolated delivery; exclude private observations and session output.
+    pub fn dm_dialogue_before(&self, first: &Message) -> Vec<ChatMessage> {
+        let Some(end) = self.id(first).filter(|_| first.group_id.is_none()) else {
+            return vec![];
+        };
+        let mut recent = Vec::new();
+        for (&id, m) in self.nodes.range(..end).rev().take(4) {
+            if m.group_id.is_some()
+                || !self.live(id)
+                || self.historical(id)
+                || self.session_deliveries.contains(&id)
+                || id <= self.policy.boundary
+            {
+                break;
+            }
+            let mut row = self.message(id);
+            let role = if identity(&row) == bot_identity().0 {
+                "assistant"
+            } else if row.restrict_to_original().is_some() {
+                "user"
+            } else {
+                break;
+            };
+            let text = display_text(&row);
+            if !text.is_empty() && text.len() <= 4096 {
+                recent.push(ChatMessage::new(role, &text));
+            }
+        }
+        recent.reverse();
+        recent
+    }
+
     pub fn bound_session(&mut self, until: i64) {
         self.session_until = Some(self.session_until.unwrap_or(i64::MAX).min(until));
     }
 
     fn clear_session(&mut self) {
+        self.answered_lookup = None;
         self.transcripts = Default::default();
         self.session_until = None;
         if !self.session_deliveries.is_empty() {
@@ -715,7 +755,7 @@ impl Graph {
                 && self.live(id)
                 && !self.session_deliveries.contains(&id)
                 && self.nodes[&id].voice_generation.is_none()
-                && !self.nodes[&id].has_images()
+                && !self.nodes[&id].has_visual_media()
                 && self.nodes[&id]
                     .original
                     .as_ref()
@@ -846,6 +886,9 @@ impl Graph {
         );
         if let Some(o) = m.original.as_ref().filter(|o| o.images > 0) {
             header.push_str(&format!(" sent {} image(s)", o.images));
+        }
+        if let Some(o) = m.original.as_ref().filter(|o| o.videos > 0) {
+            header.push_str(&format!(" sent {} video(s)", o.videos));
         }
         if identity(m) == bot_identity().0 {
             if let Some(name) = &m.character {
@@ -1319,7 +1362,7 @@ impl Graph {
         }
         let written = |id| {
             let mut message = self.message(id);
-            if message.has_images() {
+            if message.has_visual_media() {
                 message.restrict_to_original()?;
             }
             (!message.text.trim().is_empty()).then_some(message)
@@ -1581,7 +1624,7 @@ mod tests {
             .lookup(Some("turquoise canoe"), 0)
             .unwrap()
             .contains("sent 1 image"));
-        assert!(g.quote_target(1).unwrap().has_images());
+        assert!(g.quote_target(1).unwrap().has_visual_media());
         assert_eq!(g.evidence(1), "On the lake");
         assert_eq!(g.spoken_by(&["member"], 8, 1)[0].1.text, "On the lake");
         assert!(a.graph("other").quote_target(1).is_none());

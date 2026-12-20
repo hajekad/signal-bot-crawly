@@ -1,5 +1,4 @@
-//! Audio files: what format a clip is in, and conversion through ffmpeg when it's installed.
-//! Conversion runs over pipes, so no audio touches the disk.
+//! Media conversion through ffmpeg when installed. All input and output use pipes.
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -79,6 +78,58 @@ pub fn ffmpeg(input: &[u8], args: &[&str]) -> Option<Vec<u8>> {
     let out = child.wait_with_output().ok()?;
     let _ = writer.join();
     (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+}
+
+/// One small, silent contact sheet. Restrict the input to known containers
+/// and pipes: a received playlist or external media reference must not make
+/// ffmpeg open files or network connections. Partial tiles cover short clips.
+pub fn video_preview(input: &[u8]) -> Option<Vec<u8>> {
+    let container = if input.get(4..8) == Some(b"ftyp") {
+        "mov"
+    } else if input.starts_with(b"\x1a\x45\xdf\xa3") {
+        "matroska"
+    } else {
+        return None;
+    };
+    ffmpeg(
+        input,
+        &[
+            "-timelimit",
+            "6",
+            "-max_alloc",
+            "67108864",
+            "-protocol_whitelist",
+            "pipe",
+            "-threads",
+            "1",
+            "-max_pixels",
+            "16777216",
+            "-f",
+            container,
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:V:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-filter_threads",
+            "1",
+            "-vf",
+            "select='isnan(prev_selected_t)+gte(t-prev_selected_t,selected_n)',\
+                scale=320:240:force_original_aspect_ratio=decrease,\
+                pad=320:240:(ow-iw)/2:(oh-ih)/2,setsar=1,tile=3x2",
+            "-frames:v",
+            "1",
+            "-threads",
+            "1",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "mjpeg",
+            "pipe:1",
+        ],
+    )
 }
 
 /// Whether ffmpeg can be run here.
@@ -253,6 +304,36 @@ pub fn for_sending(bytes: Vec<u8>) -> (&'static str, &'static str, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_preview_uses_only_the_clip_and_flushes_short_tiles() {
+        assert!(video_preview(b"#EXTM3U\nfile:///ignore").is_none());
+        if !has_ffmpeg() {
+            return;
+        }
+        let clip = ffmpeg(
+            &[],
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:size=160x90:rate=5",
+                "-t",
+                "0.4",
+                "-c:v",
+                "mpeg4",
+                "-movflags",
+                "frag_keyframe+empty_moov",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ],
+        )
+        .unwrap();
+        let preview = video_preview(&clip).unwrap();
+        assert!(preview.starts_with(b"\xff\xd8\xff"));
+        assert!(preview.ends_with(b"\xff\xd9"));
+    }
 
     #[test]
     fn test_kind_from_magic_bytes() {

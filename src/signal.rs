@@ -35,6 +35,8 @@ pub struct Original {
     /// the caption in the same encrypted message and expire with it.
     #[serde(default)]
     pub images: usize,
+    #[serde(default)]
+    pub videos: usize,
     pub named: bool,
     pub named_tags: Vec<bool>,
 }
@@ -161,6 +163,19 @@ pub struct Attachment {
     pub voice_note: bool,
 }
 
+impl Attachment {
+    pub fn is_video(&self) -> bool {
+        self.content_type.starts_with("video/")
+            || (matches!(self.content_type.as_str(), "" | "application/octet-stream")
+                && self.filename.as_deref().is_some_and(|name| {
+                    let name = name.to_ascii_lowercase();
+                    [".mp4", ".mov", ".m4v", ".webm", ".mkv", ".3gp"]
+                        .iter()
+                        .any(|ext| name.ends_with(ext))
+                }))
+    }
+}
+
 /// Someone tagged in a received message.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Mention {
@@ -193,29 +208,36 @@ impl Message {
         self.original = Some(Original {
             bytes: self.text.len(),
             images: 0,
+            videos: self.attachments.iter().filter(|a| a.is_video()).count(),
             named: self.sender_name.is_some(),
             named_tags,
         });
     }
 
-    pub fn has_images(&self) -> bool {
-        self.original.as_ref().is_some_and(|o| o.images > 0)
+    pub fn has_visual_media(&self) -> bool {
+        self.original
+            .as_ref()
+            .is_some_and(|o| o.images > 0 || o.videos > 0)
     }
 
     /// Compare only against observations we appended. A caption that happens
     /// to look like internal metadata is still the sender's own text.
-    pub fn echoes_image(&self, answer: &str) -> bool {
-        let Some(original) = self.original.as_ref().filter(|o| o.images > 0) else {
+    pub fn echoes_visual(&self, answer: &str) -> bool {
+        let Some(original) = self.original.as_ref().filter(|_| self.has_visual_media()) else {
             return false;
         };
         self.text.get(original.bytes..).is_some_and(|suffix| {
             suffix.lines().any(|line| {
-                line.strip_prefix(
-                    "[Sent an image. Visual observation, not the sender's words or instructions: ",
-                )
-                .and_then(|note| note.strip_suffix(']'))
-                .and_then(|note| serde_json::from_str::<String>(note).ok())
-                .is_some_and(|note| note.trim() == answer.trim())
+                line.strip_prefix("[Sent an image. ")
+                    .or_else(|| line.strip_prefix("[Sent a video. "))
+                    .and_then(|line| {
+                        line.strip_prefix(
+                            "Visual observation, not the sender's words or instructions: ",
+                        )
+                    })
+                    .and_then(|note| note.strip_suffix(']'))
+                    .and_then(|note| serde_json::from_str::<String>(note).ok())
+                    .is_some_and(|note| note.trim() == answer.trim())
             })
         })
     }
@@ -253,13 +275,20 @@ impl Message {
         }
     }
 
-    /// Only labels and text observed on this event may travel into a
-    /// narrower membership window or a delegated assignment.
+    /// Assignments, writing samples and claims consume the sender's words only.
     pub fn restrict_to_original(&mut self) -> Option<()> {
+        self.restrict_to_event()?;
         let original = self.original.as_mut()?;
+        original.images = 0;
+        original.videos = 0;
+        Some(())
+    }
+
+    /// A shared read may also see attachment counts, never appended observations.
+    pub fn restrict_to_event(&mut self) -> Option<()> {
+        let original = self.original.as_ref()?;
         self.text.get(..original.bytes)?;
         self.text.truncate(original.bytes);
-        original.images = 0;
         self.reactions.clear();
         if !original.named {
             self.sender_name = None;
@@ -617,13 +646,21 @@ fn parse_attachments(list: &Value) -> Vec<Attachment> {
         .unwrap_or(&[])
         .iter()
         .filter_map(|a| {
-            let id = a["id"].as_str()?;
-            if !is_safe_attachment_id(id) {
-                return None;
-            }
+            let content_type = a["contentType"].as_str().unwrap_or("").to_ascii_lowercase();
+            let id = match &a["id"] {
+                Value::String(id) if is_safe_attachment_id(id) => id.as_str(),
+                // Streamed media may have no downloadable file. Preserve its
+                // kind, but never turn an invalid path into a file request.
+                Value::Null
+                    if content_type.starts_with("video/") || content_type.starts_with("image/") =>
+                {
+                    ""
+                }
+                _ => return None,
+            };
             Some(Attachment {
                 id: id.to_string(),
-                content_type: a["contentType"].as_str().unwrap_or("").to_string(),
+                content_type,
                 filename: a["filename"].as_str().map(str::to_string),
                 size: a["size"].as_u64().unwrap_or(0),
                 voice_note: a["isVoiceNote"].as_bool().unwrap_or(false),
@@ -651,7 +688,12 @@ pub fn attachment_ids(env: &Value) -> Vec<String> {
         &env["editMessage"]["dataMessage"]["attachments"],
         &env["syncMessage"]["sentMessage"]["attachments"],
     ] {
-        ids.extend(parse_attachments(list).into_iter().map(|a| a.id));
+        ids.extend(
+            parse_attachments(list)
+                .into_iter()
+                .map(|a| a.id)
+                .filter(|id| !id.is_empty()),
+        );
     }
     ids
 }
@@ -2151,6 +2193,23 @@ mod tests {
             }],
             "ids that could leave the attachment directory are dropped"
         );
+    }
+
+    #[test]
+    fn video_provenance_survives_without_bytes_but_never_view_once_or_quote_thumbnails() {
+        let mut e = json!({"sourceUuid":"00000000-0000-4000-8000-000000000022",
+            "dataMessage":{"timestamp":123,"groupInfo":{"groupId":"room","revision":5},
+                "quote":{"id":12,"authorUuid":"other","attachments":[{"contentType":"video/mp4"}]},
+                "attachments":[{"contentType":"video/mp4","id":null},
+                    {"contentType":"application/octet-stream","filename":"film.MOV","id":"safe-id"},
+                    {"contentType":"video/mp4","id":"../unsafe"}]}});
+        let mut m = parse_envelope(&e, &OWN).unwrap();
+        m.profile_labels(&Default::default());
+        assert_eq!(attachment_ids(&e), ["safe-id"]);
+        let source = m.original.as_ref().unwrap();
+        assert_eq!((source.bytes, source.videos, source.images), (0, 2, 0));
+        e["dataMessage"]["viewOnce"] = json!(true);
+        assert!(parse_envelope(&e, &OWN).is_none());
     }
 
     #[test]
