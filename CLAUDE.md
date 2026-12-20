@@ -79,6 +79,7 @@ Open WebUI (Ollama + SearXNG + ComfyUI)
 | `main.rs` | Event loop, command routing, all handler functions (summarize, search, imagine, fact-check) |
 | `rpc.rs` | JSON-RPC 2.0 client for the signal-cli daemon (unix socket or TCP), queues interleaved notifications |
 | `config.rs` | Environment variable parsing into `Config` struct |
+| `channel.rs` | What every messaging service shares: message types, inbound events, capabilities, and the `Channel` trait; `channel::active()` is the service this process runs on (see `docs/channels.md`) |
 | `signal.rs` | Envelope parsing, mention detection, send/typing/receipt calls, markdown to Signal text styles |
 | `webui.rs` | Open WebUI client: LLM chat, web search, image generation, model listing |
 | `http.rs` | Hand-written HTTP/1.1 client with chunked transfer encoding, Bearer auth, retry logic |
@@ -103,8 +104,10 @@ Build around standardized protocols, not features: skills, MCP servers, and ever
 people (a DM, a group, a voice message, a 1:1 call, a group call) are interchangeable ways to
 exchange messages with one participant or many. New capabilities should plug in as another
 skill, MCP server or channel behind a common interface rather than as special cases in the
-event loop. Today the channels are still separate code paths (`main.rs` for text and voice
-messages, `call.rs` for calls); move toward that shape when touching them.
+event loop. Messaging services sit behind the `Channel` trait in `channel.rs`: use
+`channel::active()`, never `signal::` functions, outside `signal.rs`, `call.rs` and Signal's
+startup. Calls are still a separate code path (`call.rs`); move toward that shape when
+touching them.
 
 ### Vendored forks (`vendor/`, git submodules)
 

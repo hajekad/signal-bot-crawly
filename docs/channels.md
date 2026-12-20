@@ -1,7 +1,8 @@
 # Channels: other messaging services
 
 Plan for running Crawly on services other than Signal: Telegram, Discord and WhatsApp.
-Status: proposed, nothing implemented. Assessed against master `411a27f` (2026-12-20).
+Status: Phase 0 done (see below); Telegram, Discord and WhatsApp not started. Assessed
+against master `411a27f` (2026-12-20).
 
 ## Where the code stands
 
@@ -60,6 +61,38 @@ No change in behaviour. This is most of the work.
 One process per service at first, picked by a setting. Each service keeps its own secrets
 and failures, and nothing crosses between services by accident. A single process serving
 several services can come later, if cross-service features are wanted.
+
+### What Phase 0 delivered
+
+- `src/channel.rs`: the shared message types (moved out of `signal.rs`), `Capabilities`,
+  inbound events (`Inbound`, `TypingEvent`), `SharedGroup`, and the `Channel` trait:
+  receiving, chats and people, sending, media, delivery state, account-id checks.
+  `channel::install` picks the service at startup and `channel::active()` returns it.
+- `signal::Signal` implements the trait over the existing functions. Every core module
+  (agent, relay, graph, conversation, cards, mimic, memory, the main loop) sends, receives
+  and checks ids through `channel::active()`. No behaviour change; all tests pass.
+- Calls start only when the service reports the `calls` capability.
+- Trait defaults are the safe choice for a new service: no membership proof, no profile
+  data, unknown id formats are not verified accounts. The relay and cross-chat mimic
+  therefore stay off until a service proves membership.
+
+Changed from the plan above:
+
+- **Message identity stays a millisecond timestamp plus the author**, instead of the graph
+  indexing by message ID. Each service maps its message ids onto that: Discord ids carry a
+  millisecond timestamp; Telegram can use `date * 1000 + message_id % 1000`. The service
+  keeps an in-memory map back to its own ids for replies and reactions. This leaves the
+  graph and saved history untouched.
+- **Mentions stay placeholders** (`U+FFFC` in the text, one entry per placeholder in
+  `mentions`). A service converts its mention spans into that form.
+- **Handlers were not moved out of `main.rs`.** They now talk only to the channel, which is
+  enough for a second service; splitting them can wait.
+
+Still Signal-only, by design: `call.rs` (calls), Signal's startup (`start_signal` in
+`main.rs`), its envelope parsing (including `retention::change`), and the cleanup of labels
+in archives from older Signal versions. A new service adds a `start_*` function, a module
+implementing `Channel`, and a setting choosing it (the settings check makes sure that
+setting is documented).
 
 ## Phase 1: Telegram
 
