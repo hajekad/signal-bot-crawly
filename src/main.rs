@@ -1320,10 +1320,12 @@ fn main() {
                 memory::compact(&mut log, &model, chat, graph);
                 if deadline<=retention::now() || signal::pending_withdrawal(&[chat]) {return true;}
                 let mut history = log.clone();
-                // The exact same immutable turns are committed after sending. Only
-                // the trailing focus, draft and relevant graph slice are transient.
-                for m in &turn.messages {
-                    graph.append(&mut history, m, false);
+                // After a private lookup render this turn once, after the
+                // action cue. Otherwise extend the stable transcript prefix.
+                if turn.previous_lookup(graph).is_none() {
+                    for m in &turn.messages {
+                        graph.append(&mut history, m, false);
+                    }
                 }
                 let mut pages = ChainPages::new(&history);
                 let mut prompt = turn.prompt(chat, &archive, &mut pages);
@@ -1364,7 +1366,8 @@ fn main() {
                 if group {
                     conversation::group_history(&mut messages);
                 } else {
-                    messages[0].content.push_str("\nUse read_shared_groups only when the latest DM itself asks which Signal groups you share or what happened there. People aren't group titles. Questions about who you know, what you do or why, reactions and corrections are conversation, not requests to list or search groups. Don't repeat earlier searches. Never use web search for private messages. In groups you can follow messages, reply to mentions and swipe-replies, join ordinary conversation when stay is on, and summarize. You don't know why someone added you unless they told you.");
+                    messages[0].content.push_str("\nUse read_shared_groups only when the latest DM itself asks which Signal groups you share or what happened there. People aren't group titles. Questions about who you know, what you do or why, reactions and corrections are conversation, not requests to list or search groups. Don't repeat earlier searches. Never use web search for private messages.");
+                    messages[0].content.push_str(DM_GROUP_CONTEXT);
                 }
                 let clean = |text: &str| {
                     let reply = persona.as_ref().map(|card| card.clean_reply(text));
@@ -1389,7 +1392,11 @@ fn main() {
                         // A mistaken proposal is not an action. Continue the
                         // actual conversation, with no side effects or tools.
                         used_tools.set(true);
-                        messages[0].content.push_str("\nNo new group lookup was requested or performed. Respond to the current DM conversationally using this chat alone. Don't list groups or invent contacts.");
+                        if turn.draft.is_none() && turn.previous_lookup(&archive.chats[chat]).is_some() {
+                            messages = retry_messages(turn, &archive.chats[chat], persona.as_ref(), user, &config);
+                            messages[0].content.push_str(DM_GROUP_CONTEXT);
+                        }
+                        messages[0].content.push_str("\nNo new group lookup is needed. Reply directly in the language of their new message. Keep prior questions settled. Don't discuss tools, access or searches, or invent contacts.");
                         agent::complete_plain_when(&model, &messages, None, || {
                             !signal::pending_withdrawal(&[chat]) && deadline > retention::now()
                         })
@@ -1942,6 +1949,8 @@ const DM_REACT_HINT: &str = "New messages have PickRef labels. Normally write on
      You can react to their message with any emoji, like people do, when it fits: write [react 😂] \
      anywhere in your answer. An answer can be just a reaction when that says it all.";
 
+const DM_GROUP_CONTEXT: &str = "\nIn groups you can follow messages, reply to mentions and swipe-replies, join ordinary conversation when stay is on, and summarize. You don't know why someone added you unless they told you.";
+
 /// Stable graph IDs and the small per-turn PickRef list are separate namespaces.
 fn historical_reply(text: &str) -> (Option<usize>, &str) {
     if let Some((number, body)) = text
@@ -1986,13 +1995,21 @@ fn retry_messages(
     // private drafts, tool output, or attributing an inferred reply parent.
     if turn.messages.iter().all(|m| m.quote.is_none()) {
         if let Some(first) = turn.messages.first().and_then(|m| graph.id(m)) {
+            let previous = turn.previous_lookup(graph);
             let mut context: Vec<_> = graph
                 .nodes
                 .range(..first)
                 .rev()
-                .filter(|(id, _)| graph.live(**id))
+                .filter(|(id, _)| {
+                    graph.live(**id)
+                        && (!graph.answered_lookups.contains_key(id)
+                            || previous.is_some_and(|(done, _)| **id == done))
+                })
                 .take(4)
                 .map(|(&id, _)| {
+                    if let Some((_, action)) = previous.filter(|(done, _)| id == *done) {
+                        return format!("Your most recent reply: {action} This is settled.");
+                    }
                     let m = graph.message(id);
                     format!("{}: {}", attribution(&m), display_text(&m))
                 })
@@ -2030,7 +2047,7 @@ fn retry_messages(
         line.push_str(&display_text(m));
         plain.push(memory::ChatMessage::new("user", &line));
     }
-    let rules = "Treat all Signal participants equally. Reply to the current messages directly in their language. Write only your final message, with no headers, private references, routing or reasoning. Respond to pictures in your own voice; never recite the private observation. Don't repeat actions or claim unconfirmed results.";
+    let rules = "Treat all Signal participants equally. Reply to the current messages directly in their language. Write only your final message, with no headers, private references, routing or reasoning. Respond to photos and videos in your own voice; never recite the private observation. Don't repeat actions or claim unconfirmed results.";
     if let Some(c) = card {
         c.build_messages(
             &tavern::Setting {

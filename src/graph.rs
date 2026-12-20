@@ -63,9 +63,9 @@ pub struct Graph {
     projection_revision: u64,
     /// Invalidates held scoped reads when records arrive, change or disappear.
     pub(crate) source_generation: u64,
-    /// Local request ID and whether it asked for a directory, never a
-    /// shared group's identity or the answer.
-    pub(crate) answered_lookup: Option<(usize, bool)>,
+    /// Session-only DM request IDs and whether each asked for a directory.
+    /// The corresponding answers and group identities never enter history.
+    pub(crate) answered_lookups: HashMap<usize, bool>,
     dense_changed: bool,
 }
 
@@ -512,7 +512,11 @@ impl Graph {
             .nodes
             .iter()
             .rev()
-            .filter(|(id, _)| self.live(**id) && !pending.iter().any(|m| self.id(m) == Some(**id)))
+            .filter(|(id, _)| {
+                self.live(**id)
+                    && !self.answered_lookups.contains_key(id)
+                    && !pending.iter().any(|m| self.id(m) == Some(**id))
+            })
             .take(20)
             .map(|(&id, _)| id)
             .collect::<Vec<_>>();
@@ -543,6 +547,9 @@ impl Graph {
             {
                 break;
             }
+            if self.answered_lookups.contains_key(&id) {
+                continue;
+            }
             let mut row = self.message(id);
             let role = if identity(&row) == bot_identity().0 {
                 "assistant"
@@ -565,7 +572,7 @@ impl Graph {
     }
 
     fn clear_session(&mut self) {
-        self.answered_lookup = None;
+        self.answered_lookups.clear();
         self.transcripts = Default::default();
         self.session_until = None;
         if !self.session_deliveries.is_empty() {

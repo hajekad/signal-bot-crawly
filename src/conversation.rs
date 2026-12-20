@@ -54,6 +54,7 @@ pub fn outgoing(raw: &str) -> Option<String> {
         || text.contains("signal_header")
         || text.contains("private_findings")
         || text.contains("media_in_available_posts")
+        || text.contains("by_asker")
         || text.contains("verified_titles")
         || text.contains("current_dm")
         || text.contains("recent_dm")
@@ -351,12 +352,40 @@ impl Pending {
     pub fn target(&self) -> &Message {
         &self.messages[self.target]
     }
+
+    /// A shared answer never enters assistant history. Keep a completed
+    /// request from looking like a second unanswered user turn, even when
+    /// the last visible assistant response predates that request.
+    pub fn previous_lookup(&self, g: &Graph) -> Option<(usize, &'static str)> {
+        let first = self.messages.first()?;
+        if first.group_id.is_some() || self.messages.iter().any(|m| m.quote.is_some()) {
+            return None;
+        }
+        let (&id, _) = g.nodes.range(..g.id(first)?).next_back()?;
+        let &listed = g.answered_lookups.get(&id)?;
+        if !g.live(id) {
+            return None;
+        }
+        let action = if listed {
+            "You just told them which Signal groups you share, not people. You gave group names."
+        } else {
+            "You already replied privately to their question about messages in a shared group."
+        };
+        Some((id, action))
+    }
+
     pub fn prompt(&self, chat: &str, archive: &Archive, pages: &mut ChainPages) -> String {
         let empty = Graph::default();
         let g = archive.chats.get(chat).unwrap_or(&empty);
         let mut prompt = String::new();
         let now: HashSet<_> = self.messages.iter().filter_map(|m| g.id(m)).collect();
         let mut included = now.clone();
+        let previous = self.previous_lookup(g);
+        if previous.is_some() {
+            // A title from an older question isn't evidence of what the
+            // last private answer said. Exact replies still use the graph.
+            included.extend(g.answered_lookups.keys().copied());
+        }
         let mut ids = Vec::new();
         let mut paths = Vec::new();
         for (i, tip) in self.messages.iter().enumerate() {
@@ -419,7 +448,10 @@ impl Pending {
                 .filter_map(|m| g.resolve(m.quote.as_ref()?))
                 .chain(near.iter().map(|x| x.0))
             {
-                if g.live(id) && !pages.1.contains(&id) {
+                if g.live(id)
+                    && !pages.1.contains(&id)
+                    && !(previous.is_some() && g.answered_lookups.contains_key(&id))
+                {
                     let line = g.line(&g.message(id));
                     if !prompt.contains(&line) {
                         prompt.push_str(&line);
@@ -446,26 +478,11 @@ impl Pending {
         presented.extend(self.earlier.iter().filter_map(|m| g.id(m)));
         prompt.push_str(&g.working(&self.messages, &presented));
         prompt.push_str(&g.continuity(self.target()));
-        if let Some((id, listed)) = g.answered_lookup {
-            if self.target().group_id.is_none()
-                && g.live(id)
-                && now.iter().min().is_some_and(|first| {
-                    g.nodes
-                        .range(..*first)
-                        .next_back()
-                        .is_some_and(|(&prev, _)| prev == id)
-                })
-            {
-                prompt.push_str(if listed {
-                    "\nYour last private reply was about which Signal groups you share, not people. "
-                } else {
-                    "\nYou already replied privately to the preceding DM about group messages. "
-                });
-                prompt.push_str(
-                    "The private result isn't in the transcript. Address their reaction directly; \
-                    don't repeat the lookup or invent what you said.\n",
-                );
-            }
+        if let Some((_, action)) = previous {
+            prompt.push_str(&format!(
+                "\nMost recent exchange, AFTER the history above: {action} That question is settled. \
+                 Answer only the new turn. Don't repeat or invent earlier details.\n"
+            ));
         }
         // Keep private routing labels distinct from public issue numbers.
         for (i, m) in self.earlier.iter().chain(&self.messages).enumerate() {

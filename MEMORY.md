@@ -116,13 +116,18 @@ only the latest original DM. Named requests must also match words in that DM.
 Intent is a routing hint, never a membership grant. Only verified titles participate
 in name matching. Each group is processed separately without tools. Its reader
 extracts notes, and Rust counts photo and video attachments from eligible originals.
+For up to 32 captionless media posts without quotes, mentions or other messages,
+Rust can extract the complete media facts directly. Larger or mixed histories
+still use the paged reader. An unusable note gets one fresh, reauthorized attempt.
 A tool-free DM writer sees those findings, the DM's character and recent local
 dialogue. Only that writer can combine the findings. It rechecks **all** grants
 and withdrawals before every provider attempt. No reader receives another group's
 notes or the preceding DM dialogue. The ordinary conversation can tell that a
-private answer was sent from a session-only request ID and directory flag, never
-its content, titles or findings. If held during
-typing, the sealed result is separate from the revisable chat draft. It is
+private answer was sent from session-only request IDs and directory flags, never
+its content, titles or findings. The next unquoted turn sees the completed
+action in place of dangling questions. An explicit reply can still address the
+original DM. If held during typing, the sealed result is separate from the
+revisable chat draft. It is
 invalidated by a new DM turn, a withdrawn source, expiry or changed ancestry.
 All contributing memberships are checked again under the Signal connection
 lock before sending, along with queued withdrawals and late typing.
