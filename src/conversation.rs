@@ -375,11 +375,31 @@ impl Pending {
             };
             prompt.push_str(&format!("#{} {label}\n", i + 1));
         }
-        prompt.push_str(&format!(
-            "Answer #{} taking account of all updates and each separate branch. \
-            Only # numbers here are selectable.",
-            self.earlier.len() + self.target + 1
-        ));
+        let number = self.earlier.len() + self.target + 1;
+        if self.quiet_until.is_some() && self.target().group_id.is_some() {
+            let m = self.target();
+            let speaker = crate::sender_label(m);
+            prompt.push_str(&format!(
+                "Join the discussion around #{number} from {speaker}. This is group traffic. \
+                 Contribute to the topic in your own voice. Previous replies are history, not a script."
+            ));
+            if !m.mentions.is_empty() {
+                let tags = m
+                    .mentions
+                    .iter()
+                    .map(|t| crate::person_name(Some(&t.name)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                prompt.push_str(&format!(
+                    " {speaker} tagged {tags}, not you. Leave requests to them for them to answer."
+                ));
+            }
+        } else {
+            prompt.push_str(&format!(
+                "Answer #{number} taking account of all updates and each separate branch."
+            ));
+        }
+        prompt.push_str(" Only # numbers here are selectable.");
         if let Some(draft) = &self.draft {
             prompt.push_str(&format!(
                 "\nPrivate unsent draft (nobody saw it): {}\n\
@@ -389,6 +409,25 @@ impl Pending {
             ));
         }
         prompt
+    }
+}
+
+/// Keep the first delivered example verbatim. Later identical deliveries point
+/// back to it without training the next turn on a run of identical answers.
+pub fn group_history(messages: &mut [ChatMessage]) {
+    let mut first = HashMap::new();
+    for row in messages {
+        if row.role != "assistant" {
+            continue;
+        }
+        let Some(id) = row.node else { continue };
+        let key = row.content.trim();
+        if let Some(original) = first.get(key) {
+            row.role = "user".into();
+            row.content = format!("[Delivered the same reply as MsgRef{original}]");
+        } else {
+            first.insert(key.to_owned(), id);
+        }
     }
 }
 
@@ -580,10 +619,16 @@ mod tests {
         assert!(turn.waiting_for_quiet(6999));
         assert!(!turn.waiting_for_quiet(7000));
         assert_eq!(turn.target().timestamp, 2);
+        let archive = Archive::default();
+        let focus = turn.prompt("g", &archive, &mut ChainPages::default());
+        assert!(focus.contains("discussion around #2"));
         turn.push_at(message(3), true, 5000);
         turn.push_at(message(4), false, 5100);
         assert!(!turn.waiting_for_quiet(5100));
         assert_eq!(turn.target().timestamp, 3);
+        let focus = turn.prompt("g", &archive, &mut ChainPages::default());
+        assert!(focus.contains("Answer #3"));
+        assert!(!focus.contains("group traffic"));
     }
 
     #[test]

@@ -14,6 +14,8 @@ mod mimic;
 mod novelty;
 mod portrait;
 mod relay;
+#[cfg(test)]
+mod replay;
 mod retention;
 mod rpc;
 mod scheduler;
@@ -1229,6 +1231,9 @@ fn main() {
                 messages[0].content.push_str(conversation::GRAPH_RULES);
                 messages[0].content.push('\n');
                 messages[0].content.push_str(novelty::GUIDANCE);
+                if group {
+                    conversation::group_history(&mut messages);
+                }
                 let clean = |text: &str| {
                     let reply = persona.as_ref().map(|card| card.clean_reply(text));
                     conversation::outgoing(reply.as_deref().unwrap_or(text))
@@ -1914,8 +1919,8 @@ fn group_reply_prompt(bot_name: &str) -> String {
         bot_name
     };
     format!(
-        "You are {}, a participant in a Signal group chat. Someone just spoke to you directly, \
-         so always answer them. Be concise and natural, like a person in a chat, not an assistant. \
+        "You are {}, a participant in a Signal group chat. \
+         Be concise and natural, like a person in a chat, not an assistant. \
          Reply in the language they wrote in. Use markdown sparingly. \
          Use your tools when they help: search the web for anything current, make an image when \
          someone wants a picture. {}",
@@ -2279,10 +2284,9 @@ fn persona_notes(card: &tavern::Card, group: bool) -> String {
     let me = card.display_name();
     let place = if group {
         format!(
-            "This roleplay happens in a Signal group chat with several real people; their messages \
+            "This is a Signal group chat with several participants; their messages \
              are prefixed with their names. Write only {}'s next message, with no name prefix. {}",
-            me,
-            SHORT_AND_COMMANDS
+            me, SHORT_AND_COMMANDS
         )
     } else {
         format!(

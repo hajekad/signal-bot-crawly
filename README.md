@@ -249,6 +249,11 @@ Built for small groups of friends who don't want their chats anywhere they didn'
   with substantial overlap, or in ongoing quoted exchanges, can get one extra
   tool-free model check against up to four delivered answers. A failed check
   leaves the original answer intact. This does not change when the bot responds.
+  In groups, the prompt distinguishes ordinary stay traffic from direct requests.
+  Identical delivered replies are shown once per context window with references
+  for subsequent occurrences. Card instructions, lore and examples are separate.
+  Replay synthetic group prompts locally with `cargo test --bin signal-bot-crawly
+  replay::synthetic_group -- --ignored --nocapture` (Ollama, `dolphin3:latest`).
 - **Personas from chat** (`MIMIC=everyone` by default): anyone can use `mimic me` or
   `mimic @someone` with a Signal mention. Only this chat's visible messages are used,
   with a minimum of 15 distinct text samples and up to 300 from the person.

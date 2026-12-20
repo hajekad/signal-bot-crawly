@@ -21,8 +21,8 @@ const DEFAULT_MAIN_PROMPT: &str =
     "Write {{char}}'s next reply in a fictional chat between {{char}} and {{user}}.";
 // The current speaker is identified in each turn. Rotating the group member
 // here would invalidate the entire cached character definition and history.
-const DEFAULT_MAIN_PROMPT_GROUP: &str = "Write {{char}}'s next reply in a fictional group chat \
-     with several participants. Address the speaker identified in the current turn.";
+const DEFAULT_MAIN_PROMPT_GROUP: &str = "Write {{char}}'s next message in the group. \
+     Follow the character's own style and scenario.";
 /// Messages scanned for lorebook keys when the book doesn't set `scan_depth`
 const DEFAULT_SCAN_DEPTH: usize = 4;
 const MAX_RECURSION_PASSES: usize = 3;
