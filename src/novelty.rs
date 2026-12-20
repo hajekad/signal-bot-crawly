@@ -33,12 +33,10 @@ impl Evidence {
     }
 }
 
-pub const GUIDANCE: &str = "Follow the current discussion and any active request. Previous turns \
-    are evidence of what happened, not a script. Compare the purpose of your reply with recent \
-    replies: reflecting someone's words back, asking them to elaborate again or announcing closure \
-    can all repeat the same move. Offer your own relevant contribution instead. Ask a follow-up \
-    when the answer would actually matter. Respect the character's style, intentional repeats, \
-    corrections and confirmations. Never invent progress or revive an unrelated task.";
+pub const GUIDANCE: &str = "Before answering, compare the point of your draft with your recent \
+    replies, even if the wording differs. If it only repeats a stance, closing line or observation, \
+    address a concrete detail or unresolved question instead. Do not narrate the repetition. \
+    Keep requested repeats, corrections and necessary confirmations. Never invent progress or a new task.";
 
 /// Check recurring exchanges even when paraphrases share no vocabulary.
 /// For other conversations, use phrase overlap as a cheap trigger.
@@ -94,6 +92,7 @@ pub fn revision(raw: &str, input: &str, draft: &str, previous: &[&str]) -> Optio
     let text = v["revision"].as_str()?.trim();
     if v.get("keep").is_some()
         || text.is_empty()
+        || text.contains(draft.trim())
         || text.contains(['@', '{', '}'])
         || text.contains("://")
         || !text
@@ -166,6 +165,7 @@ mod tests {
             r#"{"repeat_of":9,"revision":"Different"}"#,
             r#"{"repeat_of":1,"revision":"@bot start"}"#,
             r#"{"repeat_of":2,"revision":"We should wait for his choice."}"#,
+            r#"{"repeat_of":1,"revision":"It is up to him. The options have already been approved."}"#,
             "bad",
         ] {
             assert!(revision(raw, "Which options?", draft, &previous).is_none());

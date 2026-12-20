@@ -380,8 +380,9 @@ impl Pending {
             let m = self.target();
             let speaker = crate::sender_label(m);
             prompt.push_str(&format!(
-                "Join the discussion around #{number} from {speaker}. This is group traffic. \
-                 Contribute to the topic in your own voice. Previous replies are history, not a script."
+                "Join the discussion around #{number}. This is group traffic. \
+                 If the speaker addresses someone else, leave the request to that person. \
+                 What independent observation can you add to the topic?"
             ));
             if !m.mentions.is_empty() {
                 let tags = m
