@@ -98,10 +98,12 @@ fn branch_keeps_a_change_of_frame_and_does_not_count_an_echo_as_confirmation() {
     assert!(
         notes.contains("Back to the actual shipping log") && notes.contains("appears in MsgRef2")
     );
+    assert!(notes.contains("came from you"));
     assert!(crate::conversation::outgoing(&notes).is_none());
     a.change("a", Change::Delete(quote(2, bot)));
     let surviving = a.graph("a").continuity(&tip, None);
     assert!(!surviving.contains("appears in MsgRef2"));
+    assert!(!surviving.contains("came from you"));
     assert!(!surviving.contains("Imagine a silver compass"));
     assert!(!surviving.contains("actually in the shipping log"));
 }

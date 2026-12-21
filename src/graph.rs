@@ -916,9 +916,17 @@ impl Graph {
                     q.id
                 ));
             } else {
-                let who = self.person(&q.author, person_name(Some(&q.author)));
+                // A missing parent still carries its author, not its addressee.
+                // Never turn a withheld identifier into a display name.
+                let author = if q.author == identity(m) {
+                    "the speaker's own message"
+                } else if q.author == bot_identity().0 {
+                    "your message"
+                } else {
+                    "another participant's message"
+                };
                 header.push_str(&format!(
-                    " replying to {who} at {} (original unavailable)",
+                    " quoting {author} at {} (original unavailable)",
                     q.id
                 ));
             }

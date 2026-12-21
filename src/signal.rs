@@ -81,7 +81,7 @@ impl Message {
     /// Only the first *wire* tag at the start is an address cue. A mention
     /// in the sentence can just be who the speaker is talking about.
     pub fn opening_tag(&self) -> Option<&Mention> {
-        self.text.trim_start().strip_prefix('\u{fffc}')?;
+        command_trim(&self.text).strip_prefix('\u{fffc}')?;
         self.mentions.first()
     }
 
@@ -90,11 +90,31 @@ impl Message {
     pub fn command_for_us(&self) -> bool {
         self.group_id.is_none()
             || self.mentions_bot
-                && (!self.text.trim_start().starts_with('\u{fffc}')
+                && (!command_trim(&self.text).starts_with('\u{fffc}')
                     || self
                         .opening_tag()
                         .is_some_and(|t| t.uuid == crate::bot_identity().0))
     }
+
+    pub fn resets_chat(&self) -> bool {
+        self.command_for_us()
+            && matches!(
+                crate::extract_command(&self.text, &self.quote),
+                crate::Command::Reset
+            )
+    }
+}
+
+/// Ignore presentation marks around a command, never inside a word. Tag
+/// offsets are always verified first, against the untouched wire text.
+pub(crate) fn command_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+            )
+    })
 }
 
 /// Someone reacting to a message with an emoji (or taking the reaction back).
@@ -257,7 +277,10 @@ impl Message {
                     })
                     .and_then(|note| note.strip_suffix(']'))
                     .and_then(|note| serde_json::from_str::<String>(note).ok())
-                    .is_some_and(|note| note.trim() == answer.trim())
+                    .is_some_and(|note| {
+                        note.trim() == answer.trim()
+                            || crate::novelty::shares_passage(answer, &note)
+                    })
             })
         })
     }
@@ -1642,33 +1665,47 @@ fn send_shared_on(
 // The main loop may already have drained an event into a deferred batch.
 // Its revocation must still be visible to the call thread and other chats
 // until that batch has been applied. Store routing keys only.
-static WITHDRAWALS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+struct Withdrawal {
+    chat: String,
+    reset: bool,
+}
+static WITHDRAWALS: Mutex<Vec<Withdrawal>> = Mutex::new(Vec::new());
 
-fn withdrawal(n: &Value) -> Option<String> {
+fn withdrawal(n: &Value) -> Option<Withdrawal> {
     let env = envelope(n)?;
-    if let Some((chat, change)) = crate::retention::change(env) {
-        return (!matches!(change, crate::retention::Change::Timer(_, _))).then_some(chat);
+    if let Some((chat, crate::retention::Change::Delete(_) | crate::retention::Change::Edit(..))) =
+        crate::retention::change(env)
+    {
+        return Some(Withdrawal { chat, reset: false });
     }
     let m = parse_envelope(env, &crate::account_ids())?;
-    (m.command_for_us()
-        && matches!(
-            crate::extract_command(&m.text, &m.quote),
-            crate::Command::Reset
-        ))
-    .then(|| crate::chat_of(&m))
+    m.resets_chat().then(|| Withdrawal {
+        chat: crate::chat_of(&m),
+        reset: true,
+    })
 }
 
 fn track_withdrawal(event: Event) -> Event {
     if let Event::Notification(n) = &event {
-        if let Some(chat) = withdrawal(n) {
+        if let Some(change) = withdrawal(n) {
             crate::graph::space::invalidate();
             WITHDRAWALS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(chat);
+                .push(change);
         }
     }
     event
+}
+
+/// A new post can follow a reset in the same batch. Release exactly one
+/// fence after the boundary, calls and old jobs have been invalidated.
+/// A later reset (or any other withdrawal) must still block new inference.
+pub fn applied_reset(chat: &str) {
+    let mut pending = WITHDRAWALS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = pending.iter().position(|w| w.reset && w.chat == chat) {
+        pending.remove(i);
+    }
 }
 
 pub fn applied_withdrawals() {
@@ -1720,9 +1757,9 @@ fn pending_locked(rpc: &mut Rpc, scope: Option<&[&str]>, draft_to: Option<&str>)
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|c| affected(c))
+            .any(|w| affected(&w.chat))
         || rpc.queued(|n| {
-            withdrawal(n).as_deref().is_some_and(affected)
+            withdrawal(n).is_some_and(|w| affected(&w.chat))
                 || draft_to.is_some_and(|chat| interrupts_draft(n, chat))
         })
 }

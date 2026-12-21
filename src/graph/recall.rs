@@ -356,6 +356,10 @@ impl Graph {
         let mut overlap = Vec::new();
         let mut matched = HashSet::new();
         for &n in &path {
+            // Boilerplate and private observations aren't authored speech.
+            if tip.has_visual_media() || self.nodes[&n].has_visual_media() {
+                continue;
+            }
             let count = self.phrases[&n]
                 .iter()
                 .filter(|k| phrases.binary_search(k).is_ok() && matched.insert(**k))
@@ -392,6 +396,12 @@ impl Graph {
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!("Wording in the current turn already appears in {sources}. Reuse alone adds no independent support.\n"));
+            if overlap.iter().any(|&n| self.author(n) == Some(0)) {
+                out.push_str("Some of those words came from you. Check whether they're being disputed or quoted back. Don't build on your own speculation.\n");
+            }
+            if overlap.iter().any(|&n| self.author(n) == speaker) {
+                out.push_str("This speaker has used some of these words before. Respond to their point without keeping score, setting conditions or trying to end the exchange.\n");
+            }
         }
         out
     }

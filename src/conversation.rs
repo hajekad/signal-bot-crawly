@@ -23,7 +23,9 @@ pub const GRAPH_RULES: &str =
     requests and plans as such; reported changes belong only to their subject. \
     Times are Unix milliseconds. A reply path runs oldest first \
     to the exact quoted parent, then the current message. Siblings are separate branches. \
-    Quotes outrank summaries, inferred topic links, tags and adjacency. Track continuations, \
+    Quotes outrank summaries, inferred topic links, tags and adjacency for ancestry. \
+    Quoting a message doesn't establish who is addressed. A self-quote supplies context; \
+    an unavailable original tells you nothing about its words, tags or purpose. Track continuations, \
     disagreements and corrections separately. Use the latest correction within its branch. \
     When the original task or an older discussion is missing, use read_reply_graph with \
     beginning, topic, reflect (views and dates), or outline (expandable summaries) before saying \
@@ -63,7 +65,7 @@ pub fn perspective(m: &Message) -> String {
                     crate::Command::Unknown
                 )
             {
-                cue.push_str(&format!("Only @{name} can acknowledge this command. You're observing their exchange. Your own status is unrelated. "));
+                cue.push_str(&format!("Only @{name} can acknowledge this command. You're observing their exchange. Don't resend it. Your own status is unrelated. "));
             }
             if m.mentions.iter().skip(1).any(|t| t.uuid == *me) {
                 cue.push_str("You are mentioned later. Speak for yourself about claims concerning you. Someone's report isn't your memory. Don't fill in a backstory or assume the premise of a question. ");
@@ -74,7 +76,12 @@ pub fn perspective(m: &Message) -> String {
         }
         _ => {}
     }
-    if m.quote.is_some() {
+    if let Some(q) = &m.quote {
+        if m.sender_uuid.as_deref().unwrap_or(&m.sender) == q.author {
+            cue.push_str(
+                "The speaker quoted their own earlier post. Don't infer an addressee from that. ",
+            );
+        }
         cue.push_str("A swipe identifies what they replied to. It need not ask for anything. Apply even a short correction to the quoted words. Follow the purpose of that branch; don't restart earlier work or take over another speaker's part. ");
     }
     cue
@@ -169,6 +176,21 @@ pub struct ChainPages(Vec<Vec<(usize, &'static str)>>, HashSet<usize>);
 impl ChainPages {
     pub fn new(history: &[ChatMessage]) -> Self {
         Self(Vec::new(), history.iter().filter_map(|m| m.node).collect())
+    }
+    /// Protect private observations on exact parents as well as messages
+    /// already in the transcript. A bare tag itself contains no image.
+    pub fn visuals(&self, g: &Graph, current: &[Message]) -> Vec<Message> {
+        let parents = current.iter().filter_map(|m| g.resolve(m.quote.as_ref()?));
+        self.1
+            .iter()
+            .copied()
+            .chain(parents)
+            .chain(self.0.iter().flatten().map(|(id, _)| *id))
+            .filter(|&id| g.live(id) && g.nodes[&id].has_visual_media())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .map(|id| g.message(id))
+            .collect()
     }
     fn render(&mut self, g: &Graph, ids: Vec<usize>, primary: usize, branches: usize) -> String {
         self.0.clear();
@@ -461,7 +483,7 @@ impl Pending {
             labels.push(format!("PickRef{}", self.earlier.len() + i + 1));
             paths.push(format!("Reply path: {}", compact_path(&labels)));
         }
-        if paths.is_empty() {
+        if paths.is_empty() && !self.messages.iter().any(Message::has_visual_media) {
             for m in self.earlier.iter().rev().filter(|m| m.quote.is_some()) {
                 let Some(id) = g.id(m) else { continue };
                 if included.contains(&id) {
@@ -583,7 +605,7 @@ impl Pending {
                 "Answer PickRef{number} taking account of all updates and each separate branch."
             ));
         }
-        prompt.push_str(" When bringing an older message back into this discussion, you may start with [reply MsgRefN] to swipe-reply to that exact earlier Signal record, including one found with read_reply_graph. Use only a real record from this chat. Otherwise use the normal reply target.");
+        prompt.push_str(" Only when an earlier record directly helps this answer, you may start with [reply MsgRefN] to swipe-reply to that exact Signal record, including one found with read_reply_graph. Use only a real record from this chat. Don't reopen answered requests.");
         if let Some(draft) = &self.draft {
             prompt.push_str(&format!(
                 "\nPrivate unsent draft (nobody saw it): {}\n\
@@ -595,9 +617,18 @@ impl Pending {
         let target = self.target();
         prompt.push('\n');
         prompt.push_str(&g.continuity(target, Some(&pages.1)));
+        if target.has_visual_media()
+            || target
+                .quote
+                .as_ref()
+                .and_then(|q| g.resolve(q))
+                .is_some_and(|id| g.live(id) && g.nodes[&id].has_visual_media())
+        {
+            prompt.push_str("The current turn includes or directly quotes visual media. A bare tag here asks for your reaction to that media. Ground it in what you can see. Don't connect it to an earlier topic just because it came next.\n");
+        }
         if target.group_id.is_some() {
             prompt.push_str(&perspective(target));
-            prompt.push_str("Respond to the speaker's actual point in your own voice. Earlier replies show what you said. A promise does not start work or prove it happened. Only report actions supported by the chat or tool results. Give your take now; a simple acknowledgement may need only a [react emoji].");
+            prompt.push_str("Respond to the speaker's actual point in your own voice. Earlier replies show what you said. A promise does not start work or prove it happened. Only report actions supported by the chat or tool results. A simple acknowledgement may need only a [react emoji].");
             // In a warm transcript the menu above omits the message body.
             // End on the actual speaker, not the last side branch.
             if g.id(target).is_some_and(|id| pages.1.contains(&id)) {
@@ -609,6 +640,13 @@ impl Pending {
                         json!(text)
                     ));
                 }
+            }
+            if target
+                .opening_tag()
+                .is_some_and(|tag| tag.uuid == bot_identity().0)
+                && target.mentions.len() > 1
+            {
+                prompt.push_str("\nIf asked to put a question to another member here, address that person with their @tag and ask directly in this message. Don't promise to ask or assume the answer.");
             }
         }
         prompt
@@ -731,6 +769,30 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn archived_deliveries_are_attributed_without_recasting_live_call_turns_or_card_examples() {
+        let mut rows = vec![
+            ChatMessage::new("system", "Speak in verse."),
+            ChatMessage::new("assistant", "Card example"),
+            ChatMessage::new(
+                "user",
+                "[Signal: MsgRef7 you at 12] Delivered reply follows.",
+            ),
+            ChatMessage::new("assistant", "Earlier text"),
+            ChatMessage::new("system", "Lore"),
+            ChatMessage::new("assistant", "Spoken until interrupted"),
+            ChatMessage::new("user", "Correction from caller"),
+        ];
+        rows[3].node = Some(7);
+        group_history(&mut rows);
+        assert_eq!(
+            rows.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(),
+            ["system", "assistant", "user", "system", "assistant", "user"]
+        );
+        assert_eq!(rows[2].content, "[Signal: MsgRef7 you at 12] Earlier text");
+        assert_eq!(rows[4].content, "Spoken until interrupted");
     }
 
     #[test]
@@ -901,11 +963,22 @@ mod tests {
         other.text = "\u{fffc} forget".into();
         other.mentions.truncate(1);
         assert!(!other.command_for_us());
+        other.text = "\u{2068}\u{fffc}\u{2069}: forget\u{200b}".into();
+        assert!(!other.resets_chat());
         other.mentions[0] = tag(&me, "Me");
-        assert!(other.command_for_us());
+        assert!(other.resets_chat());
+        for text in [
+            "\u{fffc} forget \u{fffc}",
+            "for\u{fffc}get",
+            "forget this",
+            "forget?",
+        ] {
+            other.text = text.into();
+            assert!(!other.resets_chat());
+        }
         other.text = "forget".into();
         other.mentions.clear();
-        assert!(other.command_for_us());
+        assert!(other.resets_chat());
     }
 
     #[test]

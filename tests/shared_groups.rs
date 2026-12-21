@@ -10,6 +10,7 @@ use std::{
 
 const WHO: &str = "00000000-0000-4000-8000-000000000101";
 const OTHER: &str = "00000000-0000-4000-8000-000000000102";
+const ME: &str = "00000000-0000-4000-8000-000000000103";
 const PEOPLE: &str = "A koho tady vlastně znáš?";
 const REACTION: &str = "To mi připadá jako seznam skupin.";
 const BEHAVIOR: &str = "A proč v těch skupinách jsi, co tam děláš?";
@@ -23,7 +24,7 @@ impl Drop for Running {
     }
 }
 
-fn webui(mut s: TcpStream, round: &mut usize) {
+fn respond(mut s: TcpStream, infer: impl FnOnce(&Value) -> Value) {
     let mut r = BufReader::new(&s);
     let mut headers = Vec::new();
     for line in r.by_ref().lines() {
@@ -34,13 +35,41 @@ fn webui(mut s: TcpStream, round: &mut usize) {
         headers.push(line);
     }
     let reply = if headers[0].starts_with("POST /api/chat/completions ") {
-        let size = headers.iter().find_map(|h| h.strip_prefix("Content-Length: ")).unwrap();
+        let size = headers
+            .iter()
+            .find_map(|h| h.strip_prefix("Content-Length: "))
+            .unwrap();
         let mut bytes = vec![0; size.parse().unwrap()];
         r.read_exact(&mut bytes).unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["provider"], json!({"zdr":true, "data_collection":"deny"}));
+        assert_eq!(
+            body["provider"],
+            json!({"zdr":true, "data_collection":"deny"})
+        );
+        json!({"choices":[{"message":infer(&body)}]})
+    } else {
+        assert!(headers[0].starts_with("GET "));
+        json!([])
+    }
+    .to_string();
+    write!(
+        s,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        reply.len(),
+        reply
+    )
+    .unwrap();
+}
+
+fn webui(s: TcpStream, round: &mut usize) {
+    respond(s, |body| {
         let text = body["messages"].to_string();
-        for forbidden in ["prejoin", "not-shared", "One trip was delayed.", "You sent a video there."] {
+        for forbidden in [
+            "prejoin",
+            "not-shared",
+            "One trip was delayed.",
+            "You sent a video there.",
+        ] {
             assert!(!text.contains(forbidden));
         }
         let has_tools = body["tools"].is_array();
@@ -48,7 +77,9 @@ fn webui(mut s: TcpStream, round: &mut usize) {
             assert!(!text.contains("east-answer") && !text.contains("west-answer"));
         }
         if *round >= 14 {
-            assert!(!text.contains("turquoise canoe") && !text.contains("Visual details unavailable"));
+            assert!(
+                !text.contains("turquoise canoe") && !text.contains("Visual details unavailable")
+            );
         }
         if *round >= 19 {
             assert!(!text.contains("riverbank") && !text.contains("private-clip-note"));
@@ -56,7 +87,11 @@ fn webui(mut s: TcpStream, round: &mut usize) {
         let message = match *round {
             1 => {
                 assert!(text.contains("our shared groups"));
-                assert!(body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "read_shared_groups"));
+                assert!(body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["function"]["name"] == "read_shared_groups"));
                 assert!(!text.contains("east-source") && !text.contains("west-source"));
                 json!({"tool_calls":[
                     {"id":"1","function":{"name":"web_search","arguments":"{}"}},
@@ -93,7 +128,11 @@ fn webui(mut s: TcpStream, round: &mut usize) {
                 // Only the final DM voice gets the findings together. Force
                 // a copied note once: neither version may enter DM history.
                 assert!(!has_tools && text.contains("synthetic DM voice"));
-                assert!(text.contains("private_findings") && text.contains("east-answer") && text.contains("west-answer"));
+                assert!(
+                    text.contains("private_findings")
+                        && text.contains("east-answer")
+                        && text.contains("west-answer")
+                );
                 assert!(!text.contains("east-source") && !text.contains("west-source"));
                 json!({"content":if *round == 4 {"east-answer"} else {"One trip was delayed."}})
             }
@@ -106,7 +145,9 @@ fn webui(mut s: TcpStream, round: &mut usize) {
                     assert!(text.contains("already replied privately"));
                     json!({"content":"[Signal: MsgRef5] rejected draft"})
                 } else {
-                    assert!(!has_tools && !text.contains("MsgRef") && !text.contains("rejected draft"));
+                    assert!(
+                        !has_tools && !text.contains("MsgRef") && !text.contains("rejected draft")
+                    );
                     json!({"content":"ordinary answer"})
                 }
             }
@@ -137,13 +178,24 @@ fn webui(mut s: TcpStream, round: &mut usize) {
                 json!({"content":"Is this the boat you meant?"})
             }
             14 => {
-                assert!(has_tools && text.contains("Any images in West?") && !text.contains("riverbank"));
+                assert!(
+                    has_tools
+                        && text.contains("Any images in West?")
+                        && !text.contains("riverbank")
+                );
                 json!({"tool_calls":[{"id":"4","function":{"name":"read_shared_groups","arguments":{"action":"read","group":"West"}}}]})
             }
             16 | 17 => {
-                assert!(!has_tools && !text.contains("east-source") && !text.contains("ordinary follow-up"));
+                assert!(
+                    !has_tools
+                        && !text.contains("east-source")
+                        && !text.contains("ordinary follow-up")
+                );
                 let input = body["messages"][1]["content"].as_str().unwrap();
-                let rows: Vec<Value> = input.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+                let rows: Vec<Value> = input
+                    .lines()
+                    .filter_map(|line| serde_json::from_str(line).ok())
+                    .collect();
                 let photo = rows.iter().find(|row| row["text"] == "riverbank").unwrap();
                 assert_eq!(photo["images"], 1);
                 assert_eq!(photo["sender"], "another participant");
@@ -159,12 +211,17 @@ fn webui(mut s: TcpStream, round: &mut usize) {
                 }
             }
             18 => {
-                assert!(!has_tools && text.contains("private-clip-note") && !text.contains("riverbank"));
-                let facts: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
-                assert_eq!(facts["verified_titles"],json!(["West"]));
+                assert!(
+                    !has_tools && text.contains("private-clip-note") && !text.contains("riverbank")
+                );
+                let facts: Value =
+                    serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(facts["verified_titles"], json!(["West"]));
                 assert!(facts["recent_dm"].to_string().contains("ordinary answer"));
-                assert_eq!(facts["private_findings"][0]["media_in_available_posts"],
-                    json!({"videos":1,"photos":1,"by_asker":{"videos":1,"photos":0}}));
+                assert_eq!(
+                    facts["private_findings"][0]["media_in_available_posts"],
+                    json!({"videos":1,"photos":1,"by_asker":{"videos":1,"photos":0}})
+                );
                 json!({"content":"You sent a video there."})
             }
             23 => {
@@ -190,41 +247,26 @@ fn webui(mut s: TcpStream, round: &mut usize) {
             }
             26 => {
                 assert!(!has_tools && text.contains("synthetic DM voice"));
-                let facts: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
-                assert_eq!(facts["private_findings"],json!([{"group":"Quiet","available":false}]));
+                let facts: Value =
+                    serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    facts["private_findings"],
+                    json!([{"group":"Quiet","available":false}])
+                );
                 json!({"content":"I can't tell whether you shared a clip there."})
             }
             _ => panic!("unexpected inference"),
         };
         *round += 1;
-        json!({"choices":[{"message": message}]})
-    } else {
-        assert!(headers[0].starts_with("GET "));
-        json!([])
-    }.to_string();
-    write!(
-        s,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        reply.len(),
-        reply
-    )
-    .unwrap();
+        message
+    });
 }
 
-#[test]
-fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
+fn start(name: &str, web: std::net::SocketAddr) -> (Running, TcpStream) {
     let signal = TcpListener::bind("127.0.0.1:0").unwrap();
-    let http = TcpListener::bind("127.0.0.1:0").unwrap();
-    let web = http.local_addr().unwrap();
-    let provider = std::thread::spawn(move || {
-        let mut round = 0;
-        while round < 27 {
-            webui(http.accept().unwrap().0, &mut round);
-        }
-    });
-    let home = std::env::temp_dir().join(format!("crawly-synthetic-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("crawly-synthetic-{name}-{}", std::process::id()));
     std::fs::create_dir(&home).unwrap();
-    let _bot = Running(
+    let bot = Running(
         Command::new(env!("CARGO_BIN_EXE_signal-bot-crawly"))
             .env_clear()
             .env("HOME", &home)
@@ -234,7 +276,7 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
             .env("OPEN_WEBUI_API_KEY", "synthetic")
             .env("VISION_MODEL", "synthetic-vision")
             .env("DM_PROMPT", "synthetic DM voice")
-            .env("BOT_UUID", "00000000-0000-4000-8000-000000000103")
+            .env("BOT_UUID", ME)
             .env("SIGNAL_PHONE_NUMBER", "+15550001000")
             .env("SIGNAL_CLI_TCP", signal.local_addr().unwrap().to_string())
             .env("READ_RECEIPTS", "false")
@@ -243,10 +285,145 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
             .unwrap(),
         home,
     );
-    let (mut socket, _) = signal.accept().unwrap();
+    let (socket, _) = signal.accept().unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    (bot, socket)
+}
+
+#[test]
+fn a_swipe_is_conversation_and_forget_during_inference_wins_over_the_draft() {
+    fn event(mut wire: &TcpStream, mut data: Value) {
+        data["groupInfo"] = json!({"groupId":"w","revision":5});
+        data["expiresInSeconds"] = json!(0);
+        let env = json!({"sourceUuid":WHO,"dataMessage":data});
+        writeln!(
+            wire,
+            "{}",
+            json!({"method":"receive","params":{"result":{"envelope":env}}})
+        )
+        .unwrap();
+    }
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let web = http.local_addr().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let provider = std::thread::spawn(move || {
+        let mut round = 0;
+        while round < 3 {
+            respond(http.accept().unwrap().0, |body| {
+                let prompt = body["messages"].to_string();
+                round += 1;
+                if round == 1 {
+                    let wire = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(prompt.contains("Persona off?") && prompt.contains("old-motif"));
+                    // A second queued reset must still fence media between
+                    // the two. Only the photo after both may reach vision.
+                    for ts in [4, 6] {
+                        event(
+                            &wire,
+                            json!({"timestamp":ts,"message":"\u{fffc} forget",
+                            "mentions":[{"start":0,"length":1,"uuid":ME}]}),
+                        );
+                        let photo = if ts == 4 { "old-motif" } else { "photo" };
+                        event(
+                            &wire,
+                            json!({"timestamp":ts+1,"message":photo,
+                            "attachments":[{"id":photo,"contentType":"image/jpeg","size":8}]}),
+                        );
+                    }
+                    event(
+                        &wire,
+                        json!({"timestamp":8,"message":"\u{fffc}",
+                        "mentions":[{"start":0,"length":1,"uuid":ME}],"quote":{"id":7,"authorUuid":WHO}}),
+                    );
+                    return json!({"content":"old-unsent-draft"});
+                }
+                for stale in [
+                    "old-motif",
+                    "old-unsent-draft",
+                    "Persona off",
+                    "plain Crawly again",
+                ] {
+                    assert!(
+                        !prompt.contains(stale),
+                        "pre-reset evidence leaked into round {round}"
+                    );
+                }
+                if round == 2 {
+                    assert_eq!(body["model"], "synthetic-vision");
+                    json!({"content":"silver kite"})
+                } else {
+                    assert!(prompt.contains("silver kite") && prompt.contains("bare tag"));
+                    json!({"content":"Beautiful kite!"})
+                }
+            });
+        }
+    });
+    let (_bot, mut socket) = start("reset", web);
+    send.send(socket.try_clone().unwrap()).unwrap();
+    let mut sent = 0;
+    for line in BufReader::new(socket.try_clone().unwrap()).lines() {
+        let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let result = match req["method"].as_str().unwrap() {
+            "subscribeReceive" => {
+                event(
+                    &socket,
+                    json!({"timestamp":1,"message":"\u{fffc} persona 0",
+                    "mentions":[{"start":0,"length":1,"uuid":ME}]}),
+                );
+                json!(1)
+            }
+            "listGroups" => json!([{"id":"w","name":"West"}]),
+            "getAttachment" => json!({"data":"/9j/4HJlc3Q="}),
+            "send" => {
+                let p = &req["params"];
+                assert_eq!(p["groupId"], "w");
+                let text = p["message"].as_str().unwrap();
+                sent += 1;
+                match sent {
+                    1 => {
+                        assert!(text.starts_with("Persona off."));
+                        event(
+                            &socket,
+                            json!({"timestamp":3,"message":"Persona off? What about the old-motif?",
+                            "quote":{"id":2,"authorUuid":ME}}),
+                        );
+                        json!({"timestamp":2})
+                    }
+                    2 => {
+                        assert!(text.starts_with("Fresh start."));
+                        json!({"timestamp":9})
+                    }
+                    _ => {
+                        assert_eq!(text, "Beautiful kite!");
+                        assert_eq!(p["quoteTimestamp"], 8);
+                        json!({"timestamp":10})
+                    }
+                }
+            }
+            _ => json!([]),
+        };
+        writeln!(socket, "{}", json!({"id":req["id"],"result":result})).unwrap();
+        if sent == 3 {
+            break;
+        }
+    }
+    assert_eq!(sent, 3);
+    provider.join().unwrap();
+}
+
+#[test]
+fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let web = http.local_addr().unwrap();
+    let provider = std::thread::spawn(move || {
+        let mut round = 0;
+        while round < 27 {
+            webui(http.accept().unwrap().0, &mut round);
+        }
+    });
+    let (_bot, mut socket) = start("shared", web);
     let mut sent = 0;
     for line in BufReader::new(socket.try_clone().unwrap()).lines() {
         let req: Value = serde_json::from_str(&line.unwrap()).unwrap();

@@ -544,6 +544,65 @@ mod tests {
     }
 
     #[test]
+    fn card_commands_require_a_whole_selector_in_the_addressed_chat() {
+        use crate::{chat_command, Command};
+        let dir = temp_dir("prose");
+        let mut cards = CardStore::open(&dir, "secret");
+        cards.add("a", &card_png("Silver Bell")).unwrap();
+        let parse = |text, room, store: &mut CardStore| {
+            chat_command(text, &None, store, room, || vec!["Silver Fox".into()])
+        };
+        assert!(
+            matches!(parse("use silver fox", "a", &mut cards), Command::Use(name) if name == "Silver Fox")
+        );
+        for text in [
+            "Persona off? What an odd phrase.",
+            "Persona 0 was the last command.",
+            "Persona Silver Bell sings.",
+            "Remove character Silver Bell from the story.",
+            "Export characteristically small files.",
+            "Help me understand this.",
+            "Models of the solar system",
+            "Useful work",
+            "Use the other one",
+            "Imagine \u{fffc}",
+            "Search \u{fffc}",
+            "Connection issues?",
+            "Summary of my day:",
+        ] {
+            assert!(matches!(parse(text, "a", &mut cards), Command::Unknown));
+        }
+        assert!(matches!(
+            parse("persona Silver Bell", "b", &mut cards),
+            Command::Unknown
+        ));
+        assert!(matches!(
+            parse("persona silver bell", "a", &mut cards),
+            Command::Persona(Some(_))
+        ));
+        assert!(matches!(
+            parse("export character silver bell", "a", &mut cards),
+            Command::ExportCharacter(Some(_))
+        ));
+        assert!(matches!(
+            parse("remove character silver bell", "a", &mut cards),
+            Command::RemoveCharacter(Some(_))
+        ));
+        assert!(
+            matches!(parse("persona 0", "b", &mut cards), Command::Persona(Some(s)) if s == "0")
+        );
+        assert!(matches!(
+            parse("\u{fffc} search bike \u{fffc} parts", "a", &mut cards),
+            Command::Search(query) if query.split_whitespace().eq(["bike", "parts"])
+        ));
+        assert!(matches!(
+            parse("\u{fffc} imagine \u{fffc} a red kite", "a", &mut cards),
+            Command::Imagine(prompt) if prompt == "a red kite"
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn test_add_list_persona_and_persistence() {
         let dir = temp_dir("persist");
         {
