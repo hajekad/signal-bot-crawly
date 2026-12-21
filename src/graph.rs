@@ -881,16 +881,18 @@ impl Graph {
             .get(id)
             .map_or_else(|| name.into(), |n| format!("{name} (p{n})"))
     }
+    /// Keep a stable chat-local speaker even in compact menus, where a
+    /// display name alone could conflate two accounts.
+    pub fn speaker(&self, m: &Message) -> String {
+        self.person(identity(m), sender_label(m))
+    }
+
     pub fn header(&self, m: &Message) -> String {
         let label = self
             .id(m)
             .map(|id| format!("MsgRef{id} "))
             .unwrap_or_default();
-        let mut header = format!(
-            "{label}{} at {}",
-            self.person(identity(m), sender_label(m)),
-            m.timestamp
-        );
+        let mut header = format!("{label}{} at {}", self.speaker(m), m.timestamp);
         if let Some(o) = m.original.as_ref().filter(|o| o.images > 0) {
             header.push_str(&format!(" sent {} image(s)", o.images));
         }
@@ -927,7 +929,14 @@ impl Graph {
                 .iter()
                 .map(|t| self.person(&t.uuid, person_name(Some(&t.name))))
                 .collect::<Vec<_>>();
-            header.push_str(&format!(" tagging {}", tags.join(", ")));
+            if m.opening_tag().is_some() {
+                header.push_str(&format!(" opening with {}", tags[0]));
+                if tags.len() > 1 {
+                    header.push_str(&format!(" also mentioning {}", tags[1..].join(", ")));
+                }
+            } else {
+                header.push_str(&format!(" tagging {}", tags.join(", ")));
+            }
         }
         format!("[Signal: {header}]")
     }

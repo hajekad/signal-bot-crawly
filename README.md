@@ -34,9 +34,15 @@ through open standards:
 - **In a DM** every allowed sender can talk to the bot without a mention.
 - **In a group** it answers tags and replies to its own messages even without `stay`.
   With `stay` it also answers ordinary conversation once per burst, after four seconds
-  of quiet. Addressing it by name during `stay` skips that wait. It leaves on `shut`
+  of quiet. Addressing it by name during `stay` skips that wait. Stay switches off on `shut`
   or after six quiet minutes. After three replies in a minute it holds the next group answer
   and incorporates new messages while waiting.
+- **Group conversation is real and ongoing.** The character participates as a peer
+  and takes people at face value. Only a persona that explicitly calls for roleplay
+  changes that default. A pause, agreement or completed task doesn't imply
+  anyone is leaving or waiting. An opening
+  address, a mention inside the sentence and a swipe target are separate cues. A swipe
+  doesn't redirect a command addressed to another person.
 - **Replies follow a message graph** keyed by chat, author and timestamp. Crawly follows each
   quote back to its oldest known ancestor and distinguishes sibling branches from mentions.
   Nearest context uses shortest paths with cost `1 / strength` per hop. A quote contributes
@@ -57,8 +63,9 @@ through open standards:
   seconds. Messages arriving before delivery update one private draft.
 - **It uses tools on its own.** Ask "what's on at the cinema tonight", "draw us as pirates" or
   "call me at 7", and it searches, draws or plans the call itself. No commands needed.
-- **Its name** is the bot account's Signal profile name. With a persona picked, it answers to
-  the persona's name first.
+- **Its name** is the Signal profile name set by the self-hoster, with `BOT_NAME`
+  as the fallback. Every model, tool turn, call and memory reader speaks for
+  that same account. A persona adds a voice and another name it answers to.
 
 ### Seeing
 

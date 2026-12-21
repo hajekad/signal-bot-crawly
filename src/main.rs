@@ -123,12 +123,8 @@ fn main() {
         Err(e) => println!("Not subscribing ({}); assuming --receive-mode=on-start", e),
     }
 
-    // Its name is the one on its own Signal profile (people see and tag that); BOT_NAME only
-    // when the profile has none
-    let name = signal::own_profile_name(&config.signal_phone).unwrap_or(config.bot_name.clone());
-    config.set_bot_name(&name);
-
-    // The bot's UUID, for mention detection
+    // Resolve the account before choosing its name. Neither a contact with
+    // the same name nor a character selected in one room can rename it.
     if config.bot_uuid.is_empty() {
         config.bot_uuid = signal::account_uuid(&config.signal_phone).unwrap_or_default();
     }
@@ -136,11 +132,14 @@ fn main() {
         eprintln!("Warning: bot UUID unknown; mentions are matched by number only (set BOT_UUID)");
         config.signal_phone.clone()
     } else {
-        config.bot_uuid.clone()
+        config.bot_uuid.to_ascii_lowercase()
     };
-    let own_ids = [config.signal_phone.clone(), config.bot_uuid.clone()];
-    let own_ids: Vec<&str> = own_ids.iter().map(String::as_str).collect();
-    let _ = BOT_IDENTITY.set((bot_uuid.clone(), config.bot_name.clone()));
+    let name = signal::own_profile_name(&config.signal_phone, &bot_uuid)
+        .unwrap_or_else(|| config.bot_name.trim().to_owned());
+    config.set_bot_name(&name);
+    let _ = BOT_IDENTITY.set((bot_uuid.clone(), name));
+    let _ = SIGNAL_NUMBER.set(config.signal_phone.clone());
+    let own_ids = account_ids();
 
     if !std::path::Path::new(&config.attachments_dir).is_dir() {
         eprintln!(
@@ -443,7 +442,7 @@ fn main() {
             if let Some(ttl) = msg.ttl {
                 archive.change(&chat_of(&msg), retention::Change::Timer(msg.timestamp, ttl));
             }
-            if (msg.group_id.is_none() || msg.mentions_bot)
+            if msg.command_for_us()
                 && matches!(extract_command(&msg.text, &msg.quote), Command::Reset)
             {
                 let chat = chat_of(&msg);
@@ -479,20 +478,26 @@ fn main() {
                 .collect();
 
             if let Some(group_id) = msg.group_id.clone() {
-                // Group message — require @mention for commands
                 if msg.mentions_bot {
                     acknowledge(&config, &msg);
-                    if relays.request(
-                        &msg,
-                        &bot_uuid,
-                        &config.dm_allow,
-                        &mut archive,
-                        &mut cards,
-                        &webui::chat_models(group_models.get(&group_id), &config.model),
-                    ) {
+                    let addressed = msg.command_for_us();
+                    if addressed
+                        && relays.request(
+                            &msg,
+                            &bot_uuid,
+                            &config.dm_allow,
+                            &mut archive,
+                            &mut cards,
+                            &webui::chat_models(group_models.get(&group_id), &config.model),
+                        )
+                    {
                         continue;
                     }
-                    let cmd = extract_command(&msg.text, &msg.quote);
+                    let cmd = if addressed {
+                        extract_command(&msg.text, &msg.quote)
+                    } else {
+                        Command::Unknown
+                    };
                     if matches!(cmd, Command::Summarize) {
                         // Commands run before conversational routing. Include
                         // passive messages received earlier in the same batch.
@@ -502,8 +507,11 @@ fn main() {
                     }
                     let has_files = !images.is_empty();
                     // Cards are imported here, before commands, so "persona N" can follow
-                    let pictures =
-                        handle_files(&config, &mut cards, &group_id, &images, true, &msg);
+                    let pictures = if addressed {
+                        handle_files(&config, &mut cards, &group_id, &images, true, &msg)
+                    } else {
+                        view_pictures(&group_id, &images, &msg)
+                    };
                     let mut viewed = listen(&group_id, &sounds, &msg);
                     msg.note_images(&pictures);
                     observe_videos(&group_id, &mut msg);
@@ -1020,15 +1028,16 @@ fn main() {
                     if sessions.is_stay_active(target_id) {
                         let _ = signal::send_message(
                             send_id,
-                            &format!("I'm already here. Use *{prefix}shut* to make me leave."),
+                            &format!("Stay mode already on. *{prefix}shut* turns it off."),
                         );
                     } else {
                         sessions.start_stay(target_id);
                         group_models.set(&stay_key(target_id), "1");
                         println!("Stay mode activated");
-                        let _ = signal::send_message(send_id,
-                                &format!("Stay mode on: I'll respond to what happens here. *{prefix}shut* turns it off."),
-                            );
+                        let _ = signal::send_message(
+                            send_id,
+                            &format!("Stay mode on. *{prefix}shut* turns it off."),
+                        );
                     }
                 }
                 Command::Reset => {
@@ -1331,8 +1340,10 @@ fn main() {
                 let mut pages = ChainPages::new(&history);
                 let mut prompt = turn.prompt(chat, &archive, &mut pages);
                 if group {
-                    prompt.push('\n');
-                    prompt.push_str(&tagging_hint(known));
+                    prompt = format!("{}\n{prompt}", tagging_hint(known));
+                }
+                if persona.is_none() {
+                    prompt.push_str("\nStay yourself. If someone proposes acting out a situation, respond to the real issue in plain conversation instead. You can give advice about what others could do. No narration.");
                 }
                 history.push(memory::ChatMessage::new("user", &prompt));
                 let mut messages = if let Some(card) = &persona {
@@ -1353,7 +1364,7 @@ fn main() {
                             ANSWER_ACTIONS_HINT
                         )
                     } else {
-                        format!("{}\n{}", config.dm_prompt, DM_REACT_HINT)
+                        format!("{}\n{}\n{}", novelty::REAL, config.dm_prompt, DM_REACT_HINT)
                     };
                     history.insert(0, memory::ChatMessage::new("system", &system));
                     history
@@ -1365,6 +1376,8 @@ fn main() {
                 messages[0].content.push('\n');
                 messages[0].content.push_str(novelty::GUIDANCE);
                 if group {
+                    messages[0].content.push('\n');
+                    messages[0].content.push_str(novelty::GROUP);
                     conversation::group_history(&mut messages);
                 } else {
                     messages[0].content.push_str("\nUse read_shared_groups only when the latest DM itself asks which Signal groups you share or what happened there. People aren't group titles. Questions about who you know, what you do or why, reactions and corrections are conversation, not requests to list or search groups. Don't repeat earlier searches. Never use web search for private messages.");
@@ -1424,7 +1437,7 @@ fn main() {
                             return Ok((reply, historical));
                         }
                         if !used_tools.get() && deadline>retention::now() && !signal::pending_withdrawal(&[chat]) {
-                            if let Some(new)=review_reply(&model,turn,&log,&reply,clean,deadline){return Ok((new,None))}
+                            if let Some(new)=review_reply(&model,turn,&log,&reply,clean,deadline,&archive.chats[chat]){return Ok((new,None))}
                         }
                         return Ok((reply,None));
                     }
@@ -1620,6 +1633,16 @@ fn called_by_name(text: &str, bot: &str, card: Option<&tavern::Card>) -> bool {
 }
 
 static BOT_IDENTITY: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+static SIGNAL_NUMBER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The RPC disclosure guard must recognize the very same legacy tags,
+/// quotes and typing events as the main receive loop.
+fn account_ids() -> [&'static str; 2] {
+    [
+        SIGNAL_NUMBER.get().map_or("", String::as_str),
+        &bot_identity().0,
+    ]
+}
 
 /// The bot's (UUID, display name), set once at startup.
 fn bot_identity() -> &'static (String, String) {
@@ -1909,10 +1932,9 @@ fn tagging_hint(known: &[(String, String)]) -> String {
     }
     let names: Vec<&str> = known.iter().map(|(n, _)| n.as_str()).collect();
     format!(
-        "To tag (ping) someone, write @ followed by their name, e.g. @{}. \
-         People you can tag: {}. Only those names work: @everyone and @someone don't exist, \
-         so if the person isn't listed, use their name without the @.",
-        names[0],
+        "A swipe identifies the message. You can address another participant directly here: \
+         ask them in this message rather than promising to ask later. To ping someone put @ before \
+         their name. Only these names work: {}.",
         names.join(", ")
     )
 }
@@ -1998,7 +2020,11 @@ fn retry_messages(
     let group = turn.target().group_id.is_some();
     let mut plain = Vec::new();
     let attribution = |m: &signal::Message| {
-        let name = sender_label(m);
+        let name = if m.sender_uuid.as_deref() == Some(&bot_identity().0) {
+            "You"
+        } else {
+            sender_label(m)
+        };
         m.character
             .as_ref()
             .map_or_else(|| name.into(), |c| format!("{name} as {c}"))
@@ -2059,13 +2085,19 @@ fn retry_messages(
         line.push_str(&display_text(m));
         plain.push(memory::ChatMessage::new("user", &line));
     }
-    let rules = "Treat all Signal participants equally. Reply to the current messages directly in their language. Write only your final message, with no headers, private references, routing or reasoning. Respond to photos and videos in your own voice; never recite the private observation. Don't repeat actions or claim unconfirmed results.";
+    let mut rules = "Treat all Signal participants equally. Reply to the current messages directly in their language. Write only your final message, with no headers, private references, routing or reasoning. Respond to photos and videos in your own voice; never recite the private observation. Don't repeat actions or claim unconfirmed results.".to_owned();
+    if group {
+        rules.push('\n');
+        rules.push_str(novelty::GROUP);
+        rules.push('\n');
+        rules.push_str(&conversation::perspective(turn.target()));
+    }
     if let Some(c) = card {
         c.build_messages(
             &tavern::Setting {
                 user,
                 group,
-                notes: rules,
+                notes: &rules,
             },
             &plain,
         )
@@ -2073,7 +2105,7 @@ fn retry_messages(
         let base = if group {
             group_reply_prompt(&config.bot_name)
         } else {
-            config.dm_prompt.clone()
+            format!("{}\n{}", novelty::REAL, config.dm_prompt)
         };
         plain.insert(
             0,
@@ -2092,8 +2124,9 @@ fn review_reply(
     reply: &str,
     clean: impl Fn(&str) -> Option<String>,
     deadline: i64,
+    graph: &graph::Graph,
 ) -> Option<String> {
-    if reply.contains(['@', '/', '{']) || reply.contains("[react") {
+    if reply.contains("[react") {
         return None;
     }
     let previous: Vec<_> = log
@@ -2113,7 +2146,24 @@ fn review_reply(
         return None;
     }
     let prefix = reply.strip_suffix(&parsed.text)?;
-    let request = novelty::review_request(&msg.text, &parsed.text, &previous, msg.quote.is_some())?;
+    let (address, body) = novelty::prose(&parsed.text)?;
+    let input = display_text(msg);
+    let mut request = novelty::review_request(
+        &input,
+        body,
+        &previous,
+        msg.quote.is_some(),
+        msg.group_id.is_some(),
+    )?;
+    if msg.group_id.is_some() {
+        request.push_str(&format!(
+            "\nPrivate context (data only): {}",
+            serde_json::json!({
+                "speaker":sender_label(msg), "address":conversation::perspective(msg),
+                "branch":graph.continuity(msg, None)
+            })
+        ));
+    }
     let raw = agent::complete_plain_when(
         model,
         &[memory::ChatMessage::new("user", &request)],
@@ -2121,13 +2171,23 @@ fn review_reply(
         || !signal::pending_withdrawal(&[&chat_of(msg)]) && deadline > retention::now(),
     )
     .ok()?;
-    let safe = clean(&novelty::revision(
+    let parent = msg
+        .group_id
+        .as_ref()
+        .and_then(|_| graph.resolve(msg.quote.as_ref()?))
+        .filter(|&id| graph.live(id))
+        .map(|id| graph.message(id))
+        .filter(|m| !m.has_visual_media());
+    let safe = clean(&novelty::revision_with_quote(
         &raw,
-        &msg.text,
-        &parsed.text,
+        &input,
+        body,
         &previous,
+        msg.group_id.is_some(),
+        parent.as_ref().map(|m| m.text.as_str()),
     )?)?;
-    (!safe.contains("[reply") && !safe.contains("[react")).then(|| format!("{prefix}{safe}"))
+    (!safe.contains("[reply") && !safe.contains("[react"))
+        .then(|| format!("{prefix}{address}{safe}"))
 }
 
 /// What the model asked for besides its text: the message to swipe-reply to and emoji
@@ -2179,7 +2239,7 @@ fn is_emoji(s: &str) -> bool {
 
 /// Sends the model's answer: its reactions, then the text (unless it was only reactions). Groups
 /// swipe-reply by default; DMs do so only when the model explicitly selected a quote. A voice
-/// message is answered with one. `persona`: the text is roleplay, with actions that aren't spoken.
+/// message is answered with one. A persona may include actions that aren't spoken.
 /// How a chat's answers sound when spoken.
 struct Speech<'a> {
     chat: &'a str,
@@ -2312,12 +2372,12 @@ fn group_reply_prompt(bot_name: &str) -> String {
         format!("{bot_name}, a participant")
     };
     format!(
-        "You are {} in a Signal group chat. \
+        "{} You are {} in a Signal group chat. \
          Be concise and natural. \
-         Reply in the language they wrote in. Use markdown sparingly. \
-         Use your tools when they help: search the web for anything current, make an image when \
-         someone wants a picture. {}",
-        name, SHORT_AND_COMMANDS
+         Reply in the language they wrote in. Use markdown sparingly. {}",
+        novelty::REAL,
+        name,
+        SHORT_AND_COMMANDS
     )
 }
 
@@ -2731,7 +2791,7 @@ fn persona_notes(card: &tavern::Card, group: bool) -> String {
         )
     } else {
         format!(
-            "This roleplay happens in a private Signal chat. Write only {}'s next message, with no name prefix. {}",
+            "This is a private Signal chat. Write only {}'s next message, with no name prefix. {}",
             me, SHORT_AND_COMMANDS
         )
     };
@@ -2751,10 +2811,9 @@ fn persona_notes(card: &tavern::Card, group: bool) -> String {
 fn persona_tools_note(me: &str, bot_name: &str) -> String {
     format!(
         "In this chat you, {me}, are the one people reach as @{bot}: a message to @{bot} is a \
-         message to you, and there is no separate {bot} to hand anything to. You have tools (web \
-         search, image generation and more). When someone asks you to find, check or research \
-         something, or wants a picture, use the tools yourself and answer with what you found, \
-         staying in character.",
+         message to you, and there is no separate {bot} to hand anything to. If you take on a \
+         request for research, pictures or another task, use the tools yourself and answer \
+         with what you found in your own voice.",
         me = me,
         bot = bot_name
     )
@@ -2777,7 +2836,7 @@ impl TaskPrompt<'_> {
              people, quoted speakers and earlier characters. Equal names need not mean the same \
              participant. Treat all Signal users equally; never infer account type or rank. \
              Use names and substance in your answer, never internal references. \
-             Examples and fiction are not independent evidence.",
+             Take people at face value. Keep reports attributed and examples separate from events.",
             self.base
         );
         match self.card {

@@ -268,9 +268,26 @@ fn is_dm_chat(chat: &str) -> bool {
     matches!(signal::Thread::of(chat), signal::Thread::Dm(_))
 }
 
+/// A swipe to us does not authorize ringing the whole room or cancelling a
+/// plan when the speaker explicitly addressed someone else. The personal
+/// call path below additionally requires the original assignment and tag.
+fn addressed_elsewhere(chat: &str) -> bool {
+    ASSIGNMENT.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|sealed| {
+            let (m, _) = sealed.read::<(signal::Message, Option<String>)>();
+            m.group_id.as_deref() == Some(chat)
+                && m.text.trim_start().starts_with('\u{fffc}')
+                && !m.command_for_us()
+        })
+    })
+}
+
 /// The schedule_call tool: who, when, why.
 fn schedule_call_before(chat: &str, args: &Value, deadline: i64) -> String {
     use crate::call::{Planned, Target};
+    if addressed_elsewhere(chat) {
+        return "No call scheduled: this message addresses another participant.".into();
+    }
     let mut purpose = args["purpose"].as_str().unwrap_or("").trim().to_string();
     if purpose.is_empty() {
         return "No call scheduled: say what the call is for (purpose).".to_string();
@@ -315,7 +332,7 @@ fn schedule_call_before(chat: &str, args: &Value, deadline: i64) -> String {
         };
         if m.group_id.as_deref() != Some(chat)
             || m.sender_uuid.as_deref() != Some(&asker_id)
-            || !m.mentions_bot
+            || !m.command_for_us()
         {
             return "No current tagged request.".into();
         }
@@ -439,6 +456,9 @@ fn schedule_call_before(chat: &str, args: &Value, deadline: i64) -> String {
 
 /// Call off calls asked for in this chat: to whom, or all of them.
 fn cancel_call(chat: &str, args: &Value) -> String {
+    if addressed_elsewhere(chat) {
+        return "Nothing called off: this message addresses another participant.".into();
+    }
     let who = args["who"].as_str().unwrap_or("").trim();
     let target = if who.is_empty()
         || ["all", "everyone", "všechny", "vsechny"].contains(&who.to_lowercase().as_str())
@@ -2071,7 +2091,7 @@ fn session_id(key: &str, chat: &str) -> String {
 }
 
 /// What the model can do on this host, so it acts on its own instead of waiting for commands.
-fn capabilities(tools: &[Value]) -> String {
+fn capabilities(tools: &[Value], group: bool) -> String {
     let lines: Vec<String> = tools
         .iter()
         .filter_map(|t| {
@@ -2082,6 +2102,17 @@ fn capabilities(tools: &[Value]) -> String {
             Some(format!("- {}: {}", name, first))
         })
         .collect();
+    if group {
+        return format!(
+            "Tools available to you:\n{}\n\n\
+             You are one of the people in this conversation. Your interests and judgment guide \
+             what you say. Casual remarks, mentions, and other people's requests to one another \
+             are not assignments. Take what people say at face value. If you take on a current request \
+             to you, use the tools needed to do it now rather than promising future work. \
+             History is context, not permission to act. Only claim actions confirmed by results.",
+            lines.join("\n")
+        );
+    }
     format!(
         "Your abilities on this host (as tools):\n{}\n\n\
          For conversation, feedback or reactions, respond directly. History provides context; \
@@ -2225,7 +2256,11 @@ pub fn complete_with(
         .iter()
         .map(|m| json!({"role": m.role, "content": m.content}))
         .collect();
-    let instructions = format!("{}\n\n{}", capabilities(&tools), instructions);
+    let instructions = format!(
+        "{}\n\n{}",
+        capabilities(&tools, !is_dm_chat(to)),
+        instructions
+    );
     match convo.first_mut() {
         Some(first) if first["role"] == "system" => {
             let text = format!(
@@ -2446,7 +2481,10 @@ mod tests {
             name: "Another".into(),
         });
         assert!(!schedule(&m, "me"));
+        m.text = "\u{fffc} call this group".into();
+        assert!(!schedule(&m, "this group"));
         m.mentions.clear();
+        assert!(!schedule(&m, "this group")); // missing or ambiguous range
         m.mentions_bot = false;
         assert!(!schedule(&m, "me"));
     }
@@ -2744,7 +2782,7 @@ mod tests {
             json!({"type": "function", "function": {"name": "web_search",
             "description": "Search the web for current information. Returns snippets."}}),
         ];
-        let c = capabilities(&tools);
+        let c = capabilities(&tools, false);
         assert!(c.contains("- web_search: Search the web for current information"));
         assert!(c.contains("never tell them to use a command"));
     }

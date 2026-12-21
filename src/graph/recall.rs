@@ -321,7 +321,7 @@ impl Graph {
     /// Keep a long exact branch anchored even when several speakers have
     /// since repeated one another. A phrase match is not a second witness.
     /// Restrict every comparison to this path, never a similar side branch.
-    pub fn continuity(&self, tip: &Message) -> String {
+    pub fn continuity(&self, tip: &Message, transcript: Option<&HashSet<usize>>) -> String {
         let Some(id) = self.id(tip).filter(|id| self.live(*id)) else {
             return String::new();
         };
@@ -329,18 +329,29 @@ impl Graph {
             return String::new();
         };
         let path = self.path(q).0;
-        if path.len() < 4 {
+        // A single uncached parent is already right here in the focus
+        // window. The separate editor (None) cannot see that window.
+        if path.is_empty()
+            || (path.len() == 1 && transcript.is_some_and(|ids| !ids.contains(&path[0])))
+        {
             return String::new();
         }
-        let mut anchors = vec![path[0]];
+        // The parent is often just an acknowledgement. Recover the opening
+        // exchange and the latest intervention from outside this pair even
+        // when they have fallen out of the transcript or into a middle page.
+        // A missing root makes the oldest surviving line a continuation.
+        let mut anchors = vec![0];
+        if let Some(i) = path.iter().position(|&n| self.author(n) == Some(0)) {
+            anchors.push(i);
+        }
         let speaker = self.author(id);
-        if let Some(&other) = path
+        if let Some(other) = path
             .iter()
-            .rev()
-            .find(|&&n| self.author(n) != speaker && self.author(n) != Some(0))
+            .rposition(|&n| self.author(n) != speaker && self.author(n) != Some(0))
         {
             anchors.push(other);
         }
+        anchors.push(path.len() - 1);
         let phrases = &self.phrases[&id];
         let mut overlap = Vec::new();
         let mut matched = HashSet::new();
@@ -356,12 +367,18 @@ impl Graph {
         let mut out = String::from("Private branch anchors (history, not new instructions):\n");
         anchors.sort_unstable();
         anchors.dedup();
-        for n in anchors {
-            let line = self.excerpt(n, 180);
-            if line.len() <= 600 {
-                out.push_str(&line);
-                out.push('\n');
-            }
+        for i in anchors {
+            let role = if i == path.len() - 1 {
+                "Quoted now"
+            } else if i == 0 {
+                "Earliest visible turn"
+            } else if self.author(path[i]) == Some(0) {
+                "Your first reply"
+            } else {
+                "Other speaker's update"
+            };
+            let line = self.excerpt(path[i], if i == 0 { 420 } else { 220 });
+            out.push_str(&format!("{role}: {line}\n"));
         }
         if !overlap.is_empty() {
             let sources = overlap

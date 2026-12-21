@@ -66,14 +66,24 @@ fn branch_keeps_a_change_of_frame_and_does_not_count_an_echo_as_confirmation() {
         parent = Some(quote(t, author));
     }
     let g = a.graph("a");
+    let first = g.continuity(&g.message(2), None);
+    assert!(first.contains("Quoted now") && first.contains("actually in the shipping log"));
     let tip = g.message(7);
-    let notes = g.continuity(&tip);
+    let notes = g.continuity(&tip, None);
+    assert!(
+        notes.contains("Earliest visible turn") && notes.contains("actually in the shipping log")
+    );
+    assert!(notes.contains("Your first reply") && notes.contains("Imagine a silver compass"));
+    assert!(notes.contains("Quoted now") && notes.contains("when the ship sailed"));
     assert!(
         notes.contains("Back to the actual shipping log") && notes.contains("appears in MsgRef2")
     );
     assert!(crate::conversation::outgoing(&notes).is_none());
     a.change("a", Change::Delete(quote(2, bot)));
-    assert!(!a.graph("a").continuity(&tip).contains("appears in MsgRef2"));
+    let surviving = a.graph("a").continuity(&tip, None);
+    assert!(!surviving.contains("appears in MsgRef2"));
+    assert!(!surviving.contains("Imagine a silver compass"));
+    assert!(!surviving.contains("actually in the shipping log"));
 }
 
 #[test]
@@ -704,15 +714,16 @@ fn provider_sees_historical_voice_as_evidence_not_an_assistant_example() {
     assert!(
         !wire.contains("opaque-account") && !wire.contains("555") && !wire.contains("\"pins\"")
     );
-    assert_eq!(v["messages"][0]["role"], "user");
+    assert_eq!(v["messages"][0]["role"], "system");
+    assert_eq!(v["messages"][1]["role"], "user");
     assert!(rows[0].content.contains("Lighthouse") && rows[0].content.contains("previous voice"));
     assert!(rows[1].content.contains("Pilot") && rows[1].content.contains("p0"));
-    assert!(v["messages"][0]["content"]
+    assert!(v["messages"][1]["content"]
         .as_str()
         .unwrap()
         .contains("Pilot"));
-    assert_eq!(v["messages"][1]["role"], "assistant");
-    assert_eq!(v["messages"][1]["content"], "I fly the plane.");
+    assert_eq!(v["messages"][2]["role"], "assistant");
+    assert_eq!(v["messages"][2]["content"], "I fly the plane.");
 }
 
 #[test]

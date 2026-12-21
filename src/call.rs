@@ -2615,7 +2615,12 @@ impl Call {
         }));
         let me = self.settings.bot_name.clone();
         let mut rules = if self.group {
-            format!("{} {}", call_rules(), group_call_rules())
+            format!(
+                "{}\n{} {}",
+                crate::novelty::GROUP,
+                call_rules(),
+                group_call_rules()
+            )
         } else {
             call_rules().to_string()
         };
@@ -2641,9 +2646,14 @@ impl Call {
                     card.build_messages(&setting, &history)
                 }
                 None => {
+                    let base = if self.group {
+                        "Speak as yourself in the group's language."
+                    } else {
+                        &self.settings.dm_prompt
+                    };
                     let mut m = vec![ChatMessage::new(
                         "system",
-                        &format!("{}\n\n{}", self.settings.dm_prompt, rules),
+                        &format!("{base}\n\n{}\n{rules}", crate::novelty::REAL),
                     )];
                     m.extend(history);
                     m
@@ -2965,7 +2975,10 @@ fn delegated_messages(
     } else {
         turns.insert(
             0,
-            ChatMessage::new("system", &format!("You are {bot}. {notes}")),
+            ChatMessage::new(
+                "system",
+                &format!("You are {bot}. {} {notes}", crate::novelty::REAL),
+            ),
         );
         turns
     }

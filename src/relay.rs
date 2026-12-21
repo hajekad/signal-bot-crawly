@@ -100,7 +100,10 @@ fn task_messages(
             },
             &[row],
         ),
-        None => vec![ChatMessage::new("system", rules), row],
+        None => vec![
+            ChatMessage::new("system", &format!("{}\n{rules}", crate::novelty::REAL)),
+            row,
+        ],
     }
 }
 

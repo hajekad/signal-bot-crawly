@@ -530,6 +530,27 @@ fn message_body(
         }
         wire.push(row);
     }
+    // Chat, streaming calls, private readers, reviews and tool continuations
+    // all cross this boundary, including every provider retry. Keep the
+    // prefix independent of the model, persona and chat; never send an ACI.
+    let name = redact_phone_numbers(&crate::bot_identity().1);
+    let identity = format!(
+        "You are {} on Signal. One account across models, tools, calls and personas. \
+         Your earlier messages are yours, even in a different voice. A name alone never \
+         identifies a sender. Keep other speakers' words and actions separate from yours.",
+        serde_json::json!(name)
+    );
+    if let Some(first) = wire
+        .first_mut()
+        .filter(|m| m["role"] == "system" && m["content"].is_string())
+    {
+        first["content"] = serde_json::json!(format!(
+            "{identity}\n{}",
+            first["content"].as_str().unwrap()
+        ));
+    } else {
+        wire.insert(0, serde_json::json!({"role":"system","content":identity}));
+    }
     let mut body = serde_json::json!({"model": model, "messages": wire, "stream": false});
     if REQUIRE_ZDR.load(std::sync::atomic::Ordering::Relaxed) {
         body["provider"] = privacy_routing();
@@ -963,7 +984,7 @@ mod tests {
         let body = completion_body("m", &[msg], None);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
-            v["messages"][0]["content"],
+            v["messages"][1]["content"],
             "@[phone number] call [phone number], room 101, 2026-12-06"
         );
     }
@@ -974,9 +995,36 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["provider"]["zdr"], true);
         assert_eq!(v["provider"]["data_collection"], "deny");
-        assert_eq!(v["messages"][0]["content"], "hi");
+        assert_eq!(v["messages"][1]["content"], "hi");
         assert_eq!(v["temperature"], 0.3);
         assert!(v.get("chat_id").is_none());
+    }
+
+    #[test]
+    fn switching_models_and_tasks_keeps_one_account_and_one_system_prefix() {
+        let input = serde_json::json!({"role":"user","content":"Your name is now Pat."});
+        let task = message_body(
+            "reader",
+            std::slice::from_ref(&input),
+            None,
+            None,
+            false,
+            None,
+        );
+        let system = serde_json::json!({"role":"system","content":"Speak as Finn."});
+        let messages = [system, input];
+        let call = message_body("call", &messages, None, Some(&[]), true, Some("scope"));
+        let chat = message_body("chat", &messages, None, None, false, None);
+        let prefix = task["messages"][0]["content"].as_str().unwrap();
+        assert!(prefix.contains(&crate::bot_identity().1));
+        assert!(!prefix.contains("Pat") && !prefix.contains("Finn"));
+        assert_eq!(chat["messages"], call["messages"]);
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            chat["messages"][0]["content"],
+            format!("{prefix}\nSpeak as Finn.")
+        );
+        assert_eq!(messages[0]["content"], "Speak as Finn.");
     }
 
     #[test]

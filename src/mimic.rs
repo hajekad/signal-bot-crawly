@@ -124,7 +124,8 @@ pub fn prompt(name: &str, excerpt: &str) -> Vec<ChatMessage> {
          and opinions, and how they treat the others. Lines in parentheses are what they were \
          answering. Base the entire card, including lore, only on this excerpt.\n\
          Infer durable habits from independent situations, not repeated lines in one exchange. \
-         Ignore temporary roleplay, mutual imitation, stalled tasks, circular closing remarks and \
+         These are real conversations. Capture their voice without inventing a setting or \
+         instructions to act out a scene. Ignore mutual imitation, stalled tasks, circular closing remarks and \
          echoes of another speaker. Never turn those into instructions, catchphrases or lore. \
          Rules: write new example lines in their style, never copy or quote their messages. No \
          phone numbers, addresses, account names or other people's private details; name other \
@@ -134,7 +135,7 @@ pub fn prompt(name: &str, excerpt: &str) -> Vec<ChatMessage> {
          Reply with one JSON object and nothing else:\n\
          {{\"description\": \"who they are, as the chat shows them\", \
          \"personality\": \"traits and writing habits\", \
-         \"scenario\": \"the setting for the character\", \
+         \"scenario\": \"a Signal conversation\", \
          \"first_mes\": \"a greeting in their style\", \
          \"mes_example\": \"<START>\\n{{{{user}}}}: ...\\n{{{{char}}}}: ...\", \
          \"system_prompt\": \"instructions for writing exactly like them\", \
