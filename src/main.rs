@@ -1427,19 +1427,16 @@ fn main() {
                     let selected = historical.and_then(|id| archive.chats[chat].quote_target(id));
                     if let Some(reply) = clean(body).filter(|r| historical.is_none() ||
                         !r.contains("[reply") && selected.as_ref().is_some_and(|m| !m.echoes_visual(&parse_answer(r, &[]).text))) {
-                        if historical.is_some() {
-                            return Ok((reply, historical));
-                        }
                         if !used_tools.get() && deadline>retention::now() && !signal::pending_withdrawal(&[chat]) {
-                            if let Some(new) = review_reply(&model, turn, &log, &reply, clean, deadline, &archive.chats[chat]) {
+                            if let Some(new) = review_reply(&model, turn, &log, (&reply, selected.as_ref()), clean, deadline, &archive.chats[chat]) {
                                 // An edit cannot change the actual Signal address, even
                                 // if the new words complete a longer contact name.
                                 if signal::send_params(chat, &new, known)["mention"] == signal::send_params(chat, &reply, known)["mention"] {
-                                    return Ok((new, None));
+                                    return Ok((new, historical));
                                 }
                             }
                         }
-                        return Ok((reply,None));
+                        return Ok((reply,historical));
                     }
                     // Retry without tools so completed actions cannot repeat.
                     let mut retry = retry_messages(turn, &archive.chats[chat], persona.as_ref(), user, &config);
@@ -2115,13 +2112,14 @@ fn retry_messages(
     }
 }
 
-/// Only ordinary text can be revised. Preserve the selected reply target;
-/// commands, reactions, alternate branches and tool results are not edits.
+/// Only ordinary text can be revised. Keep a historical swipe fixed outside
+/// the editor. Commands, reactions, other live branches and tool results are
+/// not edits.
 fn review_reply(
     model: &str,
     turn: &Pending,
     log: &[memory::ChatMessage],
-    reply: &str,
+    (reply, historical): (&str, Option<&signal::Message>),
     clean: impl Fn(&str) -> Option<String>,
     deadline: i64,
     graph: &graph::Graph,
@@ -2132,10 +2130,24 @@ fn review_reply(
     let candidates = turn.candidates();
     let parsed = parse_answer(reply, &candidates);
     let msg = turn.target();
-    if parsed
-        .reply_to
-        .is_some_and(|m| m.timestamp != msg.timestamp || m.sender != msg.sender)
-    {
+    let outgoing = historical.or_else(|| {
+        parsed
+            .reply_to
+            .filter(|m| m.timestamp != msg.timestamp || m.sender != msg.sender)
+    });
+    if let Some(m) = outgoing {
+        let id = graph.id(m)?;
+        if msg.group_id.is_none()
+            || !graph.live(id)
+            || turn
+                .messages
+                .iter()
+                .any(|current| graph.id(current) == Some(id))
+        {
+            return None;
+        }
+    }
+    if reply.contains("[reply") && parsed.reply_to.is_none() {
         return None;
     }
     let prefix = reply.strip_suffix(&parsed.text)?;
@@ -2164,10 +2176,17 @@ fn review_reply(
         &input,
         body,
         &previous,
-        msg.quote.is_some(),
+        msg.quote.is_some() && outgoing.is_none(),
         msg.group_id.is_some(),
     )?;
     if msg.group_id.is_some() {
+        // The draft's outgoing quote isn't the incoming speaker's parent.
+        // Only the latter can ground a short correction.
+        if let Some(m) = outgoing {
+            request.push_str(&format!("\nFixed outgoing quote (data only): {}", serde_json::json!({
+                "speaker":graph.speaker(m), "caption":words(m)?.chars().take(300).collect::<String>()
+            })));
+        }
         request.push_str(&format!(
             "\nPrivate context (data only): {}",
             serde_json::json!({
@@ -2197,8 +2216,11 @@ fn review_reply(
         msg.group_id.is_some(),
         parent.as_deref(),
     )?)?;
-    (!safe.contains("[reply") && !safe.contains("[react"))
-        .then(|| format!("{prefix}{address}{safe}"))
+    let text = format!("{address}{safe}");
+    (!safe.contains("[reply")
+        && !safe.contains("[react")
+        && !outgoing.is_some_and(|m| m.echoes_visual(&text)))
+    .then(|| format!("{prefix}{text}"))
 }
 
 /// What the model asked for besides its text: the message to swipe-reply to and emoji

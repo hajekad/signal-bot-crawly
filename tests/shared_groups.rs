@@ -293,6 +293,100 @@ fn start(name: &str, web: std::net::SocketAddr) -> (Running, TcpStream) {
 }
 
 #[test]
+fn reviewing_a_copied_answer_keeps_the_historical_swipe_and_current_speaker() {
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let web = http.local_addr().unwrap();
+    const FIRST: &str = "I would take the early boat to avoid the evening rush.";
+    let provider = std::thread::spawn(move || {
+        let mut round = 0;
+        while round < 3 {
+            respond(http.accept().unwrap().0, |body| {
+                round += 1;
+                let prompt = body["messages"].to_string();
+                match round {
+                    1 => json!({"content": FIRST}),
+                    2 => {
+                        let focus = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                            .as_str()
+                            .unwrap();
+                        assert!(
+                            focus.contains("The speaker changed. Mira (p")
+                                && focus.contains(") spoke earlier. Lee (p")
+                                && focus.contains(") is speaking now."),
+                            "{focus}"
+                        );
+                        assert!(prompt.contains("MsgRef1") && prompt.contains("which boat?"));
+                        json!({"content":format!("[reply MsgRef1] @Lee, Yes. {FIRST}")})
+                    }
+                    _ => {
+                        assert!(!body["tools"].is_array());
+                        assert!(
+                            prompt.contains("passage of your reply 1")
+                                && prompt.contains("which boat?")
+                        );
+                        assert!(!prompt.contains("MsgRef") && !prompt.contains("@Lee"));
+                        json!({"content":r#"{"repeat_of":1,"revision":"Do weekends include Friday evening?"}"#})
+                    }
+                }
+            });
+        }
+    });
+    let (_bot, mut socket) = start("review", web);
+    let mut sent = 0;
+    for line in BufReader::new(socket.try_clone().unwrap()).lines() {
+        let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let mut post = |ts, who, text| {
+            let env = json!({"sourceUuid":who,"sourceName":"private alias","dataMessage":{
+                "groupInfo":{"groupId":"w","revision":5}, "timestamp":ts, "message":text,
+                "mentions":[{"start":0,"length":1,"uuid":ME}]
+            }});
+            writeln!(
+                socket,
+                "{}",
+                json!({"method":"receive","params":{"result":{"envelope":env}}})
+            )
+            .unwrap();
+        };
+        let result = match req["method"].as_str().unwrap() {
+            "subscribeReceive" => {
+                post(1, WHO, "\u{fffc} which boat?");
+                json!(1)
+            }
+            "listContacts" => json!([
+                {"uuid":WHO,"profile":{"givenName":"Mira"}},
+                {"uuid":OTHER,"profile":{"givenName":"Lee"}}
+            ]),
+            "listGroups" => json!([{"id":"w","name":"West"}]),
+            "send" if sent == 0 => {
+                assert_eq!(req["params"]["message"], FIRST);
+                sent += 1;
+                post(3, OTHER, "\u{fffc} fares are lower on weekends");
+                json!({"timestamp":2})
+            }
+            "send" => {
+                let p = &req["params"];
+                assert_eq!(p["quoteTimestamp"], 1);
+                assert_eq!(p["quoteAuthor"], WHO);
+                assert_eq!(p["mention"], json!([format!("0:1:{OTHER}")]));
+                assert_eq!(
+                    p["message"],
+                    "\u{fffc}, Do weekends include Friday evening?"
+                );
+                sent += 1;
+                json!({"timestamp":4})
+            }
+            _ => json!([]),
+        };
+        writeln!(socket, "{}", json!({"id":req["id"],"result":result})).unwrap();
+        if sent == 2 {
+            break;
+        }
+    }
+    assert_eq!(sent, 2);
+    provider.join().unwrap();
+}
+
+#[test]
 fn a_swipe_is_conversation_and_forget_during_inference_wins_over_the_draft() {
     fn event(mut wire: &TcpStream, mut data: Value) {
         data["groupInfo"] = json!({"groupId":"w","revision":5});

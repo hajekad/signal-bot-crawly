@@ -628,6 +628,26 @@ impl Pending {
         }
         if target.group_id.is_some() {
             prompt.push_str(&perspective(target));
+            // Adjacency can tell us that the speaker changed, never that
+            // the new post replies to the previous one.
+            if self.messages.len() == 1 && target.quote.is_none() && !target.has_visual_media() {
+                let last =
+                    self.earlier.iter().rev().find(|m| {
+                        m.sender_uuid.as_deref().unwrap_or(&m.sender) != bot_identity().0
+                    });
+                if let Some(last) = last.filter(|m| {
+                    m.sender_uuid
+                        .as_ref()
+                        .zip(target.sender_uuid.as_ref())
+                        .is_some_and(|(a, b)| a != b)
+                }) {
+                    let current = g.speaker(target);
+                    prompt.push_str(&format!(
+                        "The speaker changed. {} spoke earlier. {current} is speaking now. Don't transfer one person's relationships or experiences to the other. ",
+                        g.speaker(last)
+                    ));
+                }
+            }
             prompt.push_str("Respond to the speaker's actual point in your own voice. Earlier replies show what you said. A promise does not start work or prove it happened. Only report actions supported by the chat or tool results. A simple acknowledgement may need only a [react emoji].");
             // In a warm transcript the menu above omits the message body.
             // End on the actual speaker, not the last side branch.
