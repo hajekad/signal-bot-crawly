@@ -141,7 +141,8 @@ fn group_focus_keeps_card_instructions_and_delivered_evidence() {
     assert!(prompt[0].content.contains(rule));
     assert!(prompt[0].content.contains(novelty::PERSONA));
     assert!(prompt.last().unwrap().content.contains(rule));
-    assert!(prompt.iter().any(|m| m.content.contains("group traffic")));
+    let turn = &prompt[prompt.len() - 2].content;
+    assert!(turn.contains("group traffic") && turn.contains(novelty::STAY));
     assert!(prompt
         .iter()
         .any(|m| m.content.contains("Mira tagged Noor, not you")));
@@ -173,6 +174,7 @@ fn a_setting_and_past_stage_directions_do_not_make_a_real_group_a_scene() {
     assert!(!system.contains("fictional chat"));
     let current = &messages.last().unwrap().content;
     assert!(current.contains("worried about my sister"));
+    assert!(!current.contains(novelty::STAY));
     assert!(!current.to_lowercase().contains("roleplay"));
     let plain = crate::group_reply_prompt("Pip");
     assert!(plain.contains(novelty::REAL) && !plain.contains(novelty::PERSONA));

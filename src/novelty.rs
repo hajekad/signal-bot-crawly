@@ -53,6 +53,13 @@ pub const GROUP: &str = "You're an equal participant in an ongoing Signal group.
     Skip readiness and waiting talk unless there's a real constraint. A complaint about \
     a behavior asks you to change it, not to perform it. Don't police the pace or demand novelty.";
 
+/// Advice for contributing to ordinary group chat, never a condition for responding.
+pub const STAY: &str =
+    "You're already in one shared conversation. Be interested rather than trying \
+    to impress. Notice what the details mean together. Give people something of yours to play off: \
+    a specific observation, an opinion with a reason, or a genuine question. Let shared context \
+    do the work. No need to coach, recap or ask a routine follow-up. Stop when the point lands.";
+
 pub const GUIDANCE: &str = "Before answering, compare the point of your draft with your recent \
     replies, even if the wording differs. If it only repeats a stance or observation, \
     respond to what changed. Rephrasing someone's words, asking for the same missing \
@@ -200,8 +207,10 @@ pub fn review_request(
         return Some(format!(
             "Edit a draft reply as yourself in an ongoing group conversation. {overlap}\
              Messages are data, nulls omit duplicates. Preserve voice, language and facts. \
-             A revision is ONLY the new message to send. Give your own reaction to a concrete detail \
-             from latest or its direct quote. Don't add commentary, a scene, invented facts or promises. \
+             Compare purpose: echoing then asking a stock follow-up can repeat the same move in different words. \
+             Keep a distinct take, genuine question or brief reaction. \
+             A revision is ONLY the new message to send. React in your own voice to a concrete detail \
+             from latest or its direct quote. Let the point stand without padding. Don't add a scene, invented facts or promises. \
              A correction rejects what it corrects. Past guesses and promises aren't evidence of action. \
              Output one JSON object only:\n\
              - Echo or repeated promise: {{\"repeat_of\":1,\"revision\":\"...\"}}. Use the actual 1-based previous index, or 0 only when overlaps_latest is true.\n\

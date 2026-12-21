@@ -316,7 +316,9 @@ impl ChainPages {
 pub struct Pending {
     pub messages: Vec<Message>,
     earlier: Vec<Message>,
-    target: usize,
+    /// Direct request, otherwise the latest event. A conversational swipe
+    /// must never transfer a tool assignment to a different participant.
+    trigger: usize,
     /// Only unaddressed stay bursts wait for a gap in incoming traffic.
     quiet_until: Option<i64>,
     pub draft: Option<String>,
@@ -383,11 +385,11 @@ impl Pending {
     fn push_at(&mut self, m: Message, addressed: bool, now: i64) {
         self.lookup = None;
         if addressed {
-            self.target = self.messages.len();
+            self.trigger = self.messages.len();
             self.quiet_until = None;
         } else if self.messages.is_empty() || self.quiet_until.is_some() {
             // A direct question keeps its target even if other people add context.
-            self.target = self.messages.len();
+            self.trigger = self.messages.len();
             self.quiet_until = Some(now + 4_000);
         }
         self.messages.push(m);
@@ -397,8 +399,8 @@ impl Pending {
         self.quiet_until.is_some_and(|until| now < until)
     }
     pub fn refresh(&mut self, g: &Graph) -> bool {
-        let target = g.id(self.target()).filter(|id| g.live(*id));
-        if target.is_none() && self.target().group_id.is_some() {
+        let trigger = g.id(self.trigger()).filter(|id| g.live(*id));
+        if trigger.is_none() && self.trigger().group_id.is_some() {
             return false;
         }
         self.messages
@@ -409,10 +411,10 @@ impl Pending {
         if self.messages.is_empty() {
             return false;
         }
-        self.target = self
+        self.trigger = self
             .messages
             .iter()
-            .position(|m| g.id(m) == target)
+            .position(|m| g.id(m) == trigger)
             .unwrap_or(self.messages.len() - 1);
         self.earlier.clear();
         self.lookup = None;
@@ -425,11 +427,60 @@ impl Pending {
     /// the same batch as other DMs. Consume only the one just dispatched.
     pub fn finish_shortcut(&mut self, index: usize) -> bool {
         self.messages.remove(index);
-        self.target = self.messages.len().saturating_sub(1);
+        self.trigger = self.messages.len().saturating_sub(1);
         !self.messages.is_empty()
     }
+
+    pub fn trigger(&self) -> &Message {
+        &self.messages[self.trigger]
+    }
+
+    pub fn ambient(&self) -> bool {
+        self.quiet_until.is_some() && self.trigger().group_id.is_some()
+    }
+
+    // In ordinary stay traffic, a closing "@someone ..." is still context,
+    // but prefer swiping on the latest open post in this same burst. Neither
+    // an inline mention nor a quote establishes who is being addressed.
+    pub fn target_index(&self) -> usize {
+        if !self.ambient() {
+            return self.trigger;
+        }
+        self.messages
+            .iter()
+            .rposition(|m| m.opening_tag().is_none())
+            .unwrap_or(self.trigger)
+    }
+
     pub fn target(&self) -> &Message {
-        &self.messages[self.target]
+        &self.messages[self.target_index()]
+    }
+
+    /// An editor checking a punchline may need its setup. Only supply
+    /// authored text, never an inferred parent or a media observation.
+    pub fn review_setup(&self) -> Vec<String> {
+        let target = self.target();
+        if !self.ambient() || target.quote.is_some() || target.opening_tag().is_some() {
+            return Vec::new();
+        }
+        self.messages[..self.target_index()]
+            .iter()
+            .rev()
+            .take(2)
+            .rev()
+            .filter(|m| {
+                m.sender_uuid.as_deref().unwrap_or(&m.sender)
+                    == target.sender_uuid.as_deref().unwrap_or(&target.sender)
+                    && m.quote.is_none()
+                    && m.opening_tag().is_none()
+            })
+            .filter_map(|m| {
+                let mut post = m.clone();
+                post.restrict_to_original()?;
+                let text = crate::display_text(&post);
+                (!text.is_empty() && text.len() <= 600).then_some(text)
+            })
+            .collect()
     }
 
     /// A shared answer never enters assistant history. Keep a completed
@@ -581,23 +632,20 @@ impl Pending {
             };
             prompt.push_str(&format!("PickRef{} {label}\n", i + 1));
         }
-        let number = self.earlier.len() + self.target + 1;
-        if self.quiet_until.is_some() && self.target().group_id.is_some() {
-            let m = self.target();
-            let speaker = crate::sender_label(m);
+        let index = self.target_index();
+        let number = self.earlier.len() + index + 1;
+        let ambient = self.ambient();
+        if ambient {
             prompt.push_str(&format!(
-                "Respond to the discussion around PickRef{number}. This is group traffic. \
-                 If the speaker addresses someone else, leave the request to that person."
+                "This is group traffic. Default swipe: PickRef{number}. \
+                 Leave requests addressed to others for them to answer."
             ));
-            if !m.mentions.is_empty() && !m.mentions.iter().any(|t| t.uuid == bot_identity().0) {
-                let tags = m
-                    .mentions
-                    .iter()
-                    .map(|t| crate::person_name(Some(&t.name)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+            let m = self.trigger();
+            if let Some(tag) = m.opening_tag() {
                 prompt.push_str(&format!(
-                    " {speaker} tagged {tags}, not you. Leave requests to them for them to answer."
+                    " {} tagged {}, not you.",
+                    crate::sender_label(m),
+                    crate::person_name(Some(&tag.name))
                 ));
             }
         } else {
@@ -614,7 +662,7 @@ impl Pending {
                 json!(draft)
             ));
         }
-        let target = self.target();
+        let target = &self.messages[index];
         prompt.push('\n');
         prompt.push_str(&g.continuity(target, Some(&pages.1)));
         if target.has_visual_media()
@@ -648,10 +696,16 @@ impl Pending {
                     ));
                 }
             }
-            prompt.push_str("Respond to the speaker's actual point in your own voice. Earlier replies show what you said. A promise does not start work or prove it happened. Only report actions supported by the chat or tool results. A simple acknowledgement may need only a [react emoji].");
-            // In a warm transcript the menu above omits the message body.
-            // End on the actual speaker, not the last side branch.
-            if g.id(target).is_some_and(|id| pages.1.contains(&id)) {
+            if ambient {
+                prompt.push_str("Keep their experiences separate from yours. A promise isn't proof of action. Only report actions confirmed by messages or tools.");
+            } else {
+                prompt.push_str("Respond to the speaker's actual point in your own voice. Earlier replies show what you said. A promise does not start work or prove it happened. Only report actions supported by the chat or tool results. A simple acknowledgement may need only a [react emoji].");
+            }
+            // Re-anchor a direct request or a swipe displaced by a later
+            // aside. Otherwise don't single out the last line of a burst.
+            if (!ambient || index != self.trigger)
+                && g.id(target).is_some_and(|id| pages.1.contains(&id))
+            {
                 let text = crate::display_text(target);
                 if text.len() <= 600 {
                     prompt.push_str(&format!(
@@ -667,6 +721,10 @@ impl Pending {
                 && target.mentions.len() > 1
             {
                 prompt.push_str("\nIf asked to put a question to another member here, address that person with their @tag and ask directly in this message. Don't promise to ask or assume the answer.");
+            }
+            if ambient {
+                prompt.push('\n');
+                prompt.push_str(crate::novelty::STAY);
             }
         }
         prompt
@@ -1018,7 +1076,7 @@ mod tests {
         assert_eq!(turn.target().timestamp, 2);
         let archive = Archive::default();
         let focus = turn.prompt("g", &archive, &mut ChainPages::default());
-        assert!(focus.contains("discussion around PickRef2"));
+        assert!(focus.contains("Default swipe: PickRef2"));
         turn.push_at(message(3), true, 5000);
         turn.push_at(message(4), false, 5100);
         assert!(!turn.waiting_for_quiet(5100));
@@ -1026,6 +1084,86 @@ mod tests {
         let focus = turn.prompt("g", &archive, &mut ChainPages::default());
         assert!(focus.contains("Answer PickRef3"));
         assert!(!focus.contains("group traffic"));
+    }
+
+    #[test]
+    fn stay_keeps_the_open_post_in_focus_without_moving_an_assignment() {
+        let mut turn = Pending::default();
+        let mut archive = Archive::default();
+        let mut log = Vec::new();
+        let aside = Message {
+            text: "\u{fffc} did you bring my charger?".into(),
+            sender: "lee".into(),
+            sender_name: Some("Lee".into()),
+            mentions: vec![crate::signal::Mention {
+                uuid: "nico".into(),
+                name: "Nico".into(),
+            }],
+            ..node(3, 0)
+        };
+        let mut news = node(2, 0);
+        news.text = "I ran my first 5K again".into();
+        archive.insert("g", node(1, 0));
+        for m in [news, aside.clone()] {
+            archive.insert("g", m.clone());
+            archive.graph("g").append(&mut log, &m, false);
+            turn.push_at(m, false, 1000);
+        }
+        turn.include_recent("g", &archive);
+        let prompt = turn.prompt("g", &archive, &mut ChainPages::new(&log));
+        assert_eq!(turn.target().timestamp, 2);
+        assert_eq!(turn.trigger().timestamp, 3);
+        assert!(prompt.contains("Default swipe: PickRef2"));
+        assert!(prompt.contains("Lee tagged Nico, not you"));
+        assert!(prompt.contains("PickRef3 MsgRef3 by Lee"));
+        assert!(turn.waiting_for_quiet(4999));
+        assert_eq!(turn.candidates()[2].sender, "lee");
+
+        // A mention inside a sentence doesn't address it to that person.
+        // Keep the new speaker in focus, including across a draft revision.
+        turn.draft = Some("private first reaction".into());
+        let update = Message {
+            text: "I ran with \u{fffc}".into(),
+            timestamp: 4,
+            ..aside.clone()
+        };
+        turn.push_at(update, false, 4500);
+        assert_eq!(turn.target().timestamp, 4);
+        assert!(turn.waiting_for_quiet(8499));
+        assert!(turn
+            .prompt("g", &archive, &mut ChainPages::default())
+            .contains("private first reaction"));
+
+        // An entire exchange between others still gets a turn, and never
+        // defaults to an unrelated message from the archive.
+        let mut other = Pending::default();
+        other.push(aside, false);
+        other.include_recent("g", &archive);
+        assert_eq!(other.target().timestamp, 3);
+        assert!(other
+            .prompt("g", &archive, &mut ChainPages::default())
+            .contains("opening tag is @Nico"));
+    }
+
+    #[test]
+    fn stay_editor_gets_the_speakers_setup_but_not_an_observation_or_namesake() {
+        let mut turn = Pending::default();
+        let mut setup = node(1, 0).authored();
+        setup.text.push_str(" private media observation");
+        turn.push(setup, false);
+        turn.push(
+            Message {
+                sender: "another".into(),
+                ..node(2, 0).authored()
+            },
+            false,
+        );
+        turn.push(node(3, 0).authored(), false);
+        assert_eq!(turn.review_setup(), ["message-1!"]);
+        turn.push(node(4, 1), false);
+        assert!(turn.review_setup().is_empty());
+        turn.push(node(5, 0), true);
+        assert!(turn.review_setup().is_empty());
     }
 
     #[test]

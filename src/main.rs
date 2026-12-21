@@ -1300,8 +1300,8 @@ fn main() {
                 }
                 return hold;
             }
-            let msg = turn.target();
-            let user = sender_label(msg);
+            let msg = turn.trigger();
+            let user = sender_label(turn.target());
             let known = people.get(chat).map(Vec::as_slice).unwrap_or_default();
             let mut log = call::history(chat).1;
             if log.is_empty() {
@@ -1309,7 +1309,7 @@ fn main() {
             }
             if turn.dirty {
                 send_typing(&config, chat);
-                agent::set_requester(msg.sender_uuid.as_deref().unwrap_or(&msg.sender), user);
+                agent::set_requester(msg.sender_uuid.as_deref().unwrap_or(&msg.sender), sender_label(msg));
                 let graph = archive.graph(chat);
                 memory::compact(&mut log, &model, chat, graph);
                 if deadline<=retention::now() || signal::pending_withdrawal(&[chat]) {return true;}
@@ -1325,7 +1325,7 @@ fn main() {
                 let mut pages = ChainPages::new(&history);
                 let mut prompt = turn.prompt(chat, &archive, &mut pages);
                 if group {
-                    prompt = format!("{}\n{prompt}", tagging_hint(known));
+                    prompt = format!("{}\n{prompt}", tagging_hint(known, turn.ambient()));
                 }
                 if persona.is_none() {
                     prompt.push_str(&format!(
@@ -1923,11 +1923,17 @@ fn learn_people(known: &mut Vec<(String, String)>, msg: &signal::Message, bot_uu
 }
 
 /// Tells the model how to tag people and who can be tagged.
-fn tagging_hint(known: &[(String, String)]) -> String {
+fn tagging_hint(known: &[(String, String)], ambient: bool) -> String {
     if known.is_empty() {
         return "No taggable members yet.".into();
     }
     let names: Vec<&str> = known.iter().map(|(n, _)| n.as_str()).collect();
+    if ambient {
+        return format!(
+            "The swipe identifies the message. Use @ only to get someone's attention. Available names: {}.",
+            names.join(", ")
+        );
+    }
     format!(
         "A swipe identifies the message. You can address another participant directly here: \
          ask them in this message rather than promising to ask later. To ping someone put @ before \
@@ -2061,7 +2067,8 @@ fn retry_messages(
             }
         }
     }
-    for m in &turn.messages {
+    let focus = (turn.ambient() && turn.messages.len() > 1).then(|| turn.target_index());
+    for (i, m) in turn.messages.iter().enumerate() {
         let mut line = String::new();
         if let Some(parent) = m
             .quote
@@ -2077,6 +2084,9 @@ fn retry_messages(
             ));
         }
         if group {
+            if focus == Some(i) {
+                line.push_str("Your reply goes to this message:\n");
+            }
             line.push_str(&format!("{}: ", sender_label(m)));
         }
         line.push_str(&display_text(m));
@@ -2088,6 +2098,14 @@ fn retry_messages(
         rules.push_str(novelty::GROUP);
         rules.push('\n');
         rules.push_str(&conversation::perspective(turn.target()));
+        if turn.ambient() {
+            rules.push_str("Leave requests to other people for them to answer. ");
+            rules.push_str(novelty::STAY);
+            rules.push_str(&format!(
+                "\nYou're {}. Respond in your own words. Don't copy or continue another speaker's line.",
+                card.map_or(config.bot_name.as_str(), tavern::Card::display_name)
+            ));
+        }
     }
     if let Some(c) = card {
         c.build_messages(
@@ -2194,6 +2212,13 @@ fn review_reply(
                 "branch":graph.continuity(msg, None)
             })
         ));
+        let setup = turn.review_setup();
+        if !setup.is_empty() {
+            request.push_str(&format!(
+                "\nEarlier from this speaker (context only): {}",
+                serde_json::json!(setup)
+            ));
+        }
     }
     let raw = agent::complete_plain_when(
         model,

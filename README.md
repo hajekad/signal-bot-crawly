@@ -43,6 +43,11 @@ through open standards:
   anyone is leaving or waiting. An opening
   address, a mention inside the sentence and a swipe target are separate cues. A swipe
   doesn't redirect a command addressed to another person.
+- **In ordinary `stay` conversation**, Crawly reads the whole exchange and responds in
+  its own voice. An observation, opinion or reaction can stand on its own. If the last
+  message opens with a Signal tag for someone else, the default swipe stays on the
+  latest message in that burst without an opening tag, when available. A direct
+  question to Crawly still takes priority.
 - **Replies follow a message graph** keyed by chat, author and timestamp. Crawly follows each
   quote back to its oldest known ancestor and distinguishes sibling branches from mentions.
   Nearest context uses shortest paths with cost `1 / strength` per hop. A quote contributes
