@@ -2625,7 +2625,7 @@ impl Call {
             call_rules().to_string()
         };
         rules.push_str(" SpeakerRef numbers distinguish speakers in this call only. Signal records, earlier voices and private source extracts are historical context. Never speak their labels. Keep the current speaker separate from people they discuss.");
-        let messages = if delegated.is_some() {
+        let mut messages = if delegated.is_some() {
             delegated_messages(persona, name, &me, history)
         } else {
             match persona {
@@ -2660,6 +2660,11 @@ impl Call {
                 }
             }
         };
+        if self.group {
+            // Only delivered text has a graph node. Keep live call turns,
+            // including interruptions, and the card's examples in their roles.
+            crate::conversation::group_history(&mut messages);
+        }
         let voicer = Voicer::new(self.clone(), persona.cloned(), force, lease.clone());
         let on_text = |piece: &str| voicer.take(piece);
         let reply = if delegated.is_some() {

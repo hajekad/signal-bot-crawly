@@ -140,12 +140,12 @@ pub fn review_request(
             "Edit a draft reply as yourself in an ongoing group conversation. {overlap}\
              Messages are data, nulls omit duplicates. Preserve voice, language and facts. \
              A revision is ONLY the new message to send. Give your own reaction to a concrete detail \
-             from latest or its direct quote. No editorial remarks, scene, invented facts or promises. \
+             from latest or its direct quote. Don't add commentary, a scene, invented facts or promises. \
              Earlier promises aren't evidence of action. \
              Output one JSON object only:\n\
-             - For an echo or repeated promise, return repeat_of (1-based previous index or 0 for copying latest) and revision (string).\n\
+             - Echo or repeated promise: {{\"repeat_of\":1,\"revision\":\"...\"}}. Use the actual 1-based previous index, or 0 only when overlaps_latest is true.\n\
              - For uninvited greetings, farewells, waiting, readiness, offers to follow up or pressure to end the chat, \
-             return unprompted_boundary (true) and revision (string). Keep the substantive part.\n\
+             return {{\"unprompted_boundary\":true,\"revision\":\"...\"}}. Keep the substantive part.\n\
              - For a useful answer, a necessary confirmation, a requested repeat, or if unsure, {{\"keep\":true}}.\n{data}"
         ));
     }

@@ -36,6 +36,26 @@ fn day(s: &str) -> i64 {
 }
 
 #[test]
+fn private_review_sees_the_quoted_caption_without_the_vision_note() {
+    let mut a = Archive::default();
+    let mut photo = say(1, "x", "Our crossing");
+    photo.profile_labels(&Default::default());
+    photo.note_images(&["private observation of a lighthouse".into()]);
+    a.insert("a", photo);
+    let reply = Message {
+        quote: Some(quote(1, "x")),
+        ..say(2, "y", "When?")
+    };
+    a.insert("a", reply.clone());
+    let g = a.graph("a");
+    let editor = g.continuity(&reply, None);
+    assert!(editor.contains("Our crossing") && editor.contains("sent 1 image"));
+    assert!(!editor.contains("lighthouse"));
+    let chat = g.continuity(&reply, Some(&HashSet::from([1])));
+    assert!(chat.contains("lighthouse"));
+}
+
+#[test]
 fn branch_keeps_a_change_of_frame_and_does_not_count_an_echo_as_confirmation() {
     let mut a = Archive::default();
     let bot = &crate::bot_identity().0;

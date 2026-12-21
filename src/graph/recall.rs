@@ -377,7 +377,11 @@ impl Graph {
             } else {
                 "Other speaker's update"
             };
-            let line = self.excerpt(path[i], if i == 0 { 420 } else { 220 });
+            let mut m = self.message(path[i]);
+            if transcript.is_none() && m.has_visual_media() && m.restrict_to_event().is_none() {
+                continue;
+            }
+            let line = self.message_excerpt(&m, if i == 0 { 420 } else { 220 });
             out.push_str(&format!("{role}: {line}\n"));
         }
         if !overlap.is_empty() {
@@ -474,13 +478,16 @@ impl Graph {
     }
 
     pub(super) fn excerpt(&self, id: usize, chars: usize) -> String {
-        let m = self.message(id);
-        let text = crate::display_text(&m);
+        self.message_excerpt(&self.message(id), chars)
+    }
+
+    fn message_excerpt(&self, m: &Message, chars: usize) -> String {
+        let text = crate::display_text(m);
         let mut sample: String = text.chars().take(chars).collect();
         if sample.len() < text.len() {
             sample.push('…');
         }
-        format!("{} {}", self.header(&m), serde_json::json!(sample))
+        format!("{} {}", self.header(m), serde_json::json!(sample))
     }
 
     /// Query the evidence behind one or more expressed perspectives. Direct

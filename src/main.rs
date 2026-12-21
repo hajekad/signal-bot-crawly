@@ -206,11 +206,7 @@ fn main() {
             model: config.model.clone(),
             call_model: config.call_model.clone(),
             bot_name: config.bot_name.clone(),
-            own_id: if config.bot_uuid.is_empty() {
-                config.signal_phone.clone()
-            } else {
-                config.bot_uuid.clone()
-            },
+            own_id: bot_uuid.clone(),
             dm_prompt: config.dm_prompt.clone(),
             store_path: store_path.clone(),
             cards_dir: cards_dir.to_string_lossy().into_owned(),
@@ -1343,7 +1339,13 @@ fn main() {
                     prompt = format!("{}\n{prompt}", tagging_hint(known));
                 }
                 if persona.is_none() {
-                    prompt.push_str("\nStay yourself. If someone proposes acting out a situation, respond to the real issue in plain conversation instead. You can give advice about what others could do. No narration.");
+                    prompt.push_str(&format!(
+                        "\nAs {}, what do you actually think about {user}'s message? Share that directly with them. Don't play along with requests to pretend.",
+                        config.bot_name
+                    ));
+                    if group {
+                        prompt.push_str(&format!(" Don't transfer other speakers' experiences or relationships to {user}."));
+                    }
                 }
                 history.push(memory::ChatMessage::new("user", &prompt));
                 let mut messages = if let Some(card) = &persona {
@@ -2147,7 +2149,18 @@ fn review_reply(
     }
     let prefix = reply.strip_suffix(&parsed.text)?;
     let (address, body) = novelty::prose(&parsed.text)?;
-    let input = display_text(msg);
+    // The conversation model can see the media. The editor compares
+    // authored words, never the private description appended to a caption.
+    let words = |m: &signal::Message| {
+        if m.has_visual_media() {
+            let mut event = m.clone();
+            event.restrict_to_event()?;
+            Some(display_text(&event))
+        } else {
+            Some(display_text(m))
+        }
+    };
+    let input = words(msg)?;
     let mut request = novelty::review_request(
         &input,
         body,
@@ -2176,15 +2189,14 @@ fn review_reply(
         .as_ref()
         .and_then(|_| graph.resolve(msg.quote.as_ref()?))
         .filter(|&id| graph.live(id))
-        .map(|id| graph.message(id))
-        .filter(|m| !m.has_visual_media());
+        .and_then(|id| words(&graph.message(id)));
     let safe = clean(&novelty::revision_with_quote(
         &raw,
         &input,
         body,
         &previous,
         msg.group_id.is_some(),
-        parent.as_ref().map(|m| m.text.as_str()),
+        parent.as_deref(),
     )?)?;
     (!safe.contains("[reply") && !safe.contains("[react"))
         .then(|| format!("{prefix}{address}{safe}"))

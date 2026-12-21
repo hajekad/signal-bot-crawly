@@ -137,7 +137,12 @@ pub fn outgoing(raw: &str) -> Option<String> {
         return None;
     }
     if !(text.contains("\"ms\"") && (text.contains("\"from\"") || text.contains("\"reply_to\""))) {
-        return Some(text.to_owned());
+        // A compact speaker label can be copied without its MsgRef. Check
+        // only the outgoing body: a legacy envelope can have such a label
+        // in a quoted header that we discard below.
+        static SPEAKER: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"\(p\d+\)|\byou \(p0, ").unwrap());
+        return (!SPEAKER.is_match(text)).then(|| text.to_owned());
     }
     let start = text.find('{')?;
     let end = text.rfind('}')?;
@@ -824,11 +829,14 @@ mod tests {
             "<reasoning>private</reasoning> answer",
             "a reply at M1331",
             "the last one was MsgRef2.",
+            "I agree with Alex (p12).",
+            "you (p0, Robin) said that",
             "M2 supersedes M1",
         ] {
             assert!(outgoing(leak).is_none());
         }
         assert!(outgoing("Apple M2 and BMW M3").is_some());
+        assert!(outgoing("That bug is P1, the other is P2.").is_some());
         assert!(outgoing("M3 is an upgrade from M2.").is_some());
         assert_eq!(
             outgoing(r#"{"text":"requested JSON"}"#).as_deref(),
