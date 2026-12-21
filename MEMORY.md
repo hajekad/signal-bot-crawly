@@ -148,6 +148,64 @@ Calls use a tool-free selection pass, require exact ordered speech excerpts,
 then recheck access before a separate writer sees the selection. This checks
 source and scope, not the model's judgment of intent or fidelity of a paraphrase.
 
+## Building a writing voice
+
+`mimic` has two different jobs: measure how someone writes and illustrate
+how they might respond in a new situation. An exact reply gives useful
+context, but the other speaker's question is not an example of the target's
+writing. These are the source-level comparisons behind the implementation:
+
+| Project | Mechanism inspected | Crawly adaptation |
+|---|---|---|
+| WeClone | [Contact/month strata](https://github.com/xming521/WeClone/blob/ccd32377db5142d039406e79ef4c871569d8574b/weclone/data/agent/distill_style/sampling.py#L12-L58), [length-conditioned style features](https://github.com/xming521/WeClone/blob/ccd32377db5142d039406e79ef4c871569d8574b/weclone/data/agent/distill_style/stats.py#L54-L157) | Sample within one visible chat across the speaker's timeline and actual reply partners. Measure the selected sample in Rust. No training corpus. |
+| Graphiti | [Removal of episode support](https://github.com/getzep/graphiti/blob/4c32cfe993c1d9ef8f07ffa283b00cb65cec7985/graphiti_core/graphiti.py#L2353-L2392) | A generated card is one inseparable derivative. Invalidate the whole card when any required source is lost, including when a quote no longer restores a forgotten original. |
+| ST-CardGen | [Field schema](https://github.com/ewizza/ST-CardGen/blob/9c65ec18d9f2e53fc463cdd5d4c3095295b706f7/server/src/domain/character/schema.ts#L3-L24), [validation and retry](https://github.com/ewizza/ST-CardGen/blob/9c65ec18d9f2e53fc463cdd5d4c3095295b706f7/server/src/routes/character.ts#L275-L318) | Ask for a small voice sketch; validate fields, allow one fresh format retry and keep the deployment's chosen model connection. |
+| SillyTavern Character Generator | [Short exchanges illustrating a consistent voice](https://github.com/cha1latte/sillytavern-character-generator/blob/864935665c362245c9ce7a57d8c239dee80c7b70/character_card_creator_small.md#L146-L170) | Ask for several examples on new topics, check against the speaker and the quoted peer, discard placeholders and duplicate outputs. |
+| SillyTavern and RisuAI | [Card and character book assembly](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/src/endpoints/characters.js#L603-L699), [PNG chunks](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/src/character-card-parser.js#L15-L74), [example roles](https://github.com/kwaroran/RisuAI/blob/95b12369d10604849a8b9b0fb3c6f401dd146afb/src/ts/process/exampleMessages.ts#L20-L56) | Rust writes the `<START>` blocks, `{{user}}` and `{{char}}` roles, keyed lore, V3 JSON and `ccv3`/`chara` PNG chunks. |
+
+`src/graph/writing.rs` applies the current chat, expiration, quote visibility
+and verified text boundaries before selecting examples. It builds a temporary
+outline over that speaker's eligible messages using the memory engine's term
+coverage and local semantic similarity. Corrections, corroborating originals
+and replies to different people receive early places; the rest rotate across
+the history. No inferred trait, global coordinate or other chat's statistics
+enter the request. The quoted text comes from the reopened original.
+
+The 30,000-byte evidence budget is applied before counting or creating the
+dependency list. The local measurements describe the selected messages,
+not frequencies over every post. The model sees chronological, separate
+rows and is asked to demonstrate the voice on unrelated topics. Repeated
+topic keys are evidence of discussion, not proof of a claim. Accuracy and
+voice resemblance still depend on the chosen model.
+
+The normal path uses a single tool-free completion. If a valid sketch has
+fewer than two usable exchanges, one short follow-up gets the checked
+description and personality plus aggregate measurements, without the sample
+rows. It can supply only examples. An unparseable sketch instead spends that
+one retry on fresh JSON. Recheck the deadline and pending withdrawals before
+each provider attempt and before saving. Save the list entry and its source
+stamp together. A restoring quote also limits the card's lifetime, even
+when the quote's own words were never sampled.
+
+The synthetic `graph::writing` coverage test has 320 messages in 16 successive
+windows. Under the byte budget, 69 selected examples represented all 16
+windows and included an older correction. Taking the latest 69 represented
+four. This measures coverage, not imitation quality. `cargo test --locked
+--test shared_groups mimic` exercises actual command handling, projected
+captions, the 14-to-15 transition and loss of the restoring quote. Three
+DM requests in the same receive batch observe 13, 14 and 15 originals in
+order; the third request swipes on a forgotten original.
+
+In a separate loopback Signal → model → JSON/PNG export replay, the same
+24 synthetic lowercase messages about bikes, pottery and a train included
+five explicit replies. Dolphin 3 on CPU (llama.cpp b13526, seed 73, greedy,
+900-token output cap) produced a single `...` example with `d41e201`
+(726 input / 372 output tokens). The new builder used 873 / 381 tokens in
+one call and exported four lowercase replies, none identical to a source.
+It dropped both proposed lore entries: neither key appeared twice, and one
+entry invented a workshop. This is one controlled example, not a model
+quality score or a runtime test of the other projects.
+
 ## Spatial alignment without information links
 
 `src/graph/space.rs` maintains a volatile 3D state for the live archive whether

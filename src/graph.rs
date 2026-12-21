@@ -23,6 +23,7 @@ mod recall;
 #[cfg(test)]
 mod scenarios;
 pub mod space;
+mod writing;
 
 #[derive(Default)]
 pub struct Archive {
@@ -1352,51 +1353,6 @@ impl Graph {
         nearby
     }
 
-    /// What `who` said in this chat that is still visible and unexpired, oldest first, each
-    /// with its explicit quote, never a guess based on adjacency. Take the
-    /// newest distinct samples so one looping exchange cannot fill the card.
-    pub fn spoken_by(
-        &self,
-        who: &[&str],
-        now: i64,
-        limit: usize,
-    ) -> Vec<(Option<Message>, Message)> {
-        let live = |id: &usize, m: &Message| {
-            self.visible(*id)
-                && !self.session_deliveries.contains(id)
-                && retention::deadline(m) > now
-        };
-        let mut said = Vec::new();
-        let mut seen = crate::novelty::Evidence::default();
-        for (&id, m) in self.nodes.iter().rev() {
-            if said.len() >= limit {
-                break;
-            }
-            if !live(&id, m) {
-                continue;
-            }
-            if who.contains(&identity(m))
-                && self.phrases.get(&id).is_none_or(|keys| seen.adds(keys))
-            {
-                let answered = self
-                    .parent(id)
-                    .filter(|p| *p != id && self.nodes.get(p).is_some_and(|pm| live(p, pm)));
-                said.push((answered, id));
-            }
-        }
-        let written = |id| {
-            let mut message = self.message(id);
-            if message.has_visual_media() {
-                message.restrict_to_original()?;
-            }
-            (!message.text.trim().is_empty()).then_some(message)
-        };
-        said.into_iter()
-            .rev()
-            .filter_map(|(answered, id)| Some((answered.and_then(written), written(id)?)))
-            .collect()
-    }
-
     /// Reindex for the shared space, never exposing Signal IDs. Dormant
     /// records are counted separately and cannot contribute forces.
     pub fn shape(&self, now: i64) -> (usize, usize) {
@@ -1693,7 +1649,8 @@ mod tests {
                     }
                     .into(),
                     ..Default::default()
-                },
+                }
+                .authored(),
             );
         }
         let g = a.graph("room");
@@ -1708,18 +1665,21 @@ mod tests {
     #[test]
     fn spoken_by_pairs_each_message_with_what_it_answered() {
         let mut archive = Archive::default();
-        let say = |timestamp: i64, who: &str, text: &str, quote: Option<i64>| Message {
-            group_id: Some("g".into()),
-            timestamp,
-            text: text.into(),
-            sender: who.into(),
-            sender_uuid: Some(who.into()),
-            quote: quote.map(|id| Quote {
-                id,
-                author: "anna".into(),
-                text: String::new(),
-            }),
-            ..Default::default()
+        let say = |timestamp: i64, who: &str, text: &str, quote: Option<i64>| {
+            Message {
+                group_id: Some("g".into()),
+                timestamp,
+                text: text.into(),
+                sender: who.into(),
+                sender_uuid: Some(who.into()),
+                quote: quote.map(|id| Quote {
+                    id,
+                    author: "anna".into(),
+                    text: String::new(),
+                }),
+                ..Default::default()
+            }
+            .authored()
         };
         archive.insert("g", say(1, "anna", "dinner?", None));
         archive.insert("g", say(2, "petr", "pizza", None));

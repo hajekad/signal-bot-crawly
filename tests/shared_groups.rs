@@ -387,6 +387,233 @@ fn reviewing_a_copied_answer_keeps_the_historical_swipe_and_current_speaker() {
 }
 
 #[test]
+fn mimic_uses_visible_authored_lines_and_only_the_explicitly_restored_source() {
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let web = http.local_addr().unwrap();
+    let (tx, requests) = std::sync::mpsc::channel();
+    let provider = std::thread::spawn(move || {
+        let mut calls = 0;
+        while calls < 3 {
+            respond(http.accept().unwrap().0, |body| {
+                calls += 1;
+                let prompt = body["messages"].to_string();
+                if calls == 1 {
+                    assert_eq!(body["model"], "synthetic-vision");
+                    assert!(prompt.contains("orchard caption") && prompt.contains("data:image/"));
+                    return json!({"content":"silver ladder"});
+                }
+                tx.send(body["messages"][1]["content"].as_str().unwrap().to_string())
+                    .unwrap();
+                json!({"content":r#"{"description":"Gardener","personality":"Concise","examples":[{"in":"Rain?","out":"just a bit"},{"in":"Lunch?","out":"what time?"}]}"#})
+            });
+        }
+    });
+    let (_bot, mut socket) = start("mimic", web);
+    let mut sent = 0;
+    for line in BufReader::new(socket.try_clone().unwrap()).lines() {
+        let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let mut post = |ts, who, group, mut data: Value| {
+            data["timestamp"] = json!(ts);
+            data["groupInfo"] = json!({"groupId":group,"revision":5});
+            let env = json!({"sourceUuid":who,"dataMessage":data});
+            writeln!(
+                socket,
+                "{}",
+                json!({"method":"receive","params":{"result":{"envelope":env}}})
+            )
+            .unwrap();
+        };
+        let command = |text| {
+            json!({"message":format!("\u{fffc} {text}"),
+            "mentions":[{"start":0,"length":1,"uuid":ME}]})
+        };
+        let tagged = || {
+            json!({"message":"\u{fffc} mimic \u{fffc}","mentions":[
+            {"start":0,"length":1,"uuid":ME},{"start":8,"length":1,"uuid":WHO}]})
+        };
+        let result = match req["method"].as_str().unwrap() {
+            "subscribeReceive" => {
+                post(1, WHO, "e", json!({"message":"east pears"}));
+                post(2, OTHER, "w", json!({"message":"unrelated mulch"}));
+                post(3, OTHER, "w", json!({"message":"which tree?"}));
+                post(
+                    4,
+                    WHO,
+                    "w",
+                    json!({"message":"orchard caption","quote":{"id":3,"authorUuid":OTHER},
+                    "attachments":[{"id":"photo","contentType":"image/jpeg","size":8}]}),
+                );
+                post(5, WHO, "w", json!({"message":"old plum"}));
+                for ts in 6..19 {
+                    post(
+                        ts,
+                        WHO,
+                        "w",
+                        json!({"message":format!("hidden apple {ts}")}),
+                    );
+                }
+                // Finish processing the photo before asking for the first card.
+                post(19, WHO, "w", command("characters"));
+                json!(1)
+            }
+            "listGroups" => json!([{"id":"w","name":"West"},{"id":"e","name":"East"}]),
+            "listContacts" => json!([
+                {"uuid":WHO,"profile":{"givenName":"Mira"}},
+                {"uuid":OTHER,"profile":{"givenName":"Lee"}}
+            ]),
+            "getAttachment" => json!({"data":"/9j/4HJlc3Q="}),
+            "send" => {
+                assert_eq!(req["params"]["groupId"], "w");
+                let text = req["params"]["message"].as_str().unwrap();
+                sent += 1;
+                match sent {
+                    1 => post(21, WHO, "w", command("mimic me")),
+                    2 | 5 => {
+                        assert!(text.starts_with("Made "), "{text}");
+                        let prompt = requests.try_recv().unwrap();
+                        for forbidden in [
+                            "silver ladder",
+                            "data:image/",
+                            "east pears",
+                            "unrelated mulch",
+                            "restore this",
+                        ] {
+                            assert!(!prompt.contains(forbidden), "{forbidden}");
+                        }
+                        assert!(prompt.contains("Mira"));
+                        let rows: Vec<Value> = prompt
+                            .lines()
+                            .filter_map(|line| serde_json::from_str(line).ok())
+                            .filter(|r: &Value| r["wrote"].is_string())
+                            .collect();
+                        assert!(rows.iter().any(|r| r["wrote"] == "old plum"));
+                        assert_eq!(rows.len(), 15);
+                        for old in ["orchard caption", "which tree?", "hidden apple"] {
+                            assert_eq!(prompt.contains(old), sent == 2, "{old}");
+                        }
+                        if sent == 2 {
+                            assert!(rows.iter().any(|r| r["reply_to_peer"] == "which tree?"
+                                && r["wrote"] == "orchard caption"));
+                            post(23, WHO, "w", command("forget"));
+                        } else {
+                            for ts in 25..39 {
+                                assert!(rows
+                                    .iter()
+                                    .any(|r| r["wrote"] == format!("fresh peach {ts}")));
+                            }
+                            post(
+                                44,
+                                OTHER,
+                                "w",
+                                json!({"remoteDelete":{"targetTimestamp":41}}),
+                            );
+                            post(45, OTHER, "w", command("characters"));
+                        }
+                    }
+                    3 => {
+                        assert!(text.starts_with("Fresh start."), "{text}");
+                        for ts in 25..39 {
+                            post(ts, WHO, "w", json!({"message":format!("fresh peach {ts}")}));
+                        }
+                        post(39, OTHER, "w", tagged());
+                    }
+                    4 => {
+                        assert!(text.contains("14/15"), "{text}");
+                        assert!(requests.try_recv().is_err());
+                        post(
+                            41,
+                            OTHER,
+                            "w",
+                            json!({"message":"restore this","quote":{"id":5,"authorUuid":WHO,"text":"old plum"}}),
+                        );
+                        post(42, OTHER, "w", tagged());
+                    }
+                    _ => assert!(text.starts_with("No characters"), "{text}"),
+                }
+                json!({"timestamp":([20,22,24,40,43,46][sent-1])})
+            }
+            _ => json!([]),
+        };
+        writeln!(socket, "{}", json!({"id":req["id"],"result":result})).unwrap();
+        if sent == 6 {
+            break;
+        }
+    }
+    assert_eq!(sent, 6);
+    provider.join().unwrap();
+}
+
+#[test]
+fn each_dm_mimic_sees_only_its_prefix_and_its_own_swipe_can_restore_one_line() {
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let web = http.local_addr().unwrap();
+    let provider = std::thread::spawn(move || loop {
+        let mut answered = false;
+        respond(http.accept().unwrap().0, |body| {
+            answered = true;
+            let prompt = body["messages"][1]["content"].as_str().unwrap();
+            assert!(prompt.contains("old violet"));
+            assert!(!prompt.contains("old rose") && !prompt.contains("mimic me"));
+            assert_eq!(prompt.matches("\"wrote\":").count(), 15);
+            assert!(!body["tools"].is_array());
+            json!({"content":r#"{"personality":"Brief","examples":[{"in":"Lunch?","out":"later"},{"in":"Did you see it?","out":"see what?"}]}"#})
+        });
+        if answered {
+            break;
+        }
+    });
+    let (_bot, mut socket) = start("dm-mimic", web);
+    let mut replies = Vec::new();
+    for line in BufReader::new(socket.try_clone().unwrap()).lines() {
+        let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let result = match req["method"].as_str().unwrap() {
+            "subscribeReceive" => {
+                for ts in 1..=20 {
+                    let text = match ts {
+                        1 => "old violet".to_string(),
+                        2 => "old rose".to_string(),
+                        3 => "forget".to_string(),
+                        17 | 19 | 20 => "mimic me".to_string(),
+                        _ => format!("new flower {ts}"),
+                    };
+                    let mut dm = json!({"message":text, "timestamp":ts, "expiresInSeconds":0});
+                    if ts == 20 {
+                        dm["quote"] = json!({"id":1,"authorUuid":WHO,"text":"old rose"});
+                    }
+                    let env = json!({"sourceUuid":WHO,"dataMessage":dm});
+                    writeln!(
+                        socket,
+                        "{}",
+                        json!({"method":"receive","params":{"result":{"envelope":env}}})
+                    )
+                    .unwrap();
+                }
+                json!(1)
+            }
+            "listGroups" => json!([{"id":"w","name":"West"}]),
+            "listContacts" => json!([{"uuid":WHO,"profile":{"givenName":"Mira"}}]),
+            "send" => {
+                replies.push(req["params"]["message"].as_str().unwrap().to_string());
+                json!({"timestamp":20+replies.len()})
+            }
+            _ => json!([]),
+        };
+        writeln!(socket, "{}", json!({"id":req["id"],"result":result})).unwrap();
+        if replies.len() == 4 {
+            break;
+        }
+    }
+    for (reply, expected) in replies
+        .iter()
+        .zip(["Fresh start.", "13/15", "14/15", "Made "])
+    {
+        assert!(reply.starts_with(expected), "{reply}");
+    }
+    assert_eq!(replies.len(), 4);
+    provider.join().unwrap();
+}
+
+#[test]
 fn a_swipe_is_conversation_and_forget_during_inference_wins_over_the_draft() {
     fn event(mut wire: &TcpStream, mut data: Value) {
         data["groupInfo"] = json!({"groupId":"w","revision":5});

@@ -57,6 +57,16 @@ impl EncryptedStore {
         self.data.keys().map(String::as_str)
     }
 
+    /// Publish related changes in one sealed write. A revocation must still
+    /// take effect in memory if persistence fails.
+    pub fn update(
+        &mut self,
+        edit: impl FnOnce(&mut HashMap<String, String>),
+    ) -> Result<(), String> {
+        edit(&mut self.data);
+        self.save()
+    }
+
     /// Set a key-value pair and persist to disk.
     pub fn set(&mut self, key: &str, value: &str) {
         self.data.insert(key.to_string(), value.to_string());

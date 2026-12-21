@@ -257,7 +257,7 @@ pub fn choose(
     {
         return find(v).unwrap_or(default_voice());
     }
-    let picked = pick_for(card, model).unwrap_or(default_voice());
+    let picked = pick_for(card, model, job).unwrap_or(default_voice());
     if !job.valid() {
         return default_voice();
     }
@@ -269,7 +269,11 @@ pub fn choose(
 }
 
 /// The voice that fits a character: gender, age, accent and temperament, judged by `model`.
-fn pick_for(card: &crate::tavern::Card, model: &str) -> Option<&'static Voice> {
+fn pick_for(
+    card: &crate::tavern::Card,
+    model: &str,
+    job: &crate::agent::Job,
+) -> Option<&'static Voice> {
     let about: String = format!(
         "Name: {}\nDescription: {}\nPersonality: {}\nScenario: {}",
         card.name, card.description, card.personality, card.scenario
@@ -284,13 +288,14 @@ fn pick_for(card: &crate::tavern::Card, model: &str) -> Option<&'static Voice> {
          Voices:\n{}",
         catalog()
     );
-    let out = crate::agent::complete_plain(
+    let out = crate::agent::complete_plain_when(
         model,
         &[
             crate::memory::ChatMessage::new("system", &system),
             crate::memory::ChatMessage::new("user", &about),
         ],
         Some(0.2),
+        || job.valid(),
     )
     .map_err(|e| eprintln!("Picking the persona's voice failed: {}", e))
     .ok()?;

@@ -315,15 +315,24 @@ Built for small groups of friends who don't want their chats anywhere they didn'
   replay::synthetic_group -- --ignored --nocapture` (Ollama, `dolphin3:latest`).
 - **Personas from chat** (`MIMIC=everyone` by default): anyone can use `mimic me` or
   `mimic @someone` with a Signal mention. Only this chat's visible messages are used,
-  with a minimum of 15 distinct text samples and up to 300 from the person.
-  Repeated passages count once for sampling, with only explicit quotes treated
-  as replies. The card builder looks for habits across independent situations.
+  with a minimum of **15 distinct messages** and up to 300 from that person.
+  At `14/15`, one more distinct message is needed. Text and authored captions
+  count; quotes from others, bare tags, reactions and media descriptions don't.
+  `forget` hides the old messages. An explicit Signal reply can bring back
+  that branch's surviving ancestors, never the rest of the chat. You can
+  swipe on the original and send `mimic me` as the reply. The command itself
+  doesn't count as a writing sample.
+  Crawly samples across the visible history, including recent corrections
+  and different reply partners. It measures writing habits locally and asks
+  the chat's model for original example exchanges and optional topical lore.
+  [How the card builder selects and checks evidence](MEMORY.md#building-a-writing-voice).
   With `self`, people can only make a persona of themselves; with `admins`, explicitly
   listed owners can also make one of anyone in the chat. Every mode uses this chat alone.
   A generated card depends on its samples and their quoted parents. It is retired if
   support changes, expires, is deleted or becomes hidden by `forget`. On restart the
   sources must still be available. Older generated cards without provenance are removed
-  from selection but kept sealed. A previously exported file can't be recalled.
+  from selection but kept sealed. If cards share a name, select by number.
+  A previously exported file can't be recalled.
 - **No identifiers to models.** Phone numbers and UUIDs are replaced by display names, and any
   phone number left in a prompt is redacted. Logs never contain message content, prompts,
   numbers or group names.

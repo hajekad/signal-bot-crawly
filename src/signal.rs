@@ -231,6 +231,19 @@ pub enum Thread {
 }
 
 impl Message {
+    /// Fixture for an inbound text with a verified caption boundary.
+    #[cfg(test)]
+    pub fn authored(mut self) -> Self {
+        self.original = Some(Original {
+            bytes: self.text.len(),
+            images: 0,
+            videos: 0,
+            named: self.sender_name.is_some(),
+            named_tags: vec![true; self.mentions.len()],
+        });
+        self
+    }
+
     /// signal-cli's sourceName may be a private address-book entry, and
     /// Mention.name is a legacy identifier. Use only ACI-bound profile data.
     pub fn profile_labels(&mut self, names: &std::collections::HashMap<String, String>) {

@@ -745,7 +745,13 @@ fn key_matches(e: &Entry, key: &str, text: &str) -> bool {
     if !e.whole_words {
         return text.contains(&key);
     }
-    text.match_indices(&key).any(|(i, _)| {
+    contains_whole_key(&text, &key)
+}
+
+/// For generated lore, check the literal trigger against the originals
+/// with the same word boundaries used later during card activation.
+pub fn contains_whole_key(text: &str, key: &str) -> bool {
+    text.match_indices(key).any(|(i, _)| {
         let before = text[..i].chars().next_back();
         let after = text[i + key.len()..].chars().next();
         !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
