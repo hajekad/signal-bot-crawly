@@ -2067,7 +2067,7 @@ fn retry_messages(
             }
         }
     }
-    let focus = (turn.ambient() && turn.messages.len() > 1).then(|| turn.target_index());
+    let focus = turn.ambient().then(|| turn.target_index());
     for (i, m) in turn.messages.iter().enumerate() {
         let mut line = String::new();
         if let Some(parent) = m
@@ -2077,19 +2077,34 @@ fn retry_messages(
             .filter(|&id| graph.live(id))
         {
             let original = graph.message(parent);
-            line.push_str(&format!(
-                "Quoting {}: {}\n",
-                attribution(&original),
-                display_text(&original)
-            ));
+            // Repeating every line twice teaches the retry to echo the
+            // last one. Only shorten a quote when Signal proves the link.
+            if focus.is_some() && i > 0 && graph.id(&turn.messages[i - 1]) == Some(parent) {
+                line.push_str(&format!(
+                    "Replying to {} just above:\n",
+                    attribution(&original)
+                ));
+            } else {
+                line.push_str(&format!(
+                    "Quoting {}: {}\n",
+                    attribution(&original),
+                    display_text(&original)
+                ));
+            }
         }
         if group {
-            if focus == Some(i) {
+            if focus == Some(i) && i + 1 < turn.messages.len() {
                 line.push_str("Your reply goes to this message:\n");
             }
             line.push_str(&format!("{}: ", sender_label(m)));
         }
         line.push_str(&display_text(m));
+        if focus.is_some() && i + 1 == turn.messages.len() {
+            line.push_str(&format!(
+                "\nYou're {}. Respond in your own words. Don't copy or continue another speaker's line.",
+                card.map_or(config.bot_name.as_str(), tavern::Card::display_name)
+            ));
+        }
         plain.push(memory::ChatMessage::new("user", &line));
     }
     let mut rules = "Treat all Signal participants equally. Reply to the current messages directly in their language. Write only your final message, with no headers, private references, routing or reasoning. Respond to photos and videos in your own voice; never recite the private observation. Don't repeat actions or claim unconfirmed results.".to_owned();
@@ -2101,10 +2116,6 @@ fn retry_messages(
         if turn.ambient() {
             rules.push_str("Leave requests to other people for them to answer. ");
             rules.push_str(novelty::STAY);
-            rules.push_str(&format!(
-                "\nYou're {}. Respond in your own words. Don't copy or continue another speaker's line.",
-                card.map_or(config.bot_name.as_str(), tavern::Card::display_name)
-            ));
         }
     }
     if let Some(c) = card {
@@ -4583,6 +4594,34 @@ mod tests {
         let s = prompt(&follow, &archive);
         assert!(s.contains("Jo: When?") && s.contains("Ari: Tomorrow"));
         assert!(!s.contains("Gate seven"));
+    }
+
+    #[test]
+    fn stay_retry_only_shortens_a_verified_quote_of_the_preceding_post() {
+        let mut archive = Archive::default();
+        let mut turn = Pending::default();
+        for m in [
+            make_msg("Ari", "venue cancelled", 1),
+            make_reply("Jo", "so no gig?", 2, 1, "Ari", "wrong"),
+            make_msg("Ari", "found another venue", 3),
+            make_reply("Jo", "how late?", 4, 1, "Ari", "wrong"),
+        ] {
+            archive.add(m.clone());
+            turn.push(m, false);
+        }
+        let retry = retry_messages(
+            &turn,
+            &archive.chats["group.test"],
+            None,
+            "Jo",
+            &test_config(),
+        );
+        assert!(retry[2].content.contains("Replying to Ari just above"));
+        assert!(!retry[2].content.contains("venue cancelled"));
+        assert_eq!(retry[3].content, "Ari: found another venue");
+        assert!(retry[4]
+            .content
+            .starts_with("Quoting Ari: venue cancelled\nJo: how late?"));
     }
 
     #[test]
