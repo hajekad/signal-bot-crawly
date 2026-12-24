@@ -1,6 +1,6 @@
 //! Synthetic Signal records; no daemon, provider or persistent archive.
 use super::*;
-use crate::signal::{Mention, Quote};
+use crate::channel::{Mention, Quote};
 
 // Test account: matches crate::bot_identity() without a daemon.
 const BOT: &str = "";
@@ -23,7 +23,7 @@ fn group(revision: u32, m: Message) -> Message {
     Message {
         group_id: Some("room".into()),
         group_revision: Some(revision),
-        original: Some(signal::Original {
+        original: Some(crate::channel::Original {
             bytes: m.text.len(),
             named: true,
             images: 0,
@@ -181,7 +181,7 @@ fn rejoining_and_forgetting_each_cut_off_prior_history() {
 fn reply(timestamp: i64, text: &str) -> Message {
     Message {
         quote: Some(quote(10, BOT)),
-        original: Some(signal::Original {
+        original: Some(crate::channel::Original {
             bytes: text.len(),
             named: true,
             images: 0,

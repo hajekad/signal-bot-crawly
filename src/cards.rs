@@ -8,9 +8,9 @@
 use crate::store::{read_sealed, write_sealed, EncryptedStore};
 use crate::tavern::{self, Card};
 use crate::{
+    channel::Message,
     graph::{Archive, Graph},
     retention,
-    signal::Message,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -217,7 +217,9 @@ impl CardStore {
         ids.sort_unstable();
         ids.dedup();
         let support = Support::read(graph, ids).ok_or("Source no longer available.")?;
-        if retention::now() >= graph.deadline() || crate::signal::pending_withdrawal(&[chat]) {
+        if retention::now() >= graph.deadline()
+            || crate::channel::active().pending_withdrawal(&[chat])
+        {
             return Err("The conversation changed while I was making the card.".into());
         }
         self.store(chat, bytes, Some(support))
@@ -757,7 +759,7 @@ mod tests {
             timestamp: 2,
             sender: "writer".into(),
             text: "reply".into(),
-            quote: Some(crate::signal::Quote {
+            quote: Some(crate::channel::Quote {
                 id: 1,
                 author: "parent".into(),
                 text: String::new(),
@@ -795,7 +797,7 @@ mod tests {
         let dir = temp_dir("identical");
         let mut cards = CardStore::open(&dir, "s");
         let mut archive = Archive::default();
-        let quote = crate::signal::Quote {
+        let quote = crate::channel::Quote {
             id: 1,
             author: "other".into(),
             text: String::new(),
@@ -840,7 +842,7 @@ mod tests {
         let mut cards = CardStore::open(&dir, "s");
         let mut archive = Archive::default();
         let now = retention::now();
-        let quote = |ts| crate::signal::Quote {
+        let quote = |ts| crate::channel::Quote {
             id: ts,
             author: "writer".into(),
             text: String::new(),
@@ -909,7 +911,7 @@ mod tests {
                 sender: "writer".into(),
                 text: "reply".into(),
                 ttl: Some(120),
-                quote: Some(crate::signal::Quote {
+                quote: Some(crate::channel::Quote {
                     id: now,
                     author: "parent".into(),
                     text: String::new(),
@@ -995,8 +997,8 @@ mod tests {
 
     #[test]
     fn generated_card_requires_unchanged_sources_including_quoted_context() {
+        use crate::channel::Quote;
         use crate::retention::{Change, Vault};
-        use crate::signal::Quote;
         let dir = temp_dir("supported");
         let open = || Archive::open(Vault::new(&Path::new(&dir).join("state"), "secret", "test"));
         let mut a = open();

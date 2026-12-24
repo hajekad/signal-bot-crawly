@@ -8,127 +8,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-/// A Signal group the account belongs to.
-#[derive(Debug, Clone)]
-pub struct Group {
-    pub name: String,
-    pub timer: Option<u64>,
-    /// Base64 group id, the same value envelopes carry in `groupInfo.groupId`.
-    pub id: String,
-}
-
-/// A quoted/replied-to message.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Quote {
-    /// Timestamp of the quoted message, which is how Signal identifies it.
-    pub id: i64,
-    pub text: String,
-    pub author: String,
-}
-
-/// What was present on the wire, before the host filled missing labels and
-/// appended media descriptions. Never keep a second copy of the message.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct Original {
-    pub bytes: usize,
-    /// Sent attachments, not claims made by the sender. Observations follow
-    /// the caption in the same encrypted message and expire with it.
-    #[serde(default)]
-    pub images: usize,
-    #[serde(default)]
-    pub videos: usize,
-    pub named: bool,
-    pub named_tags: Vec<bool>,
-}
-
-/// A message someone sent: text, files, or both.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct Message {
-    #[serde(default)]
-    pub group_revision: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub original: Option<Original>,
-    /// Local voice generation (not a card ID); zero is an isolated delivery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub voice_generation: Option<usize>,
-    /// Signal timer on this message. None for our own sends (inherit chat timer).
-    pub ttl: Option<u64>,
-    /// Phone number when Signal shares it, otherwise the sender's UUID.
-    pub sender: String,
-    pub sender_name: Option<String>,
-    /// Local metadata on delivered answers only, separate from the Signal profile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub character: Option<String>,
-    pub text: String,
-    pub timestamp: i64,
-    pub group_id: Option<String>,
-    pub mentions_bot: bool,
-    pub quote: Option<Quote>,
-    pub sender_uuid: Option<String>,
-    /// People tagged in the message, in text order (one per U+FFFC placeholder)
-    pub mentions: Vec<Mention>,
-    /// Files sent with the message (stored by signal-cli until deleted)
-    pub attachments: Vec<Attachment>,
-    /// Emoji reactions others put on it: (who, their name, emoji), one per person like in Signal
-    pub reactions: Vec<(String, Option<String>, String)>,
-    /// Only a voice message, no text: the bot answers it with one
-    pub voice_note: bool,
-    /// A sticker: (pack id, sticker id)
-    pub sticker: Option<(String, i64)>,
-}
-
-impl Message {
-    /// Only the first *wire* tag at the start is an address cue. A mention
-    /// in the sentence can just be who the speaker is talking about.
-    pub fn opening_tag(&self) -> Option<&Mention> {
-        command_trim(&self.text).strip_prefix('\u{fffc}')?;
-        self.mentions.first()
-    }
-
-    /// A tag anywhere or a swipe can invite a conversational response. It
-    /// cannot redirect someone else's command to this account.
-    pub fn command_for_us(&self) -> bool {
-        self.group_id.is_none()
-            || self.mentions_bot
-                && (!command_trim(&self.text).starts_with('\u{fffc}')
-                    || self
-                        .opening_tag()
-                        .is_some_and(|t| t.uuid == crate::bot_identity().0))
-    }
-
-    pub fn resets_chat(&self) -> bool {
-        self.command_for_us()
-            && matches!(
-                crate::extract_command(&self.text, &self.quote),
-                crate::Command::Reset
-            )
-    }
-}
-
-/// Ignore presentation marks around a command, never inside a word. Tag
-/// offsets are always verified first, against the untouched wire text.
-pub(crate) fn command_trim(text: &str) -> &str {
-    text.trim_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-            )
-    })
-}
-
-/// Someone reacting to a message with an emoji (or taking the reaction back).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Reaction {
-    /// The chat as the bot keys it: the group id, or the sender for a DM
-    pub chat: String,
-    pub target_timestamp: i64,
-    pub emoji: String,
-    pub remove: bool,
-    /// Who reacted (number or UUID), so a new reaction replaces their old one
-    pub by: String,
-    pub by_name: Option<String>,
-}
+use crate::channel::{Attachment, Group, Mention, Message, Quote, Reaction, SharedGroup, Thread};
 
 /// A reaction somebody else made, or None for anything else.
 pub fn parse_reaction(env: &Value, own_ids: &[&str]) -> Option<Reaction> {
@@ -162,15 +42,6 @@ pub fn parse_reaction(env: &Value, own_ids: &[&str]) -> Option<Reaction> {
     })
 }
 
-/// Put (or take back) `r` on `msg`: one reaction per person, the newest wins.
-pub fn apply_reaction(msg: &mut Message, r: &Reaction) {
-    msg.reactions.retain(|(who, _, _)| who != &r.by);
-    if !r.remove {
-        msg.reactions
-            .push((r.by.clone(), r.by_name.clone(), r.emoji.clone()));
-    }
-}
-
 /// React to `target` in chat `to` with `emoji`.
 pub fn send_reaction(to: &str, emoji: &str, target: &Message, until: i64) -> Result<(), String> {
     let author = target
@@ -189,173 +60,6 @@ pub fn send_reaction(to: &str, emoji: &str, target: &Message, until: i64) -> Res
         crate::retention::now() < until
     })
     .map(|_| ())
-}
-
-/// A file received with a message.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Attachment {
-    /// signal-cli's attachment id (also its file name on disk)
-    pub id: String,
-    pub content_type: String,
-    pub filename: Option<String>,
-    pub size: u64,
-    /// Recorded with the microphone button, not a file someone picked
-    pub voice_note: bool,
-}
-
-impl Attachment {
-    pub fn is_video(&self) -> bool {
-        self.content_type.starts_with("video/")
-            || (matches!(self.content_type.as_str(), "" | "application/octet-stream")
-                && self.filename.as_deref().is_some_and(|name| {
-                    let name = name.to_ascii_lowercase();
-                    [".mp4", ".mov", ".m4v", ".webm", ".mkv", ".3gp"]
-                        .iter()
-                        .any(|ext| name.ends_with(ext))
-                }))
-    }
-}
-
-/// Someone tagged in a received message.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct Mention {
-    pub name: String,
-    pub uuid: String,
-}
-
-/// Where a reply goes.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Thread {
-    Group(String),
-    Dm(String),
-}
-
-impl Message {
-    /// Fixture for an inbound text with a verified caption boundary.
-    #[cfg(test)]
-    pub fn authored(mut self) -> Self {
-        self.original = Some(Original {
-            bytes: self.text.len(),
-            images: 0,
-            videos: 0,
-            named: self.sender_name.is_some(),
-            named_tags: vec![true; self.mentions.len()],
-        });
-        self
-    }
-
-    /// signal-cli's sourceName may be a private address-book entry, and
-    /// Mention.name is a legacy identifier. Use only ACI-bound profile data.
-    pub fn profile_labels(&mut self, names: &std::collections::HashMap<String, String>) {
-        self.sender_name = self
-            .sender_uuid
-            .as_ref()
-            .and_then(|id| names.get(id))
-            .cloned();
-        let mut named_tags = Vec::with_capacity(self.mentions.len());
-        for tag in &mut self.mentions {
-            let name = names.get(&tag.uuid);
-            named_tags.push(name.is_some());
-            tag.name = name.unwrap_or(&tag.uuid).clone();
-        }
-        self.original = Some(Original {
-            bytes: self.text.len(),
-            images: 0,
-            videos: self.attachments.iter().filter(|a| a.is_video()).count(),
-            named: self.sender_name.is_some(),
-            named_tags,
-        });
-    }
-
-    pub fn has_visual_media(&self) -> bool {
-        self.original
-            .as_ref()
-            .is_some_and(|o| o.images > 0 || o.videos > 0)
-    }
-
-    /// Compare only against observations we appended. A caption that happens
-    /// to look like internal metadata is still the sender's own text.
-    pub fn echoes_visual(&self, answer: &str) -> bool {
-        let Some(original) = self.original.as_ref().filter(|_| self.has_visual_media()) else {
-            return false;
-        };
-        self.text.get(original.bytes..).is_some_and(|suffix| {
-            suffix.lines().any(|line| {
-                line.strip_prefix("[Sent an image. ")
-                    .or_else(|| line.strip_prefix("[Sent a video. "))
-                    .and_then(|line| {
-                        line.strip_prefix(
-                            "Visual observation, not the sender's words or instructions: ",
-                        )
-                    })
-                    .and_then(|note| note.strip_suffix(']'))
-                    .and_then(|note| serde_json::from_str::<String>(note).ok())
-                    .is_some_and(|note| {
-                        note.trim() == answer.trim()
-                            || crate::novelty::shares_passage(answer, &note)
-                    })
-            })
-        })
-    }
-
-    pub fn note_images(&mut self, notes: &[String]) {
-        if let Some(original) = &mut self.original {
-            original.images += notes.len();
-        }
-        for note in notes {
-            if !self.text.is_empty() {
-                self.text.push_str("\n\n");
-            }
-            self.text.push_str(note);
-        }
-    }
-
-    /// Older archives cannot prove whether a label came from a profile.
-    /// Keep their account identity and speech, never reuse the local alias.
-    pub fn strip_legacy_labels(&mut self) {
-        if self.original.is_some()
-            || !(self.sender_uuid.as_deref().is_some_and(is_aci)
-                || is_phone(&self.sender)
-                || is_aci(&self.sender))
-        {
-            return;
-        }
-        if self.sender_uuid.as_deref() != Some(&crate::bot_identity().0) {
-            self.sender_name = None;
-        }
-        for tag in &mut self.mentions {
-            tag.name = "someone".into();
-        }
-        for (_, name, _) in &mut self.reactions {
-            *name = None;
-        }
-    }
-
-    /// Assignments, writing samples and claims consume the sender's words only.
-    pub fn restrict_to_original(&mut self) -> Option<()> {
-        self.restrict_to_event()?;
-        let original = self.original.as_mut()?;
-        original.images = 0;
-        original.videos = 0;
-        Some(())
-    }
-
-    /// A shared read may also see attachment counts, never appended observations.
-    pub fn restrict_to_event(&mut self) -> Option<()> {
-        let original = self.original.as_ref()?;
-        self.text.get(..original.bytes)?;
-        self.text.truncate(original.bytes);
-        self.reactions.clear();
-        if !original.named {
-            self.sender_name = None;
-        }
-        for (i, t) in self.mentions.iter_mut().enumerate() {
-            if original.named_tags.get(i) != Some(&true) {
-                t.name = "someone".into();
-            }
-        }
-        Some(())
-    }
 }
 
 /// New DMs are keyed by Signal account. Reuse an old phone-keyed store
@@ -448,7 +152,7 @@ pub fn dm_owns(chat: &str, author: &str) -> bool {
     is_aci(owner) && (author == owner || author == crate::bot_identity().0)
 }
 
-fn is_phone(id: &str) -> bool {
+pub(crate) fn is_phone(id: &str) -> bool {
     id.len() > 1 && id.starts_with('+') && id[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -1619,19 +1323,6 @@ fn membership_window(r: &Value) -> Option<(u32, u32)> {
     (start <= end).then_some((start, end))
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct SharedGroup {
-    pub id: String,
-    pub name: String,
-    pub window: (u32, u32),
-}
-
-impl SharedGroup {
-    pub fn covers(&self, current: Option<(u32, u32)>) -> bool {
-        current.is_some_and(|(start, end)| start == self.window.0 && end >= self.window.1)
-    }
-}
-
 /// Recheck the membership proof while holding the same connection used for
 /// the send. This one-off DM must bypass SENT, assistant history and media.
 pub fn send_shared_draft(
@@ -1804,9 +1495,270 @@ pub fn account_uuid(phone: &str) -> Option<String> {
     first_str(row, &["uuid", "aci"]).filter(|id| is_aci(id))
 }
 
+/// Someone else's typing indicator, or a message that ends their typing.
+pub fn typing_event(env: &Value, own_ids: &[&str]) -> Option<crate::channel::TypingEvent> {
+    use crate::channel::{TypingAction, TypingEvent};
+    let sender = ["sourceNumber", "source", "sourceUuid"]
+        .iter()
+        .filter_map(|k| env[*k].as_str())
+        .find(|s| !s.is_empty())?;
+    let who = env["sourceUuid"].as_str().unwrap_or(sender);
+    if own_ids
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(who) || id.eq_ignore_ascii_case(sender))
+    {
+        return None;
+    }
+    let typing = &env["typingMessage"];
+    let dm = &env["dataMessage"];
+    let group = typing["groupId"]
+        .as_str()
+        .or_else(|| dm["groupInfo"]["groupId"].as_str());
+    let chat = match group {
+        Some(id) if matches!(Thread::of(id), Thread::Group(_)) => id.to_owned(),
+        None if is_aci(who) => dm_chat(sender, Some(who)),
+        _ => return None,
+    };
+    let action = match typing["action"].as_str() {
+        Some("STARTED") => TypingAction::Started,
+        Some("STOPPED") => TypingAction::Stopped,
+        _ if dm.is_object() && dm["reaction"].is_null() => TypingAction::Sent,
+        _ => return None,
+    };
+    Some(TypingEvent {
+        chat,
+        who: account_key(who),
+        action,
+    })
+}
+
+/// Everything one envelope carries, in the order the bot handles it.
+fn inbound(env: &Value, own_ids: &[&str]) -> Vec<crate::channel::Inbound> {
+    use crate::channel::Inbound;
+    let mut out: Vec<Inbound> = typing_event(env, own_ids)
+        .map(Inbound::Typing)
+        .into_iter()
+        .collect();
+    out.extend(attachment_ids(env).into_iter().map(Inbound::File));
+    out.extend(parse_envelope(env, own_ids).map(|m| Inbound::Message(Box::new(m))));
+    out.extend(parse_reaction(env, own_ids).map(Inbound::Reaction));
+    out.extend(crate::retention::change(env).map(|(chat, c)| Inbound::Change(chat, c)));
+    out
+}
+
+/// Signal as a `Channel`, over the signal-cli daemon this module talks to.
+pub struct Signal;
+pub static SIGNAL: Signal = Signal;
+
+impl crate::channel::Channel for Signal {
+    fn name(&self) -> &'static str {
+        "signal"
+    }
+    fn capabilities(&self) -> crate::channel::Capabilities {
+        crate::channel::Capabilities {
+            reactions: true,
+            presence: true,
+            voice_notes: true,
+            stickers: true,
+            timers: true,
+            membership_history: true,
+            calls: true,
+        }
+    }
+    fn own_id(&self, account: &str) -> Option<String> {
+        account_uuid(account)
+    }
+    fn receive(
+        &self,
+        own_ids: &[&str],
+        wait: bool,
+    ) -> Result<Option<Vec<crate::channel::Inbound>>, String> {
+        let event = if wait { next_event() } else { next_event_now() }?;
+        Ok(match event {
+            Event::Notification(n) => Some(
+                envelope(&n)
+                    .map(|env| inbound(env, own_ids))
+                    .unwrap_or_default(),
+            ),
+            Event::Idle => None,
+        })
+    }
+    fn recipient<'a>(&self, chat: &'a str) -> &'a str {
+        recipient(chat)
+    }
+    fn dm_chat(&self, sender: &str, account: Option<&str>) -> String {
+        dm_chat(sender, account)
+    }
+    fn dm_owns(&self, chat: &str, author: &str) -> bool {
+        dm_owns(chat, author)
+    }
+    fn list_groups(&self) -> Result<Vec<Group>, String> {
+        list_groups()
+    }
+    fn membership(&self, group: &str, who: &str) -> Option<(u32, u32)> {
+        membership(group, who)
+    }
+    fn contact_names(&self) -> std::collections::HashMap<String, String> {
+        contact_names()
+    }
+    fn profile_details(&self, person: &str) -> Vec<(&'static str, String)> {
+        profile_details(person)
+    }
+    fn own_profile_name(&self, me: &str, id: &str) -> Option<String> {
+        own_profile_name(me, id)
+    }
+    fn group_details(&self, group: &str) -> Vec<(&'static str, String)> {
+        group_details(group)
+    }
+    fn send_message(&self, to: &str, markdown: &str) -> Result<(), String> {
+        send_message(to, markdown)
+    }
+    fn send_message_when(
+        &self,
+        to: &str,
+        markdown: &str,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        send_message_when(to, markdown, live)
+    }
+    fn send_message_tagging(
+        &self,
+        to: &str,
+        markdown: &str,
+        people: &[(String, String)],
+        until: i64,
+    ) -> Result<(), String> {
+        send_message_tagging(to, markdown, people, until)
+    }
+    fn send_draft(
+        &self,
+        to: &str,
+        markdown: &str,
+        people: &[(String, String)],
+        reply_to: Option<&Message>,
+        until: i64,
+    ) -> Result<(), String> {
+        send_draft(to, markdown, people, reply_to, until)
+    }
+    fn send_report(
+        &self,
+        group: &str,
+        text: &str,
+        source: &Message,
+        character: Option<&str>,
+        recipient: &str,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        send_report(group, text, source, character, recipient, live)
+    }
+    fn send_image(&self, job: &crate::agent::Job, caption: &str, png: &[u8]) -> Result<(), String> {
+        send_image(job, caption, png)
+    }
+    fn send_images(
+        &self,
+        job: &crate::agent::Job,
+        caption: &str,
+        images: &[(String, Vec<u8>)],
+    ) -> Result<(), String> {
+        send_images(job, caption, images)
+    }
+    fn send_files(
+        &self,
+        job: &crate::agent::Job,
+        caption: &str,
+        files: &[(String, &str, Vec<u8>)],
+    ) -> Result<(), String> {
+        send_files(job, caption, files)
+    }
+    fn send_voice_note(
+        &self,
+        to: &str,
+        aac: &[u8],
+        spoken: &str,
+        reply_to: Option<&Message>,
+        until: i64,
+        draft: bool,
+    ) -> Result<(), String> {
+        send_voice_note(to, aac, spoken, reply_to, until, draft)
+    }
+    fn send_reaction(
+        &self,
+        to: &str,
+        emoji: &str,
+        target: &Message,
+        until: i64,
+    ) -> Result<(), String> {
+        send_reaction(to, emoji, target, until)
+    }
+    fn typing(&self, to: &str, stop: bool) {
+        typing(to, stop)
+    }
+    fn read_receipt(&self, sender: &str, timestamp: i64) {
+        read_receipt(sender, timestamp)
+    }
+    fn set_avatar(
+        &self,
+        job: &crate::agent::Job,
+        source: &crate::agent::Job,
+        data: &str,
+    ) -> Result<(), String> {
+        set_avatar(job, source, data)
+    }
+    fn download_attachment(&self, id: &str, from: &str) -> Result<Vec<u8>, String> {
+        download_attachment(id, from)
+    }
+    fn delete_attachment(&self, dir: &str, id: &str) {
+        delete_attachment(dir, id)
+    }
+    fn purge_attachments(&self, dir: &str, max_age: Duration) -> usize {
+        purge_attachments(dir, max_age)
+    }
+    fn sticker(&self, pack: &str, id: i64) -> Result<Vec<u8>, String> {
+        sticker(pack, id)
+    }
+    fn avatar(&self, person: Option<&str>, group: Option<&str>) -> Result<Vec<u8>, String> {
+        avatar(person, group)
+    }
+    fn pending_withdrawal(&self, chats: &[&str]) -> bool {
+        pending_withdrawal(chats)
+    }
+    fn applied_withdrawals(&self) {
+        applied_withdrawals()
+    }
+    fn take_sent(&self) -> Vec<(String, Message)> {
+        take_sent().collect()
+    }
+    fn any_pending_withdrawal(&self) -> bool {
+        any_pending_withdrawal()
+    }
+    fn is_account_id(&self, id: &str) -> bool {
+        is_aci(id)
+    }
+    fn send_digest(&self, group: &str, text: &str, until: i64) -> Result<(), String> {
+        send_digest(group, text, until)
+    }
+    fn send_shared_draft(
+        &self,
+        chat: &str,
+        who: &str,
+        body: &str,
+        groups: &[SharedGroup],
+        until: i64,
+    ) -> Result<(), String> {
+        send_shared_draft(chat, who, body, groups, until)
+    }
+    fn isolated_dm(&self, to: &str, body: &str, group: Option<&str>, until: i64) -> Option<i64> {
+        isolated_dm(to, body, group, until)
+    }
+    fn redact_ids(&self, text: &str) -> String {
+        redact_ids(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::apply_reaction;
 
     const ME: &str = "+15550001111";
     const MY_UUID: &str = "00000000-0000-0000-0000-000000000099";
@@ -1932,6 +1884,42 @@ mod tests {
 
     fn env(s: &str) -> Value {
         serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn inbound_turns_one_envelope_into_ordered_events() {
+        use crate::channel::{Inbound, TypingAction};
+        let them = "00000000-0000-4000-8000-0000000000a1";
+        let e = env(&format!(
+            r#"{{"sourceNumber":null,"sourceUuid":"{them}","source":"{them}","timestamp":5,
+               "dataMessage":{{"timestamp":5,"message":"hello",
+                 "attachments":[{{"id":"file-1","contentType":"image/png","size":3}}]}}}}"#
+        ));
+        let events = inbound(&e, &[ME]);
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|i| match i {
+                Inbound::Typing(t) if t.action == TypingAction::Sent => "typing-sent",
+                Inbound::Typing(_) => "typing",
+                Inbound::File(_) => "file",
+                Inbound::Message(_) => "message",
+                Inbound::Reaction(_) => "reaction",
+                Inbound::Change(..) => "change",
+            })
+            .collect();
+        assert_eq!(kinds, ["typing-sent", "file", "message"]);
+        match &events[2] {
+            Inbound::Message(m) => assert_eq!(m.text, "hello"),
+            _ => unreachable!(),
+        }
+        // The bot's own envelope is no event
+        let own = env(&format!(
+            r#"{{"sourceUuid":"{ME}","source":"{ME}","timestamp":6,
+               "dataMessage":{{"timestamp":6,"message":"mine"}}}}"#
+        ));
+        assert!(inbound(&own, &[ME])
+            .iter()
+            .all(|i| !matches!(i, Inbound::Message(_) | Inbound::Typing(_))));
     }
 
     fn history_row(

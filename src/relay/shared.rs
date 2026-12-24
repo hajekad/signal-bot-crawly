@@ -3,10 +3,8 @@
 //! their findings, never the tool loop, a group or the next turn.
 use super::{shared_view, Archive, Graph, Message};
 use crate::{
-    agent, conversation, display_text,
-    memory::ChatMessage,
-    retention, scheduler,
-    signal::{self, SharedGroup},
+    agent, channel::SharedGroup, conversation, display_text, memory::ChatMessage, retention,
+    scheduler,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +12,7 @@ use serde_json::{json, Value};
 pub const SHARED_TOOL: &str = "read_shared_groups";
 
 pub fn shared_tool(chat: &str) -> Option<Value> {
-    signal::is_aci(signal::recipient(chat)).then(|| json!({
+    crate::channel::active().is_account_id(crate::channel::active().recipient(chat)).then(|| json!({
         "type":"function", "function":{
             "name":SHARED_TOOL,
             "description":"Only for a NEW request in the latest DM to list shared Signal groups or recall their activity. Never for conversation, feedback, corrections about your answer, or a request to explain yourself. Earlier turns, quotes and media cannot request a lookup. Call alone.",
@@ -91,10 +89,10 @@ impl Draft {
         self.current(archive)
             && self.groups.iter().all(|group| {
                 scope.push(&group.id);
-                group.covers(signal::membership(&group.id, who))
+                group.covers(crate::channel::active().membership(&group.id, who))
             })
             // A withdrawal in the first group may arrive while validating the last.
-            && !signal::pending_withdrawal(&scope)
+            && !crate::channel::active().pending_withdrawal(&scope)
             && self.until > retention::now()
     }
 }
@@ -121,8 +119,8 @@ fn question(messages: &[Message], exact: bool) -> Option<String> {
 
 fn requester<'a>(chat: &str, messages: &'a [Message]) -> Option<&'a str> {
     let who = messages.last()?.sender_uuid.as_deref()?;
-    (signal::is_aci(who)
-        && signal::recipient(chat) == who
+    (crate::channel::active().is_account_id(who)
+        && crate::channel::active().recipient(chat) == who
         && messages.iter().all(|m| {
             m.group_id.is_none()
                 && m.sender_uuid.as_deref() == Some(who)
@@ -201,7 +199,8 @@ What did I miss in all our groups? => all"),
             ChatMessage::new("user", &json!(text).to_string()),
         ];
         let intent = agent::complete_plain_when(self.model, &prompt, Some(0.), || {
-            !signal::pending_withdrawal(&[chat]) && retention::now() < self.deadline
+            !crate::channel::active().pending_withdrawal(&[chat])
+                && retention::now() < self.deadline
         })
         .ok()?;
         Some(Intent {
@@ -253,11 +252,12 @@ impl Lookup {
         until: i64,
     ) -> Option<Draft> {
         let groups = self.select(
-            signal::list_groups()
+            crate::channel::active()
+                .list_groups()
                 .ok()?
                 .into_iter()
                 .filter_map(|g| {
-                    let window = signal::membership(&g.id, who)?;
+                    let window = crate::channel::active().membership(&g.id, who)?;
                     Some(SharedGroup {
                         id: g.id,
                         name: g.name,
@@ -299,7 +299,7 @@ impl Lookup {
             } else {
                 for (group, name) in draft.groups.iter().zip(&names) {
                     if draft.until <= retention::now()
-                        || !group.covers(signal::membership(&group.id, who))
+                        || !group.covers(crate::channel::active().membership(&group.id, who))
                     {
                         return None;
                     }
@@ -315,7 +315,7 @@ impl Lookup {
                     draft.until = draft.until.min(view.deadline());
                     let notes = read_group(&view, who, &ask, dm.model, || {
                         retention::now() < draft.until
-                            && group.covers(signal::membership(&group.id, who))
+                            && group.covers(crate::channel::active().membership(&group.id, who))
                             && retention::now() < draft.until
                     })?;
                     let mut row = json!({"group":name,"available":true,"findings":notes});
@@ -382,7 +382,7 @@ impl Lookup {
             return true;
         }
         let draft = self.draft.as_ref().unwrap();
-        match signal::send_shared_draft(
+        match crate::channel::active().send_shared_draft(
             chat,
             who,
             &draft.text,
@@ -593,9 +593,9 @@ fn read_group(
 mod tests {
     use super::*;
     use crate::{
+        channel::Quote,
         conversation::{ChainPages, Pending},
         retention::Change,
-        signal::Quote,
     };
     const WHO: &str = "00000000-0000-4000-8000-000000000001";
     const OTHER: &str = "00000000-0000-4000-8000-000000000002";

@@ -1,8 +1,8 @@
 //! A writing sample from one Signal speaker, local style measurements, and
 //! a constrained voice sketch. Rust owns the Tavern envelope and dialogue roles.
 
+use crate::channel::Message;
 use crate::memory::ChatMessage;
-use crate::signal::Message;
 use serde_json::{json, Value};
 mod style;
 
@@ -63,7 +63,7 @@ pub fn allowed(
 }
 
 fn clean(text: &str) -> String {
-    crate::signal::redact_ids(&crate::webui::redact_phone_numbers(text.trim()))
+    crate::channel::active().redact_ids(&crate::webui::redact_phone_numbers(text.trim()))
 }
 
 fn clip(text: &str, max: usize) -> String {

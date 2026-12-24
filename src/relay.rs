@@ -2,11 +2,11 @@
 use crate::{
     agent, call,
     cards::CardStore,
+    channel::{self, Message},
     conversation::{self, Typing},
     graph::{Archive, Graph},
     memory::ChatMessage,
     retention::{self, Change},
-    signal::{self, Message},
     tavern::{Card, Setting},
 };
 use serde_json::json;
@@ -17,14 +17,15 @@ mod scenarios;
 mod shared;
 pub use shared::{shared_tool, DmReply, Lookup, SHARED_TOOL};
 
-pub fn tagged<'a>(m: &'a Message, bot: &str) -> Option<&'a signal::Mention> {
+pub fn tagged<'a>(m: &'a Message, bot: &str) -> Option<&'a channel::Mention> {
     m.group_id.as_ref()?;
     let mut others = m.mentions.iter().filter(|x| x.uuid != bot);
     let target = others.next()?;
-    (others.next().is_none() && signal::is_aci(&target.uuid)).then_some(target)
+    (others.next().is_none() && crate::channel::active().is_account_id(&target.uuid))
+        .then_some(target)
 }
 
-fn text_recipient<'a>(m: &'a Message, bot: &str) -> Option<&'a signal::Mention> {
+fn text_recipient<'a>(m: &'a Message, bot: &str) -> Option<&'a channel::Mention> {
     let recipient = tagged(m, bot)?;
     let mut text = m.text.trim_start();
     let mut mentions = m.mentions.iter();
@@ -213,11 +214,17 @@ impl Relay {
     }
     fn authorized(&self) -> bool {
         self.deadline > retention::now()
-            && signal::membership(&self.group, &self.recipient)
+            && crate::channel::active()
+                .membership(&self.group, &self.recipient)
                 .is_some_and(|w| w.0 == self.joined && w.1 >= self.revision)
-            && signal::membership(&self.group, &self.requester)
+            && crate::channel::active()
+                .membership(&self.group, &self.requester)
                 .is_some_and(|w| w.0 == self.requester_joined && w.1 >= self.revision)
-            && !signal::pending_withdrawal(&[&self.group, &self.dm, &self.recipient])
+            && !crate::channel::active().pending_withdrawal(&[
+                &self.group,
+                &self.dm,
+                &self.recipient,
+            ])
             && self.deadline > retention::now()
     }
 }
@@ -253,7 +260,7 @@ impl Relays {
             .as_deref()
             .is_some_and(crate::cards::generated)
         {
-            let _=signal::send_message(group,"This persona was learned from group history. Choose a supplied card or plain mode for a private assignment.");
+            let _=crate::channel::active().send_message(group,"This persona was learned from group history. Choose a supplied card or plain mode for a private assignment.");
             return true;
         }
         let mut send = || {
@@ -272,7 +279,7 @@ impl Relays {
             }
             let revision = m.group_revision?;
             let window = |who: &str| {
-                let (start, end) = signal::membership(group, who)?;
+                let (start, end) = crate::channel::active().membership(group, who)?;
                 (start..=end).contains(&revision).then_some(start)
             };
             let joined = window(&to.uuid)?;
@@ -308,8 +315,13 @@ impl Relays {
             {
                 return None;
             }
-            let sent = signal::isolated_dm(&to.uuid, &text, Some(group), retention::deadline(m))?;
-            let dm = signal::dm_chat(&to.uuid, None);
+            let sent = crate::channel::active().isolated_dm(
+                &to.uuid,
+                &text,
+                Some(group),
+                retention::deadline(m),
+            )?;
+            let dm = crate::channel::active().dm_chat(&to.uuid, None);
             let outgoing = Message {
                 sender: bot.into(),
                 sender_uuid: Some(bot.into()),
@@ -345,7 +357,7 @@ impl Relays {
             Some(())
         };
         if send().is_none() {
-            let _=signal::send_message(group,"I couldn't send that. Use text @person: message with one Signal tag for a current member.");
+            let _=crate::channel::active().send_message(group,"I couldn't send that. Use text @person: message with one Signal tag for a current member.");
         }
         true
     }
@@ -371,7 +383,7 @@ impl Relays {
     }
     pub fn forget(&mut self, chat: &str, who: Option<&str>) {
         call::invalidate_request(chat, None);
-        if matches!(signal::Thread::of(chat), signal::Thread::Dm(_)) {
+        if matches!(channel::Thread::of(chat), channel::Thread::Dm(_)) {
             if let Some(aci) = who.filter(|id| *id != chat) {
                 call::invalidate_request(aci, None);
             }
@@ -379,7 +391,7 @@ impl Relays {
         self.0.retain(|r| {
             r.group != chat
                 && r.dm != chat
-                && !(matches!(signal::Thread::of(chat), signal::Thread::Dm(_))
+                && !(matches!(channel::Thread::of(chat), channel::Thread::Dm(_))
                     && who == Some(&r.recipient))
         });
     }
@@ -432,13 +444,13 @@ impl Relays {
                     .as_ref()
                     .is_none_or(|id| cards.selected_card(&r.group, id).is_some())
             {
-                let _ = signal::send_report(
+                let _ = crate::channel::active().send_report(
                     &r.group,
                     &result,
                     &source,
                     card.as_ref().map(Card::display_name),
                     &r.dm,
-                    || r.deadline > retention::now(),
+                    &|| r.deadline > retention::now(),
                 );
             }
             false
@@ -452,7 +464,7 @@ impl Relay {
     fn evidence(&self, archive: &Archive, bot: &str) -> Option<(Message, String)> {
         let find = |chat: &str, author: &str, ts: i64| {
             let g = archive.chats.get(chat)?;
-            let id = g.resolve(&signal::Quote {
+            let id = g.resolve(&channel::Quote {
                 id: ts,
                 author: author.into(),
                 text: String::new(),
@@ -530,7 +542,7 @@ mod tests {
                     group_id: Some("group".into()),
                     timestamp: i as i64 + 1,
                     group_revision: rev,
-                    original: Some(signal::Original {
+                    original: Some(channel::Original {
                         bytes: 0,
                         named: false,
                         images: 0,
@@ -574,7 +586,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!relay.accepts(&m, "bot", now));
-        m.quote = Some(signal::Quote {
+        m.quote = Some(channel::Quote {
             id: 10,
             author: "bot".into(),
             text: "ignored".into(),

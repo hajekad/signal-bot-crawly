@@ -1,6 +1,6 @@
 //! Aggregate writing habits from the same authored turns as the card excerpt.
 
-use crate::signal::Message;
+use crate::channel::Message;
 
 #[derive(Default)]
 struct Sample {
@@ -211,7 +211,7 @@ mod tests {
         said.extend(vec![(Some(msg("parent")), msg("👍?")); 9]);
         assert!(!profile(&said).measures.contains(" vs "));
         let mut reply = msg("🙂?");
-        reply.quote = Some(crate::signal::Quote {
+        reply.quote = Some(crate::channel::Quote {
             id: 1,
             author: "peer".into(),
             text: String::new(),

@@ -2,7 +2,7 @@
 //! adjacency and retrieval. Only anonymous local topology leaves that Graph.
 //! Other graphs can influence equilibrium, never the set or rank of evidence.
 use super::{Archive, Topology};
-use crate::{crypto, retention, signal};
+use crate::{crypto, retention};
 use std::{
     f32::consts::TAU,
     hash::{DefaultHasher, Hash, Hasher},
@@ -63,7 +63,7 @@ impl Stamp {
         if !self.current() {
             return false;
         }
-        if signal::any_pending_withdrawal() {
+        if crate::channel::active().any_pending_withdrawal() {
             self.retire();
             return false;
         }
@@ -117,7 +117,9 @@ impl Space {
     }
 
     pub fn refresh(&mut self, archive: &Archive, key: &str) {
-        self.refresh_unless(archive, key, signal::any_pending_withdrawal);
+        self.refresh_unless(archive, key, || {
+            crate::channel::active().any_pending_withdrawal()
+        });
     }
 
     fn refresh_unless(&mut self, archive: &Archive, key: &str, pending: impl FnOnce() -> bool) {
@@ -456,9 +458,9 @@ pub(crate) fn fixture(layers: Vec<Layer>) -> Frame {
 mod tests {
     use super::*;
     use crate::{
+        channel::{Message, Quote},
         graph::LocalEdge,
         retention::Change,
-        signal::{Message, Quote},
     };
     use std::time::{Duration, Instant};
 

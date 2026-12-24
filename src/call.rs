@@ -10,7 +10,7 @@
 //! conversation afterwards, except for delegated calls, which have no shared history.
 
 use crate::memory::ChatMessage;
-use crate::{agent, audio, cards, rpc, signal, store, tavern, voice};
+use crate::{agent, audio, cards, channel, rpc, signal, store, tavern, voice};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
@@ -301,7 +301,7 @@ impl Assignment {
             }
             None => None,
         };
-        let source = signal::Message {
+        let source = channel::Message {
             group_id: Some(p.report_to.clone()),
             sender_uuid: Some(self.requester.clone()),
             timestamp: self.source,
@@ -904,7 +904,7 @@ fn serve(s: &Arc<Settings>) -> Result<(), String> {
                     .unwrap_or_else(|| signal::dm_chat(number, uuid));
                 // Group calls: signal-cli only rings for groups the bot is in
                 let allowed = group.as_deref().is_some_and(|id| {
-                    !id.is_empty() && matches!(signal::Thread::of(id), signal::Thread::Group(_))
+                    !id.is_empty() && matches!(channel::Thread::of(id), channel::Thread::Group(_))
                 }) || group.is_none()
                     && signal::is_aci(uuid.unwrap_or(number))
                     && signal::recipient(&chat) == uuid.unwrap_or(number)

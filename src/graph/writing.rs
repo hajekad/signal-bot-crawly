@@ -196,7 +196,7 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{graph::Archive, signal::Quote};
+    use crate::{channel::Quote, graph::Archive};
 
     fn line(ts: i64, speaker: &str, text: &str) -> Message {
         Message {

@@ -2,7 +2,7 @@
 //! Intermediate model calls can select evidence, never write facts for
 //! another pass. Keep IDs between pages and reopen originals for the writer.
 use super::{knowledge::Kind, Archive, Graph};
-use crate::{agent, display_text, memory::ChatMessage, retention, scheduler, signal, TaskPrompt};
+use crate::{agent, display_text, memory::ChatMessage, retention, scheduler, TaskPrompt};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PAGE: usize = 48_000;
@@ -212,16 +212,25 @@ impl Archive {
         task: &TaskPrompt<'_>,
         until: i64,
     ) {
-        if !matches!(signal::Thread::of(group), signal::Thread::Group(_)) {
+        if !matches!(
+            crate::channel::Thread::of(group),
+            crate::channel::Thread::Group(_)
+        ) {
             return;
         }
         let g = self.graph(group);
         let deadline = until.min(g.deadline());
-        let valid = || retention::now() < deadline && !signal::pending_withdrawal(&[group]);
+        let valid = || {
+            retention::now() < deadline && !crate::channel::active().pending_withdrawal(&[group])
+        };
         let ids = g.digest_ids(group, &period);
         if ids.is_empty() {
             if matches!(period, Period::Manual) {
-                let _ = signal::send_digest(group, "No messages to summarize yet.", deadline);
+                let _ = crate::channel::active().send_digest(
+                    group,
+                    "No messages to summarize yet.",
+                    deadline,
+                );
             }
             return;
         }
@@ -255,7 +264,10 @@ impl Archive {
             "**Chat Summary**\n\n{answer}\n\n_({} messages summarized)_",
             ids.len()
         );
-        if signal::send_digest(group, &text, deadline).is_ok() {
+        if crate::channel::active()
+            .send_digest(group, &text, deadline)
+            .is_ok()
+        {
             if matches!(period, Period::Manual) {
                 g.policy.summarized = g.next;
                 self.save_policy(group);
@@ -268,8 +280,8 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::{Message, Quote};
     use crate::retention::{Change, Vault};
-    use crate::signal::{Message, Quote};
 
     fn source(ts: i64, text: &str, parent: i64) -> Message {
         Message {

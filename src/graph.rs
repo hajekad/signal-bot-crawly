@@ -1,10 +1,11 @@
 //! Chat-local Signal graph. Only Signal can set quote edges. Salience and
 //! model-derived links are advisory and cannot affect delivery or authorship.
 use crate::{
-    bot_identity, display_text,
+    bot_identity,
+    channel::{Message, Quote},
+    display_text,
     memory::ChatMessage,
     person_name, sender_label,
-    signal::{Message, Quote},
 };
 use std::{
     cmp::Reverse,
@@ -80,11 +81,11 @@ fn belongs(chat: &str, m: &Message) -> bool {
             Some(group) => {
                 group == chat
                     && matches!(
-                        crate::signal::Thread::of(chat),
-                        crate::signal::Thread::Group(_)
+                        crate::channel::Thread::of(chat),
+                        crate::channel::Thread::Group(_)
                     )
             }
-            None => crate::signal::dm_owns(chat, identity(m)),
+            None => crate::channel::active().dm_owns(chat, identity(m)),
         }
 }
 
@@ -219,7 +220,7 @@ impl Archive {
                 if !g.knowledge.semantic.busy() || g.deadline() <= retention::now() {
                     continue;
                 }
-                if crate::signal::pending_withdrawal(&[chat]) {
+                if crate::channel::active().pending_withdrawal(&[chat]) {
                     continue;
                 }
                 let Some(id) = g.knowledge.semantic.next() else {
@@ -231,8 +232,10 @@ impl Archive {
                     // Describe the image in this message's search vector, not
                     // in the sender's preferences or reply-bridge evidence.
                     let original = !m.has_visual_media() && m.restrict_to_original().is_some();
-                    let personal =
-                        original && m.sender_uuid.as_deref().is_some_and(crate::signal::is_aci);
+                    let personal = original
+                        && m.sender_uuid
+                            .as_deref()
+                            .is_some_and(|id| crate::channel::active().is_account_id(id));
                     g.dense_changed |=
                         g.knowledge
                             .semantic
@@ -254,7 +257,7 @@ impl Archive {
             }
         }
     }
-    pub fn group_timers(&mut self, groups: &[crate::signal::Group]) {
+    pub fn group_timers(&mut self, groups: &[crate::channel::Group]) {
         let now = retention::now();
         for group in groups {
             if let Some(ttl) = group.timer {
@@ -408,7 +411,7 @@ impl Archive {
         self.revision += changed.len() as u64;
         changed
     }
-    pub fn react(&mut self, r: &crate::signal::Reaction) {
+    pub fn react(&mut self, r: &crate::channel::Reaction) {
         let Some(g) = self.chats.get_mut(&r.chat) else {
             return;
         };
@@ -416,7 +419,7 @@ impl Archive {
             return;
         };
         let mut m = g.message(id);
-        crate::signal::apply_reaction(&mut m, r);
+        crate::channel::apply_reaction(&mut m, r);
         g.write(id, &m);
         if g.knowledge.claims.contains_key(&id) {
             g.checkpoint_claims(id);
@@ -771,7 +774,7 @@ impl Graph {
                 && self.nodes[&id]
                     .sender_uuid
                     .as_deref()
-                    .is_some_and(crate::signal::is_aci)
+                    .is_some_and(|id| crate::channel::active().is_account_id(id))
         };
         let anchors = self.nodes.iter().filter_map(|(&child, m)| {
             let q = m.quote.as_ref()?;
