@@ -824,7 +824,11 @@ fn build() -> Registry {
     }
 
     reg.skills = fetch_skills(s);
-    let image_models = fetch_image_models(s);
+    let image_models = if crate::channel::active().capabilities().media {
+        fetch_image_models(s)
+    } else {
+        Vec::new()
+    };
 
     reg.add(
         "web_search",
@@ -974,6 +978,18 @@ fn build() -> Registry {
 
 impl Registry {
     fn add(&mut self, name: &str, description: &str, parameters: Value, route: Route) {
+        if !crate::channel::active().capabilities().media
+            && matches!(
+                route,
+                Route::GenerateImage
+                    | Route::GenerateSong
+                    | Route::ViewImage
+                    | Route::ViewProfile
+                    | Route::SetProfilePicture
+            )
+        {
+            return;
+        }
         if self.routes.contains_key(name) {
             return;
         }
