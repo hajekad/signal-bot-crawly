@@ -14,7 +14,7 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub const MAX_CARDS_PER_CHAT: usize = 30;
 pub const MAX_CARD_BYTES: usize = 20 * 1024 * 1024;
@@ -36,6 +36,11 @@ pub struct Added {
     pub number: usize,
     pub card: Card,
     pub duplicate: bool,
+}
+
+pub struct Removed {
+    pub name: String,
+    pub erased: bool,
 }
 
 /// Kept only in the sealed index, never in the exported card. Include the
@@ -69,16 +74,15 @@ impl Support {
 
     fn read(graph: &Graph, ids: Vec<usize>) -> Option<Self> {
         let mut stamp = Sha256::new();
-        let mut until = i64::MAX;
         if ids.is_empty() {
             return None;
         }
+        let until = graph.writing_deadline(&ids)?;
         for &id in &ids {
             if !graph.live(id) {
                 return None;
             }
             let m = graph.message(id);
-            until = until.min(retention::deadline(&m));
             stamp.update((id as u64).to_le_bytes());
             // A previously unique quote target can become ambiguous.
             stamp.update((graph.parent(id).unwrap_or_default() as u64).to_le_bytes());
@@ -158,14 +162,6 @@ impl CardStore {
             .unwrap_or_default()
     }
 
-    fn set_ids(&mut self, chat: &str, ids: &[String]) {
-        if ids.is_empty() {
-            self.index.remove(&cards_key(chat));
-        } else {
-            self.index.set(&cards_key(chat), &ids.join(","));
-        }
-    }
-
     fn file(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{}.card", id))
     }
@@ -206,8 +202,7 @@ impl CardStore {
         for (parent, m) in said {
             let source_id = |source: &Message| {
                 let id = graph.id(source)?;
-                (graph.live(id) && Support::line(source)? == Support::line(&graph.message(id))?)
-                    .then_some(id)
+                (Support::line(source)? == Support::line(&graph.writing(id)?)?).then_some(id)
             };
             let id = source_id(m).ok_or("Missing or changed source.")?;
             ids.push(id);
@@ -245,10 +240,12 @@ impl CardStore {
         let mut ids = self.ids(chat);
         // Old ids are bare fingerprints. A new upload after removal must not
         // restore permission for a pending request, even for identical bytes.
-        if let Some(pos) = ids
-            .iter()
-            .position(|i| i.split('.').next() == Some(fingerprint.as_str()))
-        {
+        if let Some(pos) = ids.iter().position(|i| {
+            i.split('.').next() == Some(fingerprint.as_str())
+                // Identical model output for two different samples must not
+                // silently inherit the first card's deletion dependencies.
+                && support.as_ref().is_none_or(|s| self.support(i).as_ref() == Some(s))
+        }) {
             return Ok(Added {
                 number: pos + 1,
                 card,
@@ -266,14 +263,22 @@ impl CardStore {
             crate::crypto::random_secret().replace('/', "_")
         );
         write_sealed(&self.file(&id), &self.secret, png)?;
-        if let Some(s) = support {
-            self.index.set(
-                &format!("support:{id}"),
-                &serde_json::to_string(&s).unwrap(),
-            );
-        }
         ids.push(id.clone());
-        self.set_ids(chat, &ids);
+        // Never install a derivative without its source stamp. On failure
+        // retract the tentative entry and its file before returning.
+        if self
+            .index
+            .update(|index| {
+                if let Some(s) = support {
+                    index.insert(format!("support:{id}"), serde_json::to_string(&s).unwrap());
+                }
+                index.insert(cards_key(chat), ids.join(","));
+            })
+            .is_err()
+        {
+            self.discard(chat, ids.len());
+            return Err("I couldn't save the character index.".into());
+        }
         self.cache.insert(id, card.clone());
         Ok(Added {
             number: ids.len(),
@@ -363,8 +368,24 @@ impl CardStore {
                 continue;
             }
             let valid = graph.zip(self.support(&id)).is_some_and(|(g, old)| {
-                old.until > retention::now()
-                    && Support::read(g, old.ids.clone()).as_ref() == Some(&old)
+                let Some(current) = Support::read(g, old.ids) else {
+                    return false;
+                };
+                if current.stamp != old.stamp || current.until <= retention::now() {
+                    return false;
+                }
+                // Removing one restoring quote may leave a shorter path.
+                // Don't extend an already expired card from stale evidence.
+                if current.until != old.until {
+                    if old.until <= retention::now() {
+                        return false;
+                    }
+                    self.index.set(
+                        &format!("support:{id}"),
+                        &serde_json::to_string(&current).unwrap(),
+                    );
+                }
+                true
             });
             if !valid {
                 retired |= self.persona(chat) == i + 1;
@@ -428,34 +449,51 @@ impl CardStore {
     }
 
     /// Delete a card. Later cards move up one number; the persona follows its card.
-    pub fn remove(&mut self, chat: &str, number: usize) -> Result<Card, String> {
+    pub fn remove(&mut self, chat: &str, number: usize) -> Result<Removed, String> {
         let card = self.card(chat, number)?;
-        self.discard(chat, number);
-        Ok(card)
+        Ok(Removed {
+            name: card.name,
+            erased: self.discard(chat, number),
+        })
     }
 
-    fn discard(&mut self, chat: &str, number: usize) {
-        let id = self.detach(chat, number);
-        remove_file(&self.file(&id));
-        if generated(&id) {
-            self.index.remove(&format!("support:{id}"));
+    fn discard(&mut self, chat: &str, number: usize) -> bool {
+        let (id, persisted) = self.detach(chat, number);
+        if let Err(e) = std::fs::remove_file(self.file(&id)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("Failed to delete a card file");
+                return false;
+            }
         }
+        persisted
     }
 
-    fn detach(&mut self, chat: &str, number: usize) -> String {
+    fn detach(&mut self, chat: &str, number: usize) -> (String, bool) {
         let persona = self.persona(chat);
         let mut ids = self.ids(chat);
         let id = ids.remove(number - 1);
-        // A crash mid-removal must never select the next card in the list.
-        if persona >= number {
-            self.set_persona_unchecked(chat, 0);
-        }
-        self.set_ids(chat, &ids);
         self.cache.remove(&id);
-        if persona > number {
-            self.set_persona_unchecked(chat, persona - 1);
+        // Keep numbering, selection and support consistent across a crash.
+        let persisted = self
+            .index
+            .update(|index| {
+                if persona == number {
+                    index.remove(&persona_key(chat));
+                } else if persona > number {
+                    index.insert(persona_key(chat), (persona - 1).to_string());
+                }
+                if ids.is_empty() {
+                    index.remove(&cards_key(chat));
+                } else {
+                    index.insert(cards_key(chat), ids.join(","));
+                }
+                index.remove(&format!("support:{id}"));
+            })
+            .is_ok();
+        if !persisted {
+            eprintln!("Failed to persist character removal");
         }
-        id
+        (id, persisted)
     }
 
     /// The picked persona number (0 = none).
@@ -512,18 +550,11 @@ fn persona_key(chat: &str) -> String {
     format!("persona:{}", chat)
 }
 
-fn remove_file(path: &Path) {
-    if let Err(e) = std::fs::remove_file(path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("Failed to delete a card file: {}", e);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::prelude::*;
+    use std::path::Path;
 
     fn card_png(name: &str) -> Vec<u8> {
         let json = format!(r#"{{"spec":"chara_card_v2","data":{{"name":"{}"}}}}"#, name);
@@ -543,6 +574,65 @@ mod tests {
         let dir = format!("/tmp/signal-bot-cards-{}-{}", name, std::process::id());
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn card_commands_require_a_whole_selector_in_the_addressed_chat() {
+        use crate::{chat_command, Command};
+        let dir = temp_dir("prose");
+        let mut cards = CardStore::open(&dir, "secret");
+        cards.add("a", &card_png("Silver Bell")).unwrap();
+        let parse = |text, room, store: &mut CardStore| {
+            chat_command(text, &None, store, room, || vec!["Silver Fox".into()])
+        };
+        assert!(
+            matches!(parse("use silver fox", "a", &mut cards), Command::Use(name) if name == "Silver Fox")
+        );
+        for text in [
+            "Persona off? What an odd phrase.",
+            "Persona 0 was the last command.",
+            "Persona Silver Bell sings.",
+            "Remove character Silver Bell from the story.",
+            "Export characteristically small files.",
+            "Help me understand this.",
+            "Models of the solar system",
+            "Useful work",
+            "Use the other one",
+            "Imagine \u{fffc}",
+            "Search \u{fffc}",
+            "Connection issues?",
+            "Summary of my day:",
+        ] {
+            assert!(matches!(parse(text, "a", &mut cards), Command::Unknown));
+        }
+        assert!(matches!(
+            parse("persona Silver Bell", "b", &mut cards),
+            Command::Unknown
+        ));
+        assert!(matches!(
+            parse("persona silver bell", "a", &mut cards),
+            Command::Persona(Some(_))
+        ));
+        assert!(matches!(
+            parse("export character silver bell", "a", &mut cards),
+            Command::ExportCharacter(Some(_))
+        ));
+        assert!(matches!(
+            parse("remove character silver bell", "a", &mut cards),
+            Command::RemoveCharacter(Some(_))
+        ));
+        assert!(
+            matches!(parse("persona 0", "b", &mut cards), Command::Persona(Some(s)) if s == "0")
+        );
+        assert!(matches!(
+            parse("\u{fffc} search bike \u{fffc} parts", "a", &mut cards),
+            Command::Search(query) if query.split_whitespace().eq(["bike", "parts"])
+        ));
+        assert!(matches!(
+            parse("\u{fffc} imagine \u{fffc} a red kite", "a", &mut cards),
+            Command::Imagine(prompt) if prompt == "a red kite"
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -569,6 +659,28 @@ mod tests {
         }
         assert_eq!(CardStore::open(&dir, "wrong").count("g1"), 0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_index_write_cannot_publish_a_card_or_confirm_erasure() {
+        let dir = temp_dir("write_error");
+        let mut cards = CardStore::open(&dir, "s");
+        cards.add("g", &card_png("First")).unwrap();
+        cards.set_persona("g", 1).unwrap();
+        // Even when running as root, the temporary index cannot overwrite a directory.
+        std::fs::create_dir(Path::new(&dir).join("index.tmp")).unwrap();
+        assert!(cards.add("g", &card_png("Second")).is_err());
+        assert_eq!(cards.count("g"), 1);
+        assert_eq!(cards.active("g").unwrap().name, "First");
+        assert!(!cards.remove("g", 1).unwrap().erased);
+        assert!(cards.active("g").is_none());
+        assert_eq!(cards.count("g"), 0);
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "card")));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -615,7 +727,7 @@ mod tests {
                 write_sealed(&cards.file(&id), "s", bytes).unwrap();
                 id
             });
-            cards.set_ids(chat, &ids);
+            cards.index.set(&cards_key(chat), &ids.join(","));
             cards.set_persona(chat, selection).unwrap();
         }
         let legacy = cards.selected_id("g").unwrap();
@@ -654,7 +766,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        a.insert("g", reply.clone());
+        a.insert("g", reply.clone().authored());
         let g = a.graph("g");
         let said = g.spoken_by(&["writer"], retention::now(), 10);
         cards.add_mimic("g", &card_png("Early"), g, &said).unwrap();
@@ -681,6 +793,99 @@ mod tests {
     }
 
     #[test]
+    fn identical_sketches_keep_independent_caption_and_quote_dependencies() {
+        let dir = temp_dir("identical");
+        let mut cards = CardStore::open(&dir, "s");
+        let mut archive = Archive::default();
+        let quote = crate::channel::Quote {
+            id: 1,
+            author: "other".into(),
+            text: String::new(),
+        };
+        for (i, writer) in ["other", "first", "second"].into_iter().enumerate() {
+            let mut m = Message {
+                group_id: Some("g".into()),
+                sender: writer.into(),
+                timestamp: i as i64 + 1,
+                text: format!("Caption {i}"),
+                quote: (i == 1).then(|| quote.clone()),
+                ..Default::default()
+            }
+            .authored();
+            m.note_images(&["private observation".into()]);
+            archive.insert("g", m);
+        }
+        let g = archive.graph("g");
+        let sample = |writer| g.spoken_by(&[writer], retention::now(), 15);
+        let first = sample("first");
+        let second = sample("second");
+        assert_eq!(first[0].0.as_ref().unwrap().text, "Caption 0");
+        let png = card_png("Same");
+        let mut stale = first.clone();
+        stale[0].0.as_mut().unwrap().text.push('!');
+        assert!(cards.add_mimic("g", &png, g, &stale).is_err());
+        assert_eq!(cards.add_mimic("g", &png, g, &first).unwrap().number, 1);
+        assert!(cards.add_mimic("g", &png, g, &first).unwrap().duplicate);
+        assert_eq!(cards.add_mimic("g", &png, g, &second).unwrap().number, 2);
+        assert!(crate::resolve_card(&mut cards, "g", "Same").is_err());
+        assert_eq!(crate::resolve_card(&mut cards, "g", "2").unwrap(), 2);
+        let second_id = cards.ids("g")[1].clone();
+        archive.change("g", retention::Change::Delete(quote));
+        cards.revalidate("g", archive.chats.get("g"));
+        assert_eq!(cards.ids("g"), [second_id]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restored_voice_expires_with_the_last_eligible_quote_path() {
+        let dir = temp_dir("quote_paths");
+        let mut cards = CardStore::open(&dir, "s");
+        let mut archive = Archive::default();
+        let now = retention::now();
+        let quote = |ts| crate::channel::Quote {
+            id: ts,
+            author: "writer".into(),
+            text: String::new(),
+        };
+        let post = |a: &mut Archive, offset, ttl, parent: Option<i64>| {
+            a.insert(
+                "g",
+                Message {
+                    group_id: Some("g".into()),
+                    sender: "writer".into(),
+                    timestamp: now + offset,
+                    text: format!("line {offset}"),
+                    ttl: Some(ttl),
+                    quote: parent.map(|t| quote(now + t)),
+                    ..Default::default()
+                }
+                .authored(),
+            );
+        };
+        post(&mut archive, 0, 0, None);
+        post(&mut archive, 1, 60, Some(0));
+        archive.forget("g");
+        post(&mut archive, 2, 0, Some(1));
+        post(&mut archive, 3, 120, Some(0));
+        let g = archive.graph("g");
+        let said = g.spoken_by(&["writer"], now, 10);
+        // Only the restored original is sampled. The other messages grant
+        // visibility, but are not part of the synthesized text.
+        cards
+            .add_mimic("g", &card_png("Restored"), g, &said[..1])
+            .unwrap();
+        cards.set_persona("g", 1).unwrap();
+        assert_eq!(cards.selected_deadline("g"), now + 120_003);
+        archive.change("g", retention::Change::Delete(quote(now + 3)));
+        assert!(!cards.revalidate("g", archive.chats.get("g")));
+        assert_eq!(cards.selected_deadline("g"), now + 60_001);
+        archive.expire(now + 60_001);
+        assert!(cards.revalidate("g", archive.chats.get("g")));
+        assert_eq!(cards.count("g"), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn timed_parent_limits_voice_and_stale_samples_are_rejected() {
         let dir = temp_dir("timed");
         let mut cards = CardStore::open(&dir, "s");
@@ -695,7 +900,8 @@ mod tests {
                 text: "question".into(),
                 ttl: Some(60),
                 ..Default::default()
-            },
+            }
+            .authored(),
         );
         a.insert(
             "g",
@@ -711,7 +917,8 @@ mod tests {
                     text: String::new(),
                 }),
                 ..Default::default()
-            },
+            }
+            .authored(),
         );
         let g = &a.chats["g"];
         let said = g.spoken_by(&["writer"], now, 10);
@@ -761,7 +968,8 @@ mod tests {
                 sender: "writer".into(),
                 text: "volatile".into(),
                 ..Default::default()
-            },
+            }
+            .authored(),
         );
         let g = &a.chats["g"];
         let mut cards = CardStore::open(&dir, "s");
@@ -811,7 +1019,8 @@ mod tests {
                     quote: (i == 1).then(|| q.clone()),
                     ttl: Some(0),
                     ..Default::default()
-                },
+                }
+                .authored(),
             );
         }
         let make = |cards: &mut CardStore, a: &Archive| {

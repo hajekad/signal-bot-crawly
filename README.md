@@ -34,9 +34,20 @@ through open standards:
 - **In a DM** every allowed sender can talk to the bot without a mention.
 - **In a group** it answers tags and replies to its own messages even without `stay`.
   With `stay` it also answers ordinary conversation once per burst, after four seconds
-  of quiet. Addressing it by name during `stay` skips that wait. It leaves on `shut`
+  of quiet. Addressing it by name during `stay` skips that wait. Stay switches off on `shut`
   or after six quiet minutes. After three replies in a minute it holds the next group answer
   and incorporates new messages while waiting.
+- **Group conversation is real and ongoing.** The character participates as a peer
+  and takes people at face value. Only a persona that explicitly calls for roleplay
+  changes that default. A pause, agreement or completed task doesn't imply
+  anyone is leaving or waiting. An opening
+  address, a mention inside the sentence and a swipe target are separate cues. A swipe
+  doesn't redirect a command addressed to another person.
+- **In ordinary `stay` conversation**, Crawly reads the whole exchange and responds in
+  its own voice. An observation, opinion or reaction can stand on its own. If the last
+  message opens with a Signal tag for someone else, the default swipe stays on the
+  latest message in that burst without an opening tag, when available. A direct
+  question to Crawly still takes priority.
 - **Replies follow a message graph** keyed by chat, author and timestamp. Crawly follows each
   quote back to its oldest known ancestor and distinguishes sibling branches from mentions.
   Nearest context uses shortest paths with cost `1 / strength` per hop. A quote contributes
@@ -57,8 +68,9 @@ through open standards:
   seconds. Messages arriving before delivery update one private draft.
 - **It uses tools on its own.** Ask "what's on at the cinema tonight", "draw us as pirates" or
   "call me at 7", and it searches, draws or plans the call itself. No commands needed.
-- **Its name** is the bot account's Signal profile name. With a persona picked, it answers to
-  the persona's name first.
+- **Its name** is the Signal profile name set by the self-hoster, with `BOT_NAME`
+  as the fallback. Every model, tool turn, call and memory reader speaks for
+  that same account. A persona adds a voice and another name it answers to.
 
 ### Seeing
 
@@ -308,15 +320,24 @@ Built for small groups of friends who don't want their chats anywhere they didn'
   replay::synthetic_group -- --ignored --nocapture` (Ollama, `dolphin3:latest`).
 - **Personas from chat** (`MIMIC=everyone` by default): anyone can use `mimic me` or
   `mimic @someone` with a Signal mention. Only this chat's visible messages are used,
-  with a minimum of 15 distinct text samples and up to 300 from the person.
-  Repeated passages count once for sampling, with only explicit quotes treated
-  as replies. The card builder looks for habits across independent situations.
+  with a minimum of **15 distinct messages** and up to 300 from that person.
+  At `14/15`, one more distinct message is needed. Text and authored captions
+  count; quotes from others, bare tags, reactions and media descriptions don't.
+  `forget` hides the old messages. An explicit Signal reply can bring back
+  that branch's surviving ancestors, never the rest of the chat. You can
+  swipe on the original and send `mimic me` as the reply. The command itself
+  doesn't count as a writing sample.
+  Crawly samples across the visible history, including recent corrections
+  and different reply partners. It measures writing habits locally and asks
+  the chat's model for original example exchanges and optional topical lore.
+  [How the card builder selects and checks evidence](MEMORY.md#building-a-writing-voice).
   With `self`, people can only make a persona of themselves; with `admins`, explicitly
   listed owners can also make one of anyone in the chat. Every mode uses this chat alone.
   A generated card depends on its samples and their quoted parents. It is retired if
   support changes, expires, is deleted or becomes hidden by `forget`. On restart the
   sources must still be available. Older generated cards without provenance are removed
-  from selection but kept sealed. A previously exported file can't be recalled.
+  from selection but kept sealed. If cards share a name, select by number.
+  A previously exported file can't be recalled.
 - **No identifiers to models.** Phone numbers and UUIDs are replaced by display names, and any
   phone number left in a prompt is redacted. Logs never contain message content, prompts,
   numbers or group names.

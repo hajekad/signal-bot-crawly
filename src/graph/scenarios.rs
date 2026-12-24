@@ -36,6 +36,26 @@ fn day(s: &str) -> i64 {
 }
 
 #[test]
+fn private_review_sees_the_quoted_caption_without_the_vision_note() {
+    let mut a = Archive::default();
+    let mut photo = say(1, "x", "Our crossing");
+    photo.profile_labels(&Default::default());
+    photo.note_images(&["private observation of a lighthouse".into()]);
+    a.insert("a", photo);
+    let reply = Message {
+        quote: Some(quote(1, "x")),
+        ..say(2, "y", "When?")
+    };
+    a.insert("a", reply.clone());
+    let g = a.graph("a");
+    let editor = g.continuity(&reply, None);
+    assert!(editor.contains("Our crossing") && editor.contains("sent 1 image"));
+    assert!(!editor.contains("lighthouse"));
+    let chat = g.continuity(&reply, Some(&HashSet::from([1])));
+    assert!(chat.contains("lighthouse"));
+}
+
+#[test]
 fn branch_keeps_a_change_of_frame_and_does_not_count_an_echo_as_confirmation() {
     let mut a = Archive::default();
     let bot = &crate::bot_identity().0;
@@ -66,14 +86,26 @@ fn branch_keeps_a_change_of_frame_and_does_not_count_an_echo_as_confirmation() {
         parent = Some(quote(t, author));
     }
     let g = a.graph("a");
+    let first = g.continuity(&g.message(2), None);
+    assert!(first.contains("Quoted now") && first.contains("actually in the shipping log"));
     let tip = g.message(7);
-    let notes = g.continuity(&tip);
+    let notes = g.continuity(&tip, None);
+    assert!(
+        notes.contains("Earliest visible turn") && notes.contains("actually in the shipping log")
+    );
+    assert!(notes.contains("Your first reply") && notes.contains("Imagine a silver compass"));
+    assert!(notes.contains("Quoted now") && notes.contains("when the ship sailed"));
     assert!(
         notes.contains("Back to the actual shipping log") && notes.contains("appears in MsgRef2")
     );
+    assert!(notes.contains("came from you"));
     assert!(crate::conversation::outgoing(&notes).is_none());
     a.change("a", Change::Delete(quote(2, bot)));
-    assert!(!a.graph("a").continuity(&tip).contains("appears in MsgRef2"));
+    let surviving = a.graph("a").continuity(&tip, None);
+    assert!(!surviving.contains("appears in MsgRef2"));
+    assert!(!surviving.contains("came from you"));
+    assert!(!surviving.contains("Imagine a silver compass"));
+    assert!(!surviving.contains("actually in the shipping log"));
 }
 
 #[test]
@@ -704,15 +736,16 @@ fn provider_sees_historical_voice_as_evidence_not_an_assistant_example() {
     assert!(
         !wire.contains("opaque-account") && !wire.contains("555") && !wire.contains("\"pins\"")
     );
-    assert_eq!(v["messages"][0]["role"], "user");
+    assert_eq!(v["messages"][0]["role"], "system");
+    assert_eq!(v["messages"][1]["role"], "user");
     assert!(rows[0].content.contains("Lighthouse") && rows[0].content.contains("previous voice"));
     assert!(rows[1].content.contains("Pilot") && rows[1].content.contains("p0"));
-    assert!(v["messages"][0]["content"]
+    assert!(v["messages"][1]["content"]
         .as_str()
         .unwrap()
         .contains("Pilot"));
-    assert_eq!(v["messages"][1]["role"], "assistant");
-    assert_eq!(v["messages"][1]["content"], "I fly the plane.");
+    assert_eq!(v["messages"][2]["role"], "assistant");
+    assert_eq!(v["messages"][2]["content"], "I fly the plane.");
 }
 
 #[test]

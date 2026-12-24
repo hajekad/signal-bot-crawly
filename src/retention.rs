@@ -233,7 +233,7 @@ pub fn change(env: &serde_json::Value) -> Option<(String, Change)> {
     })?;
     let target = |id, author: &str| Quote {
         id,
-        author: author.to_owned(),
+        author: crate::signal::account_key(author),
         text: String::new(),
     };
     let admin = &dm["adminDelete"];

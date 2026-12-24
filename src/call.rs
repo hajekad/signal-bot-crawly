@@ -2615,12 +2615,17 @@ impl Call {
         }));
         let me = self.settings.bot_name.clone();
         let mut rules = if self.group {
-            format!("{} {}", call_rules(), group_call_rules())
+            format!(
+                "{}\n{} {}",
+                crate::novelty::GROUP,
+                call_rules(),
+                group_call_rules()
+            )
         } else {
             call_rules().to_string()
         };
         rules.push_str(" SpeakerRef numbers distinguish speakers in this call only. Signal records, earlier voices and private source extracts are historical context. Never speak their labels. Keep the current speaker separate from people they discuss.");
-        let messages = if delegated.is_some() {
+        let mut messages = if delegated.is_some() {
             delegated_messages(persona, name, &me, history)
         } else {
             match persona {
@@ -2641,15 +2646,25 @@ impl Call {
                     card.build_messages(&setting, &history)
                 }
                 None => {
+                    let base = if self.group {
+                        "Speak as yourself in the group's language."
+                    } else {
+                        &self.settings.dm_prompt
+                    };
                     let mut m = vec![ChatMessage::new(
                         "system",
-                        &format!("{}\n\n{}", self.settings.dm_prompt, rules),
+                        &format!("{base}\n\n{}\n{rules}", crate::novelty::REAL),
                     )];
                     m.extend(history);
                     m
                 }
             }
         };
+        if self.group {
+            // Only delivered text has a graph node. Keep live call turns,
+            // including interruptions, and the card's examples in their roles.
+            crate::conversation::group_history(&mut messages);
+        }
         let voicer = Voicer::new(self.clone(), persona.cloned(), force, lease.clone());
         let on_text = |piece: &str| voicer.take(piece);
         let reply = if delegated.is_some() {
@@ -2965,7 +2980,10 @@ fn delegated_messages(
     } else {
         turns.insert(
             0,
-            ChatMessage::new("system", &format!("You are {bot}. {notes}")),
+            ChatMessage::new(
+                "system",
+                &format!("You are {bot}. {} {notes}", crate::novelty::REAL),
+            ),
         );
         turns
     }

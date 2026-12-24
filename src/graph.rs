@@ -24,6 +24,7 @@ mod recall;
 #[cfg(test)]
 mod scenarios;
 pub mod space;
+mod writing;
 
 #[derive(Default)]
 pub struct Archive {
@@ -884,16 +885,18 @@ impl Graph {
             .get(id)
             .map_or_else(|| name.into(), |n| format!("{name} (p{n})"))
     }
+    /// Keep a stable chat-local speaker even in compact menus, where a
+    /// display name alone could conflate two accounts.
+    pub fn speaker(&self, m: &Message) -> String {
+        self.person(identity(m), sender_label(m))
+    }
+
     pub fn header(&self, m: &Message) -> String {
         let label = self
             .id(m)
             .map(|id| format!("MsgRef{id} "))
             .unwrap_or_default();
-        let mut header = format!(
-            "{label}{} at {}",
-            self.person(identity(m), sender_label(m)),
-            m.timestamp
-        );
+        let mut header = format!("{label}{} at {}", self.speaker(m), m.timestamp);
         if let Some(o) = m.original.as_ref().filter(|o| o.images > 0) {
             header.push_str(&format!(" sent {} image(s)", o.images));
         }
@@ -917,9 +920,17 @@ impl Graph {
                     q.id
                 ));
             } else {
-                let who = self.person(&q.author, person_name(Some(&q.author)));
+                // A missing parent still carries its author, not its addressee.
+                // Never turn a withheld identifier into a display name.
+                let author = if q.author == identity(m) {
+                    "the speaker's own message"
+                } else if q.author == bot_identity().0 {
+                    "your message"
+                } else {
+                    "another participant's message"
+                };
                 header.push_str(&format!(
-                    " replying to {who} at {} (original unavailable)",
+                    " quoting {author} at {} (original unavailable)",
                     q.id
                 ));
             }
@@ -930,7 +941,14 @@ impl Graph {
                 .iter()
                 .map(|t| self.person(&t.uuid, person_name(Some(&t.name))))
                 .collect::<Vec<_>>();
-            header.push_str(&format!(" tagging {}", tags.join(", ")));
+            if m.opening_tag().is_some() {
+                header.push_str(&format!(" opening with {}", tags[0]));
+                if tags.len() > 1 {
+                    header.push_str(&format!(" also mentioning {}", tags[1..].join(", ")));
+                }
+            } else {
+                header.push_str(&format!(" tagging {}", tags.join(", ")));
+            }
         }
         format!("[Signal: {header}]")
     }
@@ -1338,51 +1356,6 @@ impl Graph {
         nearby
     }
 
-    /// What `who` said in this chat that is still visible and unexpired, oldest first, each
-    /// with its explicit quote, never a guess based on adjacency. Take the
-    /// newest distinct samples so one looping exchange cannot fill the card.
-    pub fn spoken_by(
-        &self,
-        who: &[&str],
-        now: i64,
-        limit: usize,
-    ) -> Vec<(Option<Message>, Message)> {
-        let live = |id: &usize, m: &Message| {
-            self.visible(*id)
-                && !self.session_deliveries.contains(id)
-                && retention::deadline(m) > now
-        };
-        let mut said = Vec::new();
-        let mut seen = crate::novelty::Evidence::default();
-        for (&id, m) in self.nodes.iter().rev() {
-            if said.len() >= limit {
-                break;
-            }
-            if !live(&id, m) {
-                continue;
-            }
-            if who.contains(&identity(m))
-                && self.phrases.get(&id).is_none_or(|keys| seen.adds(keys))
-            {
-                let answered = self
-                    .parent(id)
-                    .filter(|p| *p != id && self.nodes.get(p).is_some_and(|pm| live(p, pm)));
-                said.push((answered, id));
-            }
-        }
-        let written = |id| {
-            let mut message = self.message(id);
-            if message.has_visual_media() {
-                message.restrict_to_original()?;
-            }
-            (!message.text.trim().is_empty()).then_some(message)
-        };
-        said.into_iter()
-            .rev()
-            .filter_map(|(answered, id)| Some((answered.and_then(written), written(id)?)))
-            .collect()
-    }
-
     /// Reindex for the shared space, never exposing Signal IDs. Dormant
     /// records are counted separately and cannot contribute forces.
     pub fn shape(&self, now: i64) -> (usize, usize) {
@@ -1679,7 +1652,8 @@ mod tests {
                     }
                     .into(),
                     ..Default::default()
-                },
+                }
+                .authored(),
             );
         }
         let g = a.graph("room");
@@ -1694,18 +1668,21 @@ mod tests {
     #[test]
     fn spoken_by_pairs_each_message_with_what_it_answered() {
         let mut archive = Archive::default();
-        let say = |timestamp: i64, who: &str, text: &str, quote: Option<i64>| Message {
-            group_id: Some("g".into()),
-            timestamp,
-            text: text.into(),
-            sender: who.into(),
-            sender_uuid: Some(who.into()),
-            quote: quote.map(|id| Quote {
-                id,
-                author: "anna".into(),
-                text: String::new(),
-            }),
-            ..Default::default()
+        let say = |timestamp: i64, who: &str, text: &str, quote: Option<i64>| {
+            Message {
+                group_id: Some("g".into()),
+                timestamp,
+                text: text.into(),
+                sender: who.into(),
+                sender_uuid: Some(who.into()),
+                quote: quote.map(|id| Quote {
+                    id,
+                    author: "anna".into(),
+                    text: String::new(),
+                }),
+                ..Default::default()
+            }
+            .authored()
         };
         archive.insert("g", say(1, "anna", "dinner?", None));
         archive.insert("g", say(2, "petr", "pizza", None));

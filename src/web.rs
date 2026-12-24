@@ -20,7 +20,7 @@ const MAX_TEXT_CHARS: usize = 14000;
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
 
 /// The readable text of `url`, or why it couldn't be read.
-pub fn read_page(url: &str) -> Result<String, String> {
+pub fn read_page(url: &str, find: Option<&str>) -> Result<String, String> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(25)))
         .max_redirects(0)
@@ -57,10 +57,7 @@ pub fn read_page(url: &str) -> Result<String, String> {
             continue;
         }
         if status == 403 || status == 429 || status == 503 {
-            return Err(format!(
-                "the site refused (HTTP {}); it blocks automated visitors",
-                status
-            ));
+            return Err(format!("the site refused this request (HTTP {status})"));
         }
         if !(200..300).contains(&status) {
             return Err(format!("HTTP {}", status));
@@ -87,15 +84,15 @@ pub fn read_page(url: &str) -> Result<String, String> {
             .read_to_end(&mut bytes)
             .map_err(|e| format!("reading the page failed ({})", e))?;
         let body = String::from_utf8_lossy(&bytes);
-        let text = if kind.contains("html") || looks_like_html(&body) {
-            html_to_text(&body)
+        let text = if kind.contains("html") || (kind.is_empty() && looks_like_html(&body)) {
+            page_text(&body, Some(&current))
         } else {
-            collapse(&body)
+            body.into_owned()
         };
-        let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
         if text.trim().is_empty() {
             return Err("the page has no readable text (it may need JavaScript)".to_string());
         }
+        let text = excerpt(&text, find)?;
         return Ok(if current != url.trim() {
             format!("(Opened {})\n{}", current, text)
         } else {
@@ -103,6 +100,36 @@ pub fn read_page(url: &str) -> Result<String, String> {
         });
     }
     Err("too many redirects".to_string())
+}
+
+fn excerpt(page: &str, find: Option<&str>) -> Result<String, String> {
+    let start = match find.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(needle) => {
+            let at = page
+                .find(needle)
+                .ok_or("that exact text wasn't found on the readable page")?;
+            page[..at]
+                .char_indices()
+                .rev()
+                .nth(119)
+                .map_or(0, |(i, _)| i)
+        }
+        None => 0,
+    };
+    let rest = &page[start..];
+    let end = rest
+        .char_indices()
+        .nth(MAX_TEXT_CHARS)
+        .map_or(rest.len(), |(i, _)| i);
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str("[Excerpt starts partway through the page]\n");
+    }
+    out.push_str(&rest[..end]);
+    if end < rest.len() {
+        out.push_str("\n[Excerpt ends here. Use read_page with find to inspect a specific part.]");
+    }
+    Ok(out)
 }
 
 /// The system resolver, keeping only public addresses; with none left the host "doesn't
@@ -232,6 +259,10 @@ fn join_url(base: &str, location: &str) -> String {
     if location.starts_with("http://") || location.starts_with("https://") {
         return location.to_string();
     }
+    let base = base.split(['?', '#']).next().unwrap_or(base);
+    if location.starts_with('?') {
+        return format!("{base}{location}");
+    }
     let scheme_end = base.find("://").map(|i| i + 3).unwrap_or(0);
     let origin_end = base[scheme_end..]
         .find('/')
@@ -241,14 +272,30 @@ fn join_url(base: &str, location: &str) -> String {
         let scheme = &base[..scheme_end];
         return format!("{}{}", scheme, rest);
     }
-    if location.starts_with('/') {
-        return format!("{}{}", &base[..origin_end], location);
+    let path = if location.starts_with('/') {
+        location.to_owned()
+    } else {
+        let dir = base[origin_end..]
+            .rsplit_once('/')
+            .map_or("", |(dir, _)| dir);
+        format!("{dir}/{location}")
+    };
+    // Resolve literal path segments, leaving escaped data and queries intact.
+    let (path, suffix) = path.split_at(path.find(['?', '#']).unwrap_or(path.len()));
+    let mut resolved = Vec::new();
+    for segment in path[1..].split('/') {
+        match segment {
+            "." => (),
+            ".." => {
+                resolved.pop();
+            }
+            other => resolved.push(other),
+        }
     }
-    let dir_end = base
-        .rfind('/')
-        .filter(|&i| i >= origin_end)
-        .unwrap_or(origin_end);
-    format!("{}/{}", &base[..dir_end], location)
+    if path.ends_with("/.") || path.ends_with("/..") {
+        resolved.push("");
+    }
+    format!("{}/{}{suffix}", &base[..origin_end], resolved.join("/"))
 }
 
 fn looks_like_html(s: &str) -> bool {
@@ -261,7 +308,89 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 }
 
 /// Title, description, JSON-LD and the visible text of an HTML page.
-pub fn html_to_text(html: &str) -> String {
+#[cfg(test)]
+fn html_to_text(html: &str) -> String {
+    page_text(html, None)
+}
+
+/// Keep a bounded set of actual destinations. Prefer children of the
+/// current page over site-wide navigation. These are data for the current
+/// answer, not automatic requests or permission to invent other paths.
+fn navigation(base: &str, body: &str) -> String {
+    static HREF: OnceLock<Regex> = OnceLock::new();
+    let Ok(origin) = base.parse::<ureq::http::Uri>() else {
+        return String::new();
+    };
+    let path = origin.path().trim_end_matches('/');
+    let mut links = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for cap in re(
+        &HREF,
+        r#"(?is)<(?:a|link)(?:\s[^>]*?)?\shref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'<>]+))[^>]*>"#,
+    )
+    .captures_iter(body)
+    .take(1024)
+    {
+        // Source hosts also publish a machine-readable patch as an
+        // alternate representation. Ignore stylesheets, icons and preloads.
+        let alternate = cap[0].as_bytes()[1].eq_ignore_ascii_case(&b'l');
+        if alternate {
+            let tag = cap[0].to_ascii_lowercase();
+            if !tag.contains("rel=\"alternate\"")
+                || !(tag.contains("type=\"text/x-diff\"") || tag.contains("type=\"text/x-patch\""))
+            {
+                continue;
+            }
+        }
+        let raw = cap.iter().skip(1).flatten().next().unwrap().as_str();
+        let href = decode_entities(raw.split('#').next().unwrap_or("").trim());
+        if href.is_empty()
+            || href.len() > 400
+            || href.contains(['\\', '"', '\'', '<', '>', '`', '[', ']', '(', ')'])
+            || href.contains(char::is_whitespace)
+            || href.ends_with(['.', ',', ';', ':', '!', '?'])
+            || href
+                .split('/')
+                .next()
+                .is_some_and(|s| s.contains(':') && !matches!(s, "http:" | "https:"))
+        {
+            continue;
+        }
+        let url = join_url(base, &href);
+        let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+            continue;
+        };
+        if uri.scheme() != origin.scheme()
+            || uri.authority() != origin.authority()
+            || uri.authority().is_none_or(|a| a.as_str().contains('@'))
+            || uri.path_and_query() == origin.path_and_query()
+            || !seen.insert(url.clone())
+        {
+            continue;
+        }
+        // A commit is often a sibling of the history listing. Prefer
+        // nearby paths, preserving document order at equal depth.
+        let shared = uri
+            .path()
+            .split('/')
+            .zip(path.split('/'))
+            .take_while(|(a, b)| a == b)
+            .count();
+        links.push(((!alternate, std::cmp::Reverse(shared)), url));
+    }
+    links.sort_by_key(|(other, _)| *other);
+    let mut list = String::new();
+    for (_, url) in links {
+        if list.len() + url.len() > 1750 {
+            break;
+        }
+        list.push('\n');
+        list.push_str(&url);
+    }
+    list
+}
+
+fn page_text(html: &str, base: Option<&str>) -> String {
     static TITLE: OnceLock<Regex> = OnceLock::new();
     static META: OnceLock<Regex> = OnceLock::new();
     static LDJSON: OnceLock<Regex> = OnceLock::new();
@@ -302,9 +431,17 @@ pub fn html_to_text(html: &str) -> String {
     let body = re(&COMMENT, r"(?s)<!--.*?-->").replace_all(html, " ");
     let body = re(
         &DROP,
-        r"(?is)<(script|style|noscript|svg|template|head|iframe|canvas)\b[^>]*>.*?</(script|style|noscript|svg|template|head|iframe|canvas)\s*>",
+        r"(?is)<(script|style|noscript|svg|template|iframe|canvas)\b[^>]*>.*?</(script|style|noscript|svg|template|iframe|canvas)\s*>",
     )
     .replace_all(&body, " ");
+    if let Some(base) = base {
+        let links = navigation(base, &body);
+        if !links.is_empty() {
+            out.insert(0, format!("Links on this page (read_page):{links}"));
+        }
+    }
+    static HEAD: OnceLock<Regex> = OnceLock::new();
+    let body = re(&HEAD, r"(?is)<head\b[^>]*>.*?</head\s*>").replace_all(&body, " ");
     let body = re(
         &BREAK,
         r"(?i)<(br|/p|/div|/li|/h[1-6]|/tr|/section|/article|/header|/footer|/ul|/ol|/dl|/dt|/dd|/table|/blockquote|hr)\b[^>]*>",
@@ -373,6 +510,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_long_patch_can_be_read_at_an_exact_match_without_claiming_full_coverage() {
+        let patch = format!("{}diff --git a/lib.rs\n+added\n-removed", "ž".repeat(16503));
+        let first = excerpt(&patch, None).unwrap();
+        assert!(first.contains("Excerpt ends") && !first.contains("lib.rs"));
+        let tail = excerpt(&patch, Some("diff --git a/lib.rs")).unwrap();
+        assert!(tail.contains("Excerpt starts") && tail.ends_with("+added\n-removed"));
+        assert!(excerpt(&patch, Some("another file")).is_err());
+    }
+
+    #[test]
+    fn public_page_navigation_keeps_repository_and_pull_links_in_the_tool_result() {
+        let html = format!(
+            r#"<head><link rel="alternate" type="text/x-diff" href="/org/repo/pull/1.diff">
+            <link rel="stylesheet" href="/assets.css"></head>
+            <script><a href="/fake"></a></script><!--<a href="/hidden">-->
+            <a href="/login">Sign in</a>
+            <a class="tab" href="/org/repo/pulls">Pull requests</a>
+            <a href='/org/repo/commits/main/'>History</a>
+            <a href="/org/repo/commits/main/#top">History</a>
+            <a href='//other.example/path'>Other</a>
+            <a href="javascript:foo()">Other</a>
+            <a href="https://a.example@b.example/x">Other</a>
+            <a href="/org/repo/pull/1/files?x=a&amp;y=b">Files</a>
+            <a href="commits">Commits</a>{}"#,
+            "long page ".repeat(2000)
+        );
+        let text = page_text(&html, Some("https://a.example/org/repo/pull/1"));
+        let first = &text[..MAX_TEXT_CHARS];
+        assert!(first.contains("https://a.example/org/repo/pull/1.diff"));
+        assert!(!first.contains("assets.css"));
+        assert!(first.contains("https://a.example/org/repo/pull/1/files?x=a&y=b"));
+        assert!(first.contains("https://a.example/org/repo/pull/commits"));
+        assert!(first.contains("https://a.example/org/repo/pulls"));
+        assert_eq!(first.matches("/commits/main/").count(), 1);
+        assert!(first.find("/files?") < first.find("/login"));
+        for absent in [
+            "fake",
+            "hidden",
+            "other.example",
+            "javascript:",
+            "b.example",
+        ] {
+            assert!(!first.contains(absent));
+        }
+    }
+
+    #[test]
     fn test_html_to_text_keeps_content_and_data() {
         let html = r#"<!doctype html><html><head><title>Saab 9-3 2.0T &amp; more</title>
             <meta name="description" content="Cabrio, 150 PS">
@@ -435,6 +619,14 @@ mod tests {
 
     #[test]
     fn test_redirect_targets() {
+        assert_eq!(
+            join_url("https://a.cz/x/y/z?a", ".././b?x=../y"),
+            "https://a.cz/x/b?x=../y"
+        );
+        assert_eq!(
+            join_url("https://a.cz/x/y?old", "?new"),
+            "https://a.cz/x/y?new"
+        );
         assert_eq!(join_url("https://a.cz/x/y?z", "/b"), "https://a.cz/b");
         assert_eq!(join_url("https://a.cz/x/y", "c"), "https://a.cz/x/c");
         assert_eq!(join_url("https://a.cz/x", "//b.de/q"), "https://b.de/q");
@@ -483,7 +675,7 @@ mod live {
             .unwrap_or_default()
             .split_whitespace()
         {
-            match super::read_page(url) {
+            match super::read_page(url, None) {
                 Ok(t) => println!(
                     "OK {} chars: {}",
                     t.len(),

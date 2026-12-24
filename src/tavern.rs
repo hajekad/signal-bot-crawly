@@ -17,12 +17,10 @@ use regex::{Captures, Regex, RegexBuilder};
 use serde_json::Value;
 use std::sync::OnceLock;
 
-const DEFAULT_MAIN_PROMPT: &str =
-    "Write {{char}}'s next reply in a fictional chat between {{char}} and {{user}}.";
+const DEFAULT_MAIN_PROMPT: &str = "Reply as {{char}} to {{user}} on Signal.";
 // The current speaker is identified in each turn. Rotating the group member
 // here would invalidate the entire cached character definition and history.
-const DEFAULT_MAIN_PROMPT_GROUP: &str = "Write {{char}}'s next message in the group. \
-     Follow the character's own style and scenario.";
+const DEFAULT_MAIN_PROMPT_GROUP: &str = "Speak as {{char}} in this Signal group.";
 /// Messages scanned for lorebook keys when the book doesn't set `scan_depth`
 const DEFAULT_SCAN_DEPTH: usize = 4;
 const MAX_RECURSION_PASSES: usize = 3;
@@ -747,7 +745,13 @@ fn key_matches(e: &Entry, key: &str, text: &str) -> bool {
     if !e.whole_words {
         return text.contains(&key);
     }
-    text.match_indices(&key).any(|(i, _)| {
+    contains_whole_key(&text, &key)
+}
+
+/// For generated lore, check the literal trigger against the originals
+/// with the same word boundaries used later during card activation.
+pub fn contains_whole_key(text: &str, key: &str) -> bool {
+    text.match_indices(key).any(|(i, _)| {
         let before = text[..i].chars().next_back();
         let after = text[i + key.len()..].chars().next();
         !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
@@ -842,7 +846,11 @@ impl Card {
             scenario = join_nonempty(&[&scenario, extra], "\n");
         }
 
-        let mut parts: Vec<String> = vec![main];
+        let mut parts: Vec<String> = vec![
+            crate::novelty::REAL.into(),
+            crate::novelty::PERSONA.into(),
+            main,
+        ];
         parts.extend(at(Position::BeforeChar).into_iter().map(str::to_string));
         parts.extend(at(Position::BeforeDesc).into_iter().map(str::to_string));
         parts.push(apply_macros(&self.description, &m));
@@ -1200,7 +1208,7 @@ mod tests {
         let msgs = c.build_messages(&s, &history);
         let def = &msgs[0].content;
         let order = [
-            "fictional chat between Iris and Adam. Stay in character.",
+            "Reply as Iris to Adam on Signal. Stay in character.",
             "Iris studies.",
             "Iris's personality: shy",
             "Scenario: Dorm.",

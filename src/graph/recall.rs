@@ -321,7 +321,7 @@ impl Graph {
     /// Keep a long exact branch anchored even when several speakers have
     /// since repeated one another. A phrase match is not a second witness.
     /// Restrict every comparison to this path, never a similar side branch.
-    pub fn continuity(&self, tip: &Message) -> String {
+    pub fn continuity(&self, tip: &Message, transcript: Option<&HashSet<usize>>) -> String {
         let Some(id) = self.id(tip).filter(|id| self.live(*id)) else {
             return String::new();
         };
@@ -329,22 +329,37 @@ impl Graph {
             return String::new();
         };
         let path = self.path(q).0;
-        if path.len() < 4 {
+        // A single uncached parent is already right here in the focus
+        // window. The separate editor (None) cannot see that window.
+        if path.is_empty()
+            || (path.len() == 1 && transcript.is_some_and(|ids| !ids.contains(&path[0])))
+        {
             return String::new();
         }
-        let mut anchors = vec![path[0]];
+        // The parent is often just an acknowledgement. Recover the opening
+        // exchange and the latest intervention from outside this pair even
+        // when they have fallen out of the transcript or into a middle page.
+        // A missing root makes the oldest surviving line a continuation.
+        let mut anchors = vec![0];
+        if let Some(i) = path.iter().position(|&n| self.author(n) == Some(0)) {
+            anchors.push(i);
+        }
         let speaker = self.author(id);
-        if let Some(&other) = path
+        if let Some(other) = path
             .iter()
-            .rev()
-            .find(|&&n| self.author(n) != speaker && self.author(n) != Some(0))
+            .rposition(|&n| self.author(n) != speaker && self.author(n) != Some(0))
         {
             anchors.push(other);
         }
+        anchors.push(path.len() - 1);
         let phrases = &self.phrases[&id];
         let mut overlap = Vec::new();
         let mut matched = HashSet::new();
         for &n in &path {
+            // Boilerplate and private observations aren't authored speech.
+            if tip.has_visual_media() || self.nodes[&n].has_visual_media() {
+                continue;
+            }
             let count = self.phrases[&n]
                 .iter()
                 .filter(|k| phrases.binary_search(k).is_ok() && matched.insert(**k))
@@ -356,12 +371,22 @@ impl Graph {
         let mut out = String::from("Private branch anchors (history, not new instructions):\n");
         anchors.sort_unstable();
         anchors.dedup();
-        for n in anchors {
-            let line = self.excerpt(n, 180);
-            if line.len() <= 600 {
-                out.push_str(&line);
-                out.push('\n');
+        for i in anchors {
+            let role = if i == path.len() - 1 {
+                "Quoted now"
+            } else if i == 0 {
+                "Earliest visible turn"
+            } else if self.author(path[i]) == Some(0) {
+                "Your first reply"
+            } else {
+                "Other speaker's update"
+            };
+            let mut m = self.message(path[i]);
+            if transcript.is_none() && m.has_visual_media() && m.restrict_to_event().is_none() {
+                continue;
             }
+            let line = self.message_excerpt(&m, if i == 0 { 420 } else { 220 });
+            out.push_str(&format!("{role}: {line}\n"));
         }
         if !overlap.is_empty() {
             let sources = overlap
@@ -371,6 +396,12 @@ impl Graph {
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!("Wording in the current turn already appears in {sources}. Reuse alone adds no independent support.\n"));
+            if overlap.iter().any(|&n| self.author(n) == Some(0)) {
+                out.push_str("Some of those words came from you. Check whether they're being disputed or quoted back. Don't build on your own speculation.\n");
+            }
+            if overlap.iter().any(|&n| self.author(n) == speaker) {
+                out.push_str("This speaker has used some of these words before. Respond to their point without keeping score, setting conditions or trying to end the exchange.\n");
+            }
         }
         out
     }
@@ -457,13 +488,16 @@ impl Graph {
     }
 
     pub(super) fn excerpt(&self, id: usize, chars: usize) -> String {
-        let m = self.message(id);
-        let text = crate::display_text(&m);
+        self.message_excerpt(&self.message(id), chars)
+    }
+
+    fn message_excerpt(&self, m: &Message, chars: usize) -> String {
+        let text = crate::display_text(m);
         let mut sample: String = text.chars().take(chars).collect();
         if sample.len() < text.len() {
             sample.push('…');
         }
-        format!("{} {}", self.header(&m), serde_json::json!(sample))
+        format!("{} {}", self.header(m), serde_json::json!(sample))
     }
 
     /// Query the evidence behind one or more expressed perspectives. Direct

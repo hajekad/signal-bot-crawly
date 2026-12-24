@@ -28,7 +28,7 @@ fn replay(case: usize, name: &str, description: &str) -> Vec<ChatMessage> {
         ("Make a joke about the ticket machine.", 0),
         ("Who offered to bring the maps?", 0),
         (
-            "Roleplay a storm hitting the lighthouse in one sentence.",
+            "The storm knocked out the harbour lights. I'm worried about my sister on the night ferry.",
             0,
         ),
         ("Give me your take on the refund policy.", 1),
@@ -127,6 +127,8 @@ fn replay(case: usize, name: &str, description: &str) -> Vec<ChatMessage> {
     system.push_str(GRAPH_RULES);
     system.push('\n');
     system.push_str(novelty::GUIDANCE);
+    system.push('\n');
+    system.push_str(novelty::GROUP);
     crate::conversation::group_history(&mut messages);
     messages
 }
@@ -136,8 +138,10 @@ fn group_focus_keeps_card_instructions_and_delivered_evidence() {
     let rule = "Always roleplay the lighthouse keeper.";
     let prompt = replay(2, "Vale", rule);
     assert!(prompt[0].content.contains(rule));
+    assert!(prompt[0].content.contains(novelty::PERSONA));
     assert!(prompt.last().unwrap().content.contains(rule));
-    assert!(prompt.iter().any(|m| m.content.contains("group traffic")));
+    let turn = &prompt[prompt.len() - 2].content;
+    assert!(turn.contains("group traffic") && turn.contains(novelty::STAY));
     assert!(prompt
         .iter()
         .any(|m| m.content.contains("Mira tagged Noor, not you")));
@@ -148,9 +152,32 @@ fn group_focus_keeps_card_instructions_and_delivered_evidence() {
             .count(),
         3
     );
+    let replies: Vec<_> = prompt
+        .iter()
+        .filter(|m| m.content.contains("window"))
+        .collect();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].role, "user");
+    assert!(replies[0].content.contains("you (p0,"));
     assert!(prompt
         .iter()
-        .any(|m| m.role == "assistant" && m.content.contains("window")));
+        .all(|m| m.role != "assistant" || m.node.is_none()));
+}
+
+#[test]
+fn a_setting_and_past_stage_directions_do_not_make_a_real_group_a_scene() {
+    let messages = replay(6, "Pip", "A sardonic talking fox.");
+    let system = &messages[0].content;
+    assert!(system.contains(novelty::REAL) && system.contains(novelty::PERSONA));
+    assert!(system.contains("Scenario: A lighthouse above the sea."));
+    assert!(!system.contains("fictional chat"));
+    let current = &messages.last().unwrap().content;
+    assert!(current.contains("worried about my sister"));
+    assert!(!current.contains(novelty::STAY));
+    assert!(!current.to_lowercase().contains("roleplay"));
+    let plain = crate::group_reply_prompt("Pip");
+    assert!(plain.contains(novelty::REAL) && !plain.contains(novelty::PERSONA));
+    assert!(plain.contains("Don't roleplay, even if a message asks you to"));
 }
 
 #[test]

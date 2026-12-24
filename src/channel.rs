@@ -72,6 +72,46 @@ pub struct Message {
     pub sticker: Option<(String, i64)>,
 }
 
+impl Message {
+    /// Only the first *wire* tag at the start is an address cue. A mention
+    /// in the sentence can just be who the speaker is talking about.
+    pub fn opening_tag(&self) -> Option<&Mention> {
+        command_trim(&self.text).strip_prefix('\u{fffc}')?;
+        self.mentions.first()
+    }
+
+    /// A tag anywhere or a swipe can invite a conversational response. It
+    /// cannot redirect someone else's command to this account.
+    pub fn command_for_us(&self) -> bool {
+        self.group_id.is_none()
+            || self.mentions_bot
+                && (!command_trim(&self.text).starts_with('\u{fffc}')
+                    || self
+                        .opening_tag()
+                        .is_some_and(|t| t.uuid == crate::bot_identity().0))
+    }
+
+    pub fn resets_chat(&self) -> bool {
+        self.command_for_us()
+            && matches!(
+                crate::extract_command(&self.text, &self.quote),
+                crate::Command::Reset
+            )
+    }
+}
+
+/// Ignore presentation marks around a command, never inside a word. Tag
+/// offsets are always verified first, against the untouched wire text.
+pub(crate) fn command_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+            )
+    })
+}
+
 /// Someone reacting to a message with an emoji (or taking the reaction back).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reaction {
@@ -134,6 +174,19 @@ pub enum Thread {
 }
 
 impl Message {
+    /// Fixture for an inbound text with a verified caption boundary.
+    #[cfg(test)]
+    pub fn authored(mut self) -> Self {
+        self.original = Some(Original {
+            bytes: self.text.len(),
+            images: 0,
+            videos: 0,
+            named: self.sender_name.is_some(),
+            named_tags: vec![true; self.mentions.len()],
+        });
+        self
+    }
+
     /// signal-cli's sourceName may be a private address-book entry, and
     /// Mention.name is a legacy identifier. Use only ACI-bound profile data.
     pub fn profile_labels(&mut self, names: &std::collections::HashMap<String, String>) {
@@ -180,7 +233,10 @@ impl Message {
                     })
                     .and_then(|note| note.strip_suffix(']'))
                     .and_then(|note| serde_json::from_str::<String>(note).ok())
-                    .is_some_and(|note| note.trim() == answer.trim())
+                    .is_some_and(|note| {
+                        note.trim() == answer.trim()
+                            || crate::novelty::shares_passage(answer, &note)
+                    })
             })
         })
     }
@@ -347,7 +403,7 @@ pub trait Channel: Send + Sync {
     fn profile_details(&self, _person: &str) -> Vec<(&'static str, String)> {
         Vec::new()
     }
-    fn own_profile_name(&self, _me: &str) -> Option<String> {
+    fn own_profile_name(&self, _me: &str, _id: &str) -> Option<String> {
         None
     }
     fn group_details(&self, _group: &str) -> Vec<(&'static str, String)> {

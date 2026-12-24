@@ -17,7 +17,7 @@ pub fn parse_reaction(env: &Value, own_ids: &[&str]) -> Option<Reaction> {
     if !r.is_object() {
         return None;
     }
-    let by = first_str(env, &["sourceUuid", "sourceNumber", "source"])?;
+    let by = account_key(&first_str(env, &["sourceUuid", "sourceNumber", "source"])?);
     let own = |id: &str| {
         own_ids
             .iter()
@@ -128,9 +128,12 @@ pub fn bind_dm_history(archive: &crate::graph::Archive) {
 }
 
 pub fn dm_chat(sender: &str, aci: Option<&str>) -> String {
+    let id = aci
+        .or_else(|| is_aci(sender).then_some(sender))
+        .map(account_key);
     match LEGACY_DMS.get() {
-        Some(keys) => keys.chat(sender, aci),
-        None => aci.filter(|id| is_aci(id)).unwrap_or(sender).into(),
+        Some(keys) => keys.chat(sender, id.as_deref()),
+        None => id.filter(|id| is_aci(id)).unwrap_or_else(|| sender.into()),
     }
 }
 
@@ -267,7 +270,9 @@ pub fn envelope(notification: &Value) -> Option<&Value> {
 
 fn source(env: &Value, dm: &Value) -> Option<(String, Option<String>, Option<String>)> {
     let sender = first_str(env, &["sourceNumber", "source", "sourceUuid"])?;
-    let aci = first_str(env, &["sourceUuid"]).or_else(|| is_aci(&sender).then(|| sender.clone()));
+    let aci = first_str(env, &["sourceUuid"])
+        .or_else(|| is_aci(&sender).then(|| sender.clone()))
+        .map(|s| account_key(&s));
     let group = first_str(&dm["groupInfo"], &["groupId"]);
     // A number alone cannot establish ownership, even if its old store
     // was too ambiguous to bind. Apply the same rule to reactions.
@@ -283,7 +288,8 @@ fn source(env: &Value, dm: &Value) -> Option<(String, Option<String>, Option<Str
 
 /// Rendering pairs tags and placeholders by index. Reject the entire set
 /// if even one range is ambiguous, before trimming the original wire text.
-fn wire_mentions(dm: &Value) -> Option<Vec<Mention>> {
+fn wire_mentions(dm: &Value, own_ids: &[&str]) -> Option<Vec<Mention>> {
+    let own_aci = own_ids.iter().copied().find(|id| is_aci(id));
     let mut tags = dm["mentions"].as_array()?.iter().collect::<Vec<_>>();
     tags.sort_unstable_by_key(|tag| tag["start"].as_u64());
     let mut positions = dm["message"]
@@ -296,13 +302,27 @@ fn wire_mentions(dm: &Value) -> Option<Vec<Mention>> {
         if tag["length"].as_u64()? != 1 || tag["start"].as_u64()? != positions.next()? {
             return None;
         }
-        let uuid = match &tag["uuid"] {
+        let mut uuid = match &tag["uuid"] {
             Value::String(id) if is_aci(id) => id.to_ascii_lowercase(),
             // Legacy number-only tags may address the bot, but can never
             // supply an ACI to a relay via the number or name field.
             Value::Null => tag["number"].as_str().filter(|n| is_phone(n))?.to_owned(),
             _ => return None,
         };
+        // Normalize only our own tag, while its matching wire number is
+        // still available. A known ACI outranks a stale number. If the
+        // daemon could only give us our number, keep the same fallback
+        // for the opening address, inline mentions and command dispatch.
+        if let Some(aci) = own_aci {
+            if is_phone(&uuid) && own_ids.contains(&uuid.as_str()) {
+                uuid = aci.to_ascii_lowercase();
+            }
+        } else if let Some(number) = tag["number"]
+            .as_str()
+            .filter(|n| is_phone(n) && own_ids.contains(n))
+        {
+            uuid = number.to_owned();
+        }
         let name = first_str(tag, &["name", "number"]).unwrap_or_else(|| uuid.clone());
         mentions.push(Mention { name, uuid });
     }
@@ -341,19 +361,12 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
     }
     // Only the message's own mentions: a quoted message carries its own array,
     // and quoting someone who mentioned the bot is not addressing it.
-    let mentions = wire_mentions(dm).unwrap_or_default();
+    let mentions = wire_mentions(dm, own_ids).unwrap_or_default();
     // A swipe-reply to one of the bot's messages speaks to it just like a tag does
     let quote = parse_quote(&dm["quote"]);
     // When Signal supplies an ACI it takes precedence over a stale number.
     let replies_to_bot = quote.as_ref().is_some_and(|q| is_own(&q.author));
-    let mentions_bot = replies_to_bot
-        || mentions.iter().any(|m| is_own(&m.uuid))
-        || (!mentions.is_empty()
-            && !own_ids.iter().any(|id| is_aci(id))
-            && dm["mentions"].as_array().is_some_and(|tags| {
-                tags.iter()
-                    .any(|tag| tag["number"].as_str().is_some_and(is_own))
-            }));
+    let mentions_bot = replies_to_bot || mentions.iter().any(|m| is_own(&m.uuid));
     let voice_note = text.is_empty() && attachments.iter().any(|a| a.voice_note);
     Some(Message {
         // Provenance is assigned only after verifying profile labels.
@@ -395,7 +408,7 @@ fn parse_quote(q: &Value) -> Option<Quote> {
     Some(Quote {
         id: q["id"].as_i64().filter(|id| *id > 0)?,
         text: String::new(),
-        author: first_str(q, &["authorUuid", "authorNumber", "author"])?,
+        author: account_key(&first_str(q, &["authorUuid", "authorNumber", "author"])?),
     })
 }
 
@@ -1120,6 +1133,24 @@ pub fn avatar(person: Option<&str>, group: Option<&str>) -> Result<Vec<u8>, Stri
     call("getAvatar", params).and_then(|r| base64_data(&r))
 }
 
+/// A daemon can return more than one row. Never use list order, an address
+/// book label, or a stale phone number in preference to a known ACI.
+fn account_row<'a>(rows: &'a [Value], id: &str) -> Option<&'a Value> {
+    let mut matched = rows.iter().filter(|row| {
+        if is_aci(id) {
+            first_str(row, &["uuid", "aci"]).is_some_and(|s| s.eq_ignore_ascii_case(id))
+        } else {
+            is_phone(id) && row["number"].as_str() == Some(id)
+        }
+    });
+    let row = matched.next()?;
+    matched.next().is_none().then_some(row)
+}
+
+fn matching_profile<'a>(rows: &'a [Value], id: &str) -> Option<&'a Value> {
+    account_row(rows, id)?.get("profile")
+}
+
 /// What someone filled in on their Signal profile: (field, value) pairs, empty ones left out.
 /// Never their number, UUID or username: those reach them, so they stay private.
 pub fn profile_details(person: &str) -> Vec<(&'static str, String)> {
@@ -1129,10 +1160,9 @@ pub fn profile_details(person: &str) -> Vec<(&'static str, String)> {
     ) else {
         return Vec::new();
     };
-    let Some(c) = found.first() else {
+    let Some(p) = matching_profile(&found, person) else {
         return Vec::new();
     };
-    let p = &c["profile"];
     let name = [p["givenName"].as_str(), p["familyName"].as_str()]
         .into_iter()
         .flatten()
@@ -1150,14 +1180,14 @@ pub fn profile_details(person: &str) -> Vec<(&'static str, String)> {
     .collect()
 }
 
-/// The name on an account's own Signal profile (`me` is its number), if it has one.
-pub fn own_profile_name(me: &str) -> Option<String> {
+/// The self-hoster's Signal profile, if available.
+pub fn own_profile_name(me: &str, id: &str) -> Option<String> {
     let found = call(
         "listContacts",
         json!({ "recipient": [me], "allRecipients": true }),
     )
     .ok()?;
-    let p = &found.as_array()?.first()?["profile"];
+    let p = matching_profile(found.as_array()?, id)?;
     let name = [p["givenName"].as_str(), p["familyName"].as_str()]
         .into_iter()
         .flatten()
@@ -1165,7 +1195,7 @@ pub fn own_profile_name(me: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    (!name.is_empty()).then_some(name)
+    (!name.is_empty() && !crate::is_identifier(&name)).then_some(name)
 }
 
 /// A group's name and description.
@@ -1225,8 +1255,8 @@ pub fn contact_names() -> std::collections::HashMap<String, String> {
         if name.is_empty() || crate::is_identifier(name) {
             continue;
         }
-        if let Some(id) = c["uuid"].as_str().filter(|id| is_aci(id)) {
-            names.insert(id.to_string(), name.to_owned());
+        if let Some(id) = first_str(&c, &["uuid", "aci"]).filter(|id| is_aci(id)) {
+            names.insert(id.to_ascii_lowercase(), name.to_owned());
         }
     }
     names
@@ -1249,6 +1279,16 @@ pub fn isolated_dm(uuid: &str, body: &str, group: Option<&str>, until: i64) -> O
     )
     .ok()?["timestamp"]
         .as_i64()
+}
+
+/// Keep quote, reaction, DM and withdrawal keys in the same form as tags.
+/// Other identifiers (in particular base64 group IDs) are case-sensitive.
+pub fn account_key(id: &str) -> String {
+    if is_aci(id) {
+        id.to_ascii_lowercase()
+    } else {
+        id.into()
+    }
 }
 
 pub fn is_aci(s: &str) -> bool {
@@ -1329,33 +1369,47 @@ fn send_shared_on(
 // The main loop may already have drained an event into a deferred batch.
 // Its revocation must still be visible to the call thread and other chats
 // until that batch has been applied. Store routing keys only.
-static WITHDRAWALS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+struct Withdrawal {
+    chat: String,
+    reset: bool,
+}
+static WITHDRAWALS: Mutex<Vec<Withdrawal>> = Mutex::new(Vec::new());
 
-fn withdrawal(n: &Value) -> Option<String> {
+fn withdrawal(n: &Value) -> Option<Withdrawal> {
     let env = envelope(n)?;
-    if let Some((chat, change)) = crate::retention::change(env) {
-        return (!matches!(change, crate::retention::Change::Timer(_, _))).then_some(chat);
+    if let Some((chat, crate::retention::Change::Delete(_) | crate::retention::Change::Edit(..))) =
+        crate::retention::change(env)
+    {
+        return Some(Withdrawal { chat, reset: false });
     }
-    let m = parse_envelope(env, &[&crate::bot_identity().0])?;
-    ((m.group_id.is_none() || m.mentions_bot)
-        && matches!(
-            crate::extract_command(&m.text, &m.quote),
-            crate::Command::Reset
-        ))
-    .then(|| crate::chat_of(&m))
+    let m = parse_envelope(env, &crate::account_ids())?;
+    m.resets_chat().then(|| Withdrawal {
+        chat: crate::chat_of(&m),
+        reset: true,
+    })
 }
 
 fn track_withdrawal(event: Event) -> Event {
     if let Event::Notification(n) = &event {
-        if let Some(chat) = withdrawal(n) {
+        if let Some(change) = withdrawal(n) {
             crate::graph::space::invalidate();
             WITHDRAWALS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(chat);
+                .push(change);
         }
     }
     event
+}
+
+/// A new post can follow a reset in the same batch. Release exactly one
+/// fence after the boundary, calls and old jobs have been invalidated.
+/// A later reset (or any other withdrawal) must still block new inference.
+pub fn applied_reset(chat: &str) {
+    let mut pending = WITHDRAWALS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = pending.iter().position(|w| w.reset && w.chat == chat) {
+        pending.remove(i);
+    }
 }
 
 pub fn applied_withdrawals() {
@@ -1386,12 +1440,12 @@ fn interrupts_draft(n: &Value, chat: &str) -> bool {
     let Some(env) = envelope(n) else {
         return false;
     };
-    let own = &crate::bot_identity().0;
+    let own = crate::account_ids();
     let mut typing = crate::conversation::Typing::default();
     let now = std::time::Instant::now();
-    typing.observe(env, &[own], now);
+    typing.observe(env, &own, now);
     typing.blocked(chat, now)
-        || parse_envelope(env, &[own]).is_some_and(|m| crate::chat_of(&m) == chat)
+        || parse_envelope(env, &own).is_some_and(|m| crate::chat_of(&m) == chat)
 }
 
 fn pending_locked(rpc: &mut Rpc, scope: Option<&[&str]>, draft_to: Option<&str>) -> bool {
@@ -1407,9 +1461,9 @@ fn pending_locked(rpc: &mut Rpc, scope: Option<&[&str]>, draft_to: Option<&str>)
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|c| affected(c))
+            .any(|w| affected(&w.chat))
         || rpc.queued(|n| {
-            withdrawal(n).as_deref().is_some_and(affected)
+            withdrawal(n).is_some_and(|w| affected(&w.chat))
                 || draft_to.is_some_and(|chat| interrupts_draft(n, chat))
         })
 }
@@ -1425,19 +1479,20 @@ pub fn subscribe() -> Result<(), String> {
 pub fn account_uuid(phone: &str) -> Option<String> {
     if let Ok(accounts) = call("listAccounts", Value::Null) {
         let found = accounts.as_array().and_then(|list| {
-            list.iter()
-                .find(|a| a["number"].as_str() == Some(phone))
-                .and_then(|a| first_str(a, &["uuid", "aci"]))
+            first_str(account_row(list, phone)?, &["uuid", "aci"]).filter(|id| is_aci(id))
         });
         if found.is_some() {
             return found;
         }
     }
     let status = call("getUserStatus", json!({ "recipient": [phone] })).ok()?;
-    status
-        .as_array()?
-        .iter()
-        .find_map(|s| first_str(s, &["uuid"]))
+    let rows = status.as_array()?;
+    // Unlike listAccounts, getUserStatus was queried for exactly one number.
+    let row = match rows.as_slice() {
+        [only] if only["number"].is_null() => only,
+        _ => account_row(rows, phone)?,
+    };
+    first_str(row, &["uuid", "aci"]).filter(|id| is_aci(id))
 }
 
 /// Someone else's typing indicator, or a message that ends their typing.
@@ -1472,7 +1527,7 @@ pub fn typing_event(env: &Value, own_ids: &[&str]) -> Option<crate::channel::Typ
     };
     Some(TypingEvent {
         chat,
-        who: who.into(),
+        who: account_key(who),
         action,
     })
 }
@@ -1549,8 +1604,8 @@ impl crate::channel::Channel for Signal {
     fn profile_details(&self, person: &str) -> Vec<(&'static str, String)> {
         profile_details(person)
     }
-    fn own_profile_name(&self, me: &str) -> Option<String> {
-        own_profile_name(me)
+    fn own_profile_name(&self, me: &str, id: &str) -> Option<String> {
+        own_profile_name(me, id)
     }
     fn group_details(&self, group: &str) -> Vec<(&'static str, String)> {
         group_details(group)
@@ -1710,6 +1765,40 @@ mod tests {
     const ALICE: &str = "00000000-0000-0000-0000-00000000000a";
     const BOB: &str = "00000000-0000-0000-0000-00000000000b";
     const OWN: [&str; 2] = [ME, MY_UUID];
+
+    #[test]
+    fn account_profile_requires_an_unambiguous_match() {
+        let other = json!({"uuid":ALICE,"number":ME,"profile":{"givenName":"Someone else"}});
+        let own = json!({"uuid":MY_UUID,"name":"Address book","profile":{"givenName":"Robin"}});
+        let rows = [other, own.clone()];
+        assert_eq!(
+            matching_profile(&rows, MY_UUID).unwrap()["givenName"],
+            "Robin"
+        );
+        assert!(matching_profile(&rows[..1], MY_UUID).is_none());
+        assert!(matching_profile(&[own.clone(), own], MY_UUID).is_none());
+    }
+
+    #[test]
+    fn account_case_cannot_split_ancestry_or_bypass_a_withdrawal() {
+        let env = json!({"sourceUuid":ALICE.to_ascii_uppercase(), "dataMessage":{
+            "message":"update", "quote":{"id":12,"authorUuid":ALICE.to_ascii_uppercase()}
+        }});
+        let m = parse_envelope(&env, &OWN).unwrap();
+        assert_eq!(crate::chat_of(&m), ALICE);
+        assert_eq!(m.sender_uuid.as_deref(), Some(ALICE));
+        assert_eq!(m.quote.unwrap().author, ALICE);
+        let delete = json!({"sourceUuid":ALICE.to_ascii_uppercase(),"dataMessage":{
+            "remoteDelete":{"targetTimestamp":12}
+        }});
+        let (chat, crate::retention::Change::Delete(q)) =
+            crate::retention::change(&delete).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(chat, ALICE);
+        assert_eq!(q.author, ALICE);
+    }
 
     #[test]
     fn shared_dm_rechecks_each_membership_and_interleaved_withdrawals_before_writing() {
@@ -2076,12 +2165,26 @@ mod tests {
                 "mentions":[{}],"groupInfo":{{"groupId":"g"}}}}}}"#,
                 mention
             );
-            assert!(
-                parse_envelope(&env(&e), &OWN).unwrap().mentions_bot,
-                "{}",
-                mention
-            );
+            let m = parse_envelope(&env(&e), &OWN).unwrap();
+            assert!(m.mentions_bot, "{mention}");
+            assert_eq!(m.opening_tag().unwrap().uuid, MY_UUID);
         }
+    }
+
+    #[test]
+    fn a_number_fallback_belongs_to_its_own_wire_range_only() {
+        let event = json!({"sourceUuid":ALICE,"dataMessage":{
+            "groupInfo":{"groupId":"room"},"message":"\u{fffc} \u{fffc} stay",
+            "mentions":[{"uuid":BOB,"number":ME,"start":2,"length":1},
+                        {"uuid":ALICE,"start":0,"length":1}]
+        }});
+        let fallback = parse_envelope(&event, &[ME]).unwrap();
+        assert!(fallback.mentions_bot);
+        assert_eq!(fallback.opening_tag().unwrap().uuid, ALICE);
+        assert_eq!(fallback.mentions[1].uuid, ME);
+        let known = parse_envelope(&event, &OWN).unwrap();
+        assert!(!known.mentions_bot);
+        assert_eq!(known.mentions[1].uuid, BOB);
     }
 
     #[test]
