@@ -156,18 +156,6 @@ pub(crate) fn is_phone(id: &str) -> bool {
     id.len() > 1 && id.starts_with('+') && id[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
-impl Thread {
-    /// A chat id as the bot keys its state: a phone number or UUID is a DM, anything else
-    /// a base64 group id.
-    pub fn of(id: &str) -> Thread {
-        if is_phone(id) || is_aci(id) {
-            Thread::Dm(id.to_string())
-        } else {
-            Thread::Group(id.to_string())
-        }
-    }
-}
-
 /// The one connection to the daemon, shared by the event loop and worker threads. Calls
 /// queue any notifications that arrive meanwhile, so nothing is lost whoever makes them.
 static CLIENT: OnceLock<Mutex<Rpc>> = OnceLock::new();
@@ -1558,6 +1546,7 @@ impl crate::channel::Channel for Signal {
         crate::channel::Capabilities {
             reactions: true,
             presence: true,
+            media: true,
             voice_notes: true,
             stickers: true,
             timers: true,

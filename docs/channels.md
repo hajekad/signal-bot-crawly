@@ -1,10 +1,9 @@
 # Channels: other messaging services
 
 Plan for running Crawly on services other than Signal: Telegram, Discord and WhatsApp.
-Status: Phase 0 done (see below); Telegram, Discord and WhatsApp not started. Assessed
-against master `411a27f` (2026-12-20).
+Status: Phase 0 merged (#16); Phase 1 Telegram text transport implemented, live verification pending. Discord and WhatsApp not started.
 
-## Where the code stands
+## Starting point before Phase 0
 
 Crawly is Signal-shaped throughout, not only at a connector boundary.
 
@@ -96,7 +95,17 @@ setting is documented).
 
 ## Phase 1: Telegram
 
-The smallest step.
+**1a: text transport.** `BOT_CHANNEL=telegram` opts one process into the Bot API.
+See [setup and privacy](../README.md#telegram-text-only). The bot uses explicit group
+and DM allowlists and per-bot storage. Text updates, edits, UTF-16 bot mentions,
+long polling, plain-text sends and native replies use the shared channel interface.
+The last 4096 message addresses are cached in memory, scoped by chat and author.
+There is no general Telegram deletion event. Membership-dependent features stay off.
+
+**Next:** smoke-test a dedicated bot in an allowed DM and group, including privacy
+mode, reply threading, edits and restart. Add retry/backoff for Telegram rate limits,
+then file transfer and voice notes. Forum topics need separate chat keys before support.
+
 
 - **No new crates:** the Bot API over HTTPS with long polling, through the existing `ureq`.
 - **Mapping:** message IDs and replies map directly; mentions arrive as positioned spans
@@ -142,10 +151,8 @@ Needs a choice of route first.
 1. WhatsApp: route A, route B on a spare number, or skip it.
 2. The same person on several services: separate people (proposed), or admin-declared links
    that mimic and the relay could use.
-3. Whether each non end-to-end service must be switched on explicitly, with that stated in
-   the README.
-4. Landing Phase 0: it rewrites much of `main.rs`, which changes daily, so it should land in
-   small merges agreed with the other maintainer rather than as one long branch.
+3. Telegram requires explicit opt-in. Apply the same rule to Discord?
+
 
 ## Sources
 

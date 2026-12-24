@@ -24,6 +24,7 @@ mod semantic;
 mod signal;
 mod store;
 mod tavern;
+mod telegram;
 mod voice;
 mod web;
 mod webui;
@@ -64,6 +65,21 @@ fn main() {
     // ring builds anywhere without cmake; it lacks only post-quantum key exchange
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
+    if config.telegram {
+        let bot = telegram::Telegram::connect(&config.dm_allow).unwrap_or_else(|e| {
+            eprintln!("Telegram startup: {e}");
+            std::process::exit(1);
+        });
+        config.bot_uuid = bot.id.clone();
+        config.signal_phone = bot.id.clone();
+        let path = std::path::Path::new(&config.store_path);
+        config.store_path = path
+            .with_file_name(format!("telegram-{}", &bot.id[3..]))
+            .join(path.file_name().expect("BOT_STORE_PATH must name a file"))
+            .to_string_lossy()
+            .into_owned();
+        channel::install(Box::new(bot));
+    }
     webui::set_require_zdr(config.require_zdr);
     if !config.require_zdr {
         eprintln!("Warning: REQUIRE_ZDR=false; LLM requests don't ask for zero data retention");
@@ -109,12 +125,16 @@ fn main() {
         admins: config.admins.clone(),
     });
 
-    voice::init(config.speech.clone());
+    if !config.telegram {
+        voice::init(config.speech.clone());
+    }
     if voice::enabled() {
         println!("Speech: on (voice-message replies)");
     }
 
-    start_signal(&config);
+    if !config.telegram {
+        start_signal(&config);
+    }
     println!("Channel: {}", channel::active().name());
 
     // Resolve the account before choosing its name. Neither a contact with
@@ -138,7 +158,7 @@ fn main() {
     let _ = SIGNAL_NUMBER.set(config.signal_phone.clone());
     let own_ids = account_ids();
 
-    if !std::path::Path::new(&config.attachments_dir).is_dir() {
+    if !config.telegram && !std::path::Path::new(&config.attachments_dir).is_dir() {
         eprintln!(
             "Warning: signal-cli's attachment directory isn't reachable (SIGNAL_CLI_ATTACHMENTS); \
              received files can't be deleted after use"
@@ -147,7 +167,11 @@ fn main() {
     crate::channel::active().purge_attachments(&config.attachments_dir, ATTACHMENT_MAX_AGE);
 
     // Fetch all groups the bot is a member of
-    let groups = fetch_groups_with_retry();
+    let groups = if config.telegram {
+        channel::active().list_groups().unwrap_or_default()
+    } else {
+        fetch_groups_with_retry()
+    };
     println!("Monitoring {} group(s)", groups.len());
 
     // Per-group model overrides: encrypted persistent store
@@ -164,10 +188,15 @@ fn main() {
         .parent()
         .map(|p| p.join("cards"))
         .unwrap_or_else(|| std::path::PathBuf::from("cards"));
-    let mut archive = if std::env::var("SIGNAL_HISTORY").as_deref() == Ok("true") {
+    let history = if config.telegram {
+        std::env::var("TELEGRAM_HISTORY")
+    } else {
+        std::env::var("SIGNAL_HISTORY")
+    };
+    let mut archive = if history.as_deref() == Ok("true") {
         assert!(
             config.state_key != config.webui_api_key && config.state_key.len() >= 32,
-            "SIGNAL_HISTORY requires an independent BOT_STATE_KEY of at least 32 bytes"
+            "Persistent history requires an independent BOT_STATE_KEY of at least 32 bytes"
         );
         Archive::open(retention::Vault::new(
             std::path::Path::new(&store_path),
@@ -177,7 +206,9 @@ fn main() {
     } else {
         Archive::default()
     };
-    signal::bind_dm_history(&archive);
+    if !config.telegram {
+        signal::bind_dm_history(&archive);
+    }
     let mut cards = cards::CardStore::open_migrating(
         &cards_dir.to_string_lossy(),
         &config.state_key,
@@ -230,7 +261,11 @@ fn main() {
     let mut groups = groups;
     archive.group_timers(&groups);
     let mut space = graph::space::Space::start();
-    let mut portrait = portrait::Publisher::start(config.signal_cli.clone());
+    let mut portrait = if config.telegram {
+        None
+    } else {
+        portrait::Publisher::start(config.signal_cli.clone())
+    };
     let mut last_group_refresh: u64 = 0;
     // People seen per group as (display name, uuid), so the bot's "@Name" becomes a real tag
     let mut people: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -452,7 +487,9 @@ fn main() {
                 pending.remove(&chat);
                 sessions.reset(&chat);
                 agent::clear_media(&chat);
-                signal::applied_reset(&chat);
+                if !config.telegram {
+                    signal::applied_reset(&chat);
+                }
                 // The boundary has already been persisted. Queue only its
                 // receipt; a caption must not also run a relay or import a card.
                 println!("Conversation reset");
@@ -1365,9 +1402,11 @@ fn main() {
                     messages[0].content.push('\n');
                     messages[0].content.push_str(novelty::GROUP);
                     conversation::group_history(&mut messages);
-                } else {
+                } else if channel::active().capabilities().membership_history {
                     messages[0].content.push_str("\nUse read_shared_groups only when the latest DM itself asks which Signal groups you share or what happened there. People aren't group titles. Questions about who you know, what you do or why, reactions and corrections are conversation, not requests to list or search groups. Don't repeat earlier searches. Never use web search for private messages.");
                     messages[0].content.push_str(DM_GROUP_CONTEXT);
+                } else {
+                    messages[0].content.push_str("\nNever use web search for private messages. You cannot read other chats.");
                 }
                 let clean = |text: &str| {
                     let reply = persona.as_ref().map(|card| card.clean_reply(text));
@@ -1650,7 +1689,7 @@ fn is_identifier(name: &str) -> bool {
     let uuid = name.len() == 36
         && name.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
         && name.matches('-').count() == 4;
-    phone || uuid
+    phone || uuid || telegram::chat_id(name).is_some()
 }
 
 /// A display name that is safe to show the model: never a phone number or UUID.
@@ -2439,6 +2478,14 @@ fn deliver(
         != Some(rpc::DEFERRED)
 }
 
+fn platform_name() -> &'static str {
+    match channel::active().name() {
+        "signal" => "Signal",
+        "telegram" => "Telegram",
+        other => other,
+    }
+}
+
 fn group_reply_prompt(bot_name: &str) -> String {
     let name = if bot_name.is_empty() {
         "a participant".to_owned()
@@ -2446,11 +2493,12 @@ fn group_reply_prompt(bot_name: &str) -> String {
         format!("{bot_name}, a participant")
     };
     format!(
-        "{} You are {} in a Signal group chat. \
+        "{} You are {} in a {} group chat. \
          Be concise and natural. \
          Reply in the language they wrote in. Use markdown sparingly. {}",
         novelty::REAL,
         name,
+        platform_name(),
         SHORT_AND_COMMANDS
     )
 }
@@ -2458,7 +2506,7 @@ fn group_reply_prompt(bot_name: &str) -> String {
 /// "@Crawly " in groups, nothing in DMs.
 fn command_prefix(config: &config::Config, is_group: bool) -> String {
     if is_group {
-        format!("@{} ", config.bot_name)
+        format!("@{} ", channel::active().command_name(&config.bot_name))
     } else {
         String::new()
     }
@@ -2903,15 +2951,16 @@ fn push_user_line(log: &mut Vec<memory::ChatMessage>, line: &str) {
 /// How the chat platform works, for the character's definition.
 fn persona_notes(card: &tavern::Card, group: bool) -> String {
     let me = card.display_name();
+    let platform = platform_name();
     let place = if group {
         format!(
-            "This is a Signal group chat with several participants; their messages \
+            "This is a {platform} group chat with several participants; their messages \
              are prefixed with their names. Write only {}'s next message, with no name prefix. {}",
             me, SHORT_AND_COMMANDS
         )
     } else {
         format!(
-            "This is a private Signal chat. Write only {}'s next message, with no name prefix. {}",
+            "This is a private {platform} chat. Write only {}'s next message, with no name prefix. {}",
             me, SHORT_AND_COMMANDS
         )
     };
@@ -4544,6 +4593,7 @@ mod tests {
 
     fn test_config() -> config::Config {
         config::Config {
+            telegram: false,
             signal_cli: rpc::Endpoint::Tcp("localhost:7583".to_string()),
             bot_uuid: String::new(),
             webui_host: "localhost".to_string(),
