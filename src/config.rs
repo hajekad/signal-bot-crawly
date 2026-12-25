@@ -1,5 +1,12 @@
 use std::env;
 
+pub fn compact_groups() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        env::var("CRAWLY_COMPACT_PROMPT").is_ok_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+    });
+    *ENABLED
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub telegram: bool,

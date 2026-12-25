@@ -881,9 +881,52 @@ impl Card {
         )
     }
 
+    /// Some group cards prefix an example twice: `{{user}}: Name: ...`.
+    /// Never bind that fictional speaker to the current sender. Only convert
+    /// complete two-line pairs; preserve free-form examples and macro behavior.
+    fn named_example(block: &str) -> Option<(&str, &str, &str)> {
+        let mut lines = block.trim().lines();
+        let (name, question) = lines
+            .next()?
+            .trim()
+            .strip_prefix("{{user}}:")?
+            .trim()
+            .split_once(": ")?;
+        let reply = lines.next()?.trim().strip_prefix("{{char}}:")?.trim();
+        (lines.next().is_none()
+            && !question.is_empty()
+            && !reply.is_empty()
+            && name.starts_with(char::is_uppercase)
+            && name.chars().count() <= 40
+            && name
+                .chars()
+                .all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '\'')))
+        .then_some((name, question, reply))
+    }
+
+    pub fn example_speakers(&self) -> impl Iterator<Item = &str> {
+        self.mes_example
+            .split("<START>")
+            .filter_map(Self::named_example)
+            .map(|(name, _, _)| name)
+    }
+
     /// `mes_example` split into `<START>` blocks, as SillyTavern's parseMesExamples does.
     fn examples(&self, m: &Macros) -> Vec<String> {
-        let raw = apply_macros(self.mes_example.trim(), m);
+        let neutral = self
+            .mes_example
+            .split("<START>")
+            .map(|block| match Self::named_example(block) {
+                Some((_, question, reply)) => format!(
+                    "\n{} → {}\n",
+                    serde_json::json!(question),
+                    serde_json::json!(reply)
+                ),
+                None => block.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("<START>");
+        let raw = apply_macros(neutral.trim(), m);
         if raw.is_empty() || raw.eq_ignore_ascii_case("<START>") {
             return Vec::new();
         }
@@ -906,7 +949,24 @@ impl Card {
     /// The full request for the next reply: definition, `history` (oldest first, with at-depth
     /// lore inserted), then the card's post-history instructions.
     pub fn build_messages(&self, setting: &Setting, history: &[ChatMessage]) -> Vec<ChatMessage> {
-        let recent: Vec<String> = history.iter().map(|h| h.content.clone()).collect();
+        self.build_reply_messages(setting, history, None)
+    }
+
+    /// A one-message lorebook should see the current author's words, not
+    /// names, historical quotes or generated instructions in the focus row.
+    pub fn build_reply_messages(
+        &self,
+        setting: &Setting,
+        history: &[ChatMessage],
+        target: Option<&crate::channel::Message>,
+    ) -> Vec<ChatMessage> {
+        let mut recent: Vec<String> = history.iter().map(|h| h.content.clone()).collect();
+        if self.book.as_ref().and_then(|b| b.scan_depth) == Some(1) {
+            if let (Some(last), Some(m)) = (recent.last_mut(), target) {
+                let end = m.original.as_ref().map_or(m.text.len(), |o| o.bytes);
+                *last = m.text.get(..end).unwrap_or_default().to_owned();
+            }
+        }
         let assistant_turns = history.iter().filter(|h| h.role == "assistant").count();
         let lore = self.lore(setting, &recent, assistant_turns);
 
@@ -1189,6 +1249,38 @@ mod tests {
         assert_eq!(activate_lore(&b, &["the castle".into()], 0, &M).len(), 1);
         b.recursive_scanning = true;
         assert_eq!(activate_lore(&b, &["the castle".into()], 0, &M).len(), 2);
+    }
+
+    #[test]
+    fn named_examples_never_bind_fictional_people_to_the_live_sender() {
+        let c = card(
+            r#"{"name":"Mabel","system_prompt":"Be concise.","mes_example":"<START>\n{{user}}: Tom: hello\n{{char}}: Good day.\n<START>\n{{user}}: Ana: who?\n{{char}}: Me."}"#,
+        );
+        assert_eq!(c.example_speakers().collect::<Vec<_>>(), ["Tom", "Ana"]);
+        let a = c.build_messages(&setting("Mira"), &[]);
+        let b = c.build_messages(&setting("Lee"), &[]);
+        assert_eq!(a, b);
+        let text = &a[0].content;
+        assert!(!text.contains("Tom") && !text.contains("Ana") && !text.contains("Mira"));
+        assert!(text.contains("hello") && text.contains("Good day.") && text.contains("Me."));
+        assert!(Card::named_example("{{user}}: https://example.org\n{{char}}: OK").is_none());
+    }
+
+    #[test]
+    fn single_message_lore_ignores_quoted_topics_and_routing_notes() {
+        let c = card(
+            r#"{"name":"Mabel","character_book":{"scan_depth":1,"entries":[{"keys":["chess"],"content":"Board game lore","enabled":true}]}}"#,
+        );
+        let history = [ChatMessage::new("user", "Earlier quote about chess")];
+        for (text, active) in [("What time is it?", false), ("Play chess?", true)] {
+            let target = crate::channel::Message {
+                text: text.into(),
+                ..Default::default()
+            };
+            let rows = c.build_reply_messages(&setting("Pat"), &history, Some(&target));
+            assert_eq!(rows[0].content.contains("Board game lore"), active);
+            assert_eq!(rows[1], history[0]);
+        }
     }
 
     #[test]

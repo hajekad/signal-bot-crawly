@@ -1,12 +1,15 @@
 //! Drive the real event loop against loopback Signal and Open WebUI fixtures.
 //! No credentials, real accounts, model server or archive required.
+#[path = "support/web.rs"]
+mod web;
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     process::{Child, Command, Stdio},
     time::Duration,
 };
+use web::respond;
 
 const WHO: &str = "00000000-0000-4000-8000-000000000101";
 const OTHER: &str = "00000000-0000-4000-8000-000000000102";
@@ -22,43 +25,6 @@ impl Drop for Running {
         let _ = self.0.wait();
         let _ = std::fs::remove_dir_all(&self.1);
     }
-}
-
-fn respond(mut s: TcpStream, infer: impl FnOnce(&Value) -> Value) {
-    let mut r = BufReader::new(&s);
-    let mut headers = Vec::new();
-    for line in r.by_ref().lines() {
-        let line = line.unwrap();
-        if line.is_empty() {
-            break;
-        }
-        headers.push(line);
-    }
-    let reply = if headers[0].starts_with("POST /api/chat/completions ") {
-        let size = headers
-            .iter()
-            .find_map(|h| h.strip_prefix("Content-Length: "))
-            .unwrap();
-        let mut bytes = vec![0; size.parse().unwrap()];
-        r.read_exact(&mut bytes).unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            body["provider"],
-            json!({"zdr":true, "data_collection":"deny"})
-        );
-        json!({"choices":[{"message":infer(&body)}]})
-    } else {
-        assert!(headers[0].starts_with("GET "));
-        json!([])
-    }
-    .to_string();
-    write!(
-        s,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        reply.len(),
-        reply
-    )
-    .unwrap();
 }
 
 fn webui(s: TcpStream, round: &mut usize) {
@@ -469,7 +435,10 @@ fn mimic_uses_visible_authored_lines_and_only_the_explicitly_restored_source() {
                 match sent {
                     1 => post(21, WHO, "w", command("mimic me")),
                     2 | 5 => {
-                        assert!(text.starts_with("Made "), "{text}");
+                        assert!(
+                            text.starts_with("Made ") && text.contains("Now using this persona"),
+                            "{text}"
+                        );
                         let prompt = requests.try_recv().unwrap();
                         for forbidden in [
                             "silver ladder",
@@ -501,13 +470,7 @@ fn mimic_uses_visible_authored_lines_and_only_the_explicitly_restored_source() {
                                     .iter()
                                     .any(|r| r["wrote"] == format!("fresh peach {ts}")));
                             }
-                            post(
-                                44,
-                                OTHER,
-                                "w",
-                                json!({"remoteDelete":{"targetTimestamp":41}}),
-                            );
-                            post(45, OTHER, "w", command("characters"));
+                            post(44, OTHER, "w", command("persona"));
                         }
                     }
                     3 => {
@@ -528,18 +491,28 @@ fn mimic_uses_visible_authored_lines_and_only_the_explicitly_restored_source() {
                         );
                         post(42, OTHER, "w", tagged());
                     }
+                    6 => {
+                        assert!(text.starts_with("Current persona: 1. Mira"), "{text}");
+                        post(
+                            46,
+                            OTHER,
+                            "w",
+                            json!({"remoteDelete":{"targetTimestamp":41}}),
+                        );
+                        post(47, OTHER, "w", command("characters"));
+                    }
                     _ => assert!(text.starts_with("No characters"), "{text}"),
                 }
-                json!({"timestamp":([20,22,24,40,43,46][sent-1])})
+                json!({"timestamp":([20,22,24,40,43,45,48][sent-1])})
             }
             _ => json!([]),
         };
         writeln!(socket, "{}", json!({"id":req["id"],"result":result})).unwrap();
-        if sent == 6 {
+        if sent == 7 {
             break;
         }
     }
-    assert_eq!(sent, 6);
+    assert_eq!(sent, 7);
     provider.join().unwrap();
 }
 

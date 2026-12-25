@@ -45,6 +45,9 @@ jobs:
       - name: Every setting is documented
         run: cargo test --test settings_documented
 
+      - name: Character creation and conversation regressions
+        run: cargo test --locked --test characters
+
       - name: Signal memory and disclosure checks
         run: cargo test --test shared_groups
 

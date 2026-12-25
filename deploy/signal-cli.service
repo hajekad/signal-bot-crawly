@@ -25,7 +25,7 @@ ExecStartPre=/bin/sh -c 'for d in attachments avatars stickers; do \
 # --disable-send-log: otherwise sent messages stay in signal-cli's database for a day.
 ExecStart=/usr/bin/env signal-cli -a ${SIGNAL_PHONE_NUMBER} --disable-send-log daemon \
     --socket %t/signal-cli/socket \
-    --receive-mode=manual
+    --receive-mode=manual --no-receive-stdout
 Restart=always
 RestartSec=5
 

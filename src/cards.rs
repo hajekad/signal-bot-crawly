@@ -3,7 +3,7 @@
 //! - Each card's PNG is one sealed file in `dir`, named by a keyed hash, so file names reveal
 //!   nothing about the card or the chat without the secret.
 //! - The ordered card list and the picked persona of every chat live in a sealed index.
-//! - Index 0 means "no persona" (plain bot); cards are numbered from 1 in upload order.
+//! - No selection inherits the operator default. An explicit 0 disables it. Uploads start at 1.
 
 use crate::store::{read_sealed, write_sealed, EncryptedStore};
 use crate::tavern::{self, Card};
@@ -28,6 +28,8 @@ pub struct CardStore {
     dir: PathBuf,
     secret: String,
     index: EncryptedStore,
+    /// Local default, never part of a chat’s downloadable card index.
+    pub default_card: Option<Card>,
     /// Parsed cards by file id
     cache: HashMap<String, Card>,
 }
@@ -120,6 +122,7 @@ impl CardStore {
             dir,
             secret: secret.to_string(),
             index,
+            default_card: None,
             cache: HashMap::new(),
         };
         if rekeyed {
@@ -496,7 +499,12 @@ impl CardStore {
         (id, persisted)
     }
 
-    /// The picked persona number (0 = none).
+    /// Legacy resets removed this key, so existing chats still inherit their default.
+    pub fn inherits_default(&self, chat: &str) -> bool {
+        self.index.get(&persona_key(chat)).is_none()
+    }
+
+    /// The picked upload number. Both off and default have no uploaded card ID.
     pub fn persona(&self, chat: &str) -> usize {
         let n = self
             .index
@@ -514,23 +522,29 @@ impl CardStore {
         if number != 0 {
             self.card(chat, number)?;
         }
-        self.set_persona_unchecked(chat, number);
-        Ok(())
+        self.save_choice(chat, Some(number))
     }
 
-    fn set_persona_unchecked(&mut self, chat: &str, number: usize) {
-        if number == 0 {
-            self.index.remove(&persona_key(chat));
-        } else {
-            self.index.set(&persona_key(chat), &number.to_string());
-        }
+    pub fn restore_default(&mut self, chat: &str) -> Result<(), String> {
+        self.save_choice(chat, None)
+    }
+
+    fn save_choice(&mut self, chat: &str, choice: Option<usize>) -> Result<(), String> {
+        self.index
+            .try_preference(persona_key(chat), choice.map(|n| n.to_string()))
+            .map_err(|_| {
+                "Couldn't save this chat's persona. The previous selection is unchanged.".into()
+            })
     }
 
     /// The active persona's card, if one is picked and readable.
     pub fn active(&mut self, chat: &str) -> Option<Card> {
         let n = self.persona(chat);
         if n == 0 {
-            return None;
+            return self
+                .inherits_default(chat)
+                .then(|| self.default_card.clone())
+                .flatten();
         }
         match self.card(chat, n) {
             Ok(card) => Some(card),
@@ -577,6 +591,34 @@ mod tests {
     }
 
     #[test]
+    fn operator_default_is_private_and_chat_selection_takes_precedence() {
+        let dir = temp_dir("operator-default");
+        let mut cards = CardStore::open(&dir, "secret");
+        cards.default_card = Some(tavern::read_card_file(&card_png("Mabel")).unwrap());
+        assert_eq!(cards.active("a").unwrap().name, "Mabel");
+        assert_eq!(cards.count("a"), 0);
+        assert!(cards.bytes("a", 1).is_err());
+        cards.add("a", &card_png("Other")).unwrap();
+        cards.set_persona("a", 1).unwrap();
+        assert_eq!(cards.active("a").unwrap().name, "Other");
+        assert_eq!(cards.active("b").unwrap().name, "Mabel");
+        cards.set_persona("a", 0).unwrap();
+        assert!(cards.active("a").is_none());
+        drop(cards);
+        let mut cards = CardStore::open(&dir, "secret");
+        cards.default_card = Some(tavern::read_card_file(&card_png("Mabel")).unwrap());
+        assert!(cards.active("a").is_none());
+        assert_eq!(cards.active("b").unwrap().name, "Mabel");
+        assert_eq!(cards.count("a"), 1);
+        cards.restore_default("a").unwrap();
+        assert_eq!(cards.active("a").unwrap().name, "Mabel");
+        assert_eq!(cards.bytes("a", 1).unwrap(), card_png("Other"));
+        cards.set_persona("a", 1).unwrap();
+        assert_eq!(cards.active("a").unwrap().name, "Other");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn card_commands_require_a_whole_selector_in_the_addressed_chat() {
         use crate::{chat_command, Command};
         let dir = temp_dir("prose");
@@ -588,7 +630,14 @@ mod tests {
         assert!(
             matches!(parse("use silver fox", "a", &mut cards), Command::Use(name) if name == "Silver Fox")
         );
+        for text in ["persona OFF", "persona Default"] {
+            assert!(matches!(
+                parse(text, "b", &mut cards),
+                Command::Persona(Some(_))
+            ));
+        }
         for text in [
+            "Persona default please",
             "Persona off? What an odd phrase.",
             "Persona 0 was the last command.",
             "Persona Silver Bell sings.",
@@ -669,6 +718,8 @@ mod tests {
         cards.set_persona("g", 1).unwrap();
         // Even when running as root, the temporary index cannot overwrite a directory.
         std::fs::create_dir(Path::new(&dir).join("index.tmp")).unwrap();
+        assert!(cards.set_persona("g", 0).is_err());
+        assert!(cards.restore_default("g").is_err());
         assert!(cards.add("g", &card_png("Second")).is_err());
         assert_eq!(cards.count("g"), 1);
         assert_eq!(cards.active("g").unwrap().name, "First");

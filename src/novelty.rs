@@ -77,6 +77,75 @@ fn mirrors(input: &str, draft: &str) -> bool {
     !heard.adds(&phrases(&hash, draft))
 }
 
+/// Reject a reply consisting almost entirely of an existing line, including
+/// punctuation changes, surrounding quotes and a short added salutation.
+/// Compare each source separately; shared vocabulary isn't a shared speaker.
+pub fn echoes_line(draft: &str, source: &str) -> bool {
+    if draft.split_whitespace().take(7).count() < 7 {
+        return false;
+    }
+    let hash = RandomState::new();
+    let words = phrases(&hash, draft);
+    if words.len() < 4 {
+        return false;
+    }
+    let original = phrases(&hash, source);
+    let matches = words
+        .iter()
+        .filter(|w| original.binary_search(w).is_ok())
+        .count();
+    matches * 4 >= words.len() * 3
+}
+
+/// A quoted thread can supply several pieces of a single draft, including
+/// our own words. Match contiguous spans *within* records, never across a
+/// speaker boundary. Don't treat short confirmations as transcript replay.
+pub fn replays_thread(draft: &str, sources: impl Iterator<Item = String>) -> bool {
+    let hash = RandomState::new();
+    let words = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| hash.hash_one(w.to_lowercase()))
+            .collect::<Vec<_>>()
+    };
+    let answer = words(draft);
+    if answer.len() < 4 {
+        return false;
+    }
+    let mut spans = HashSet::new();
+    let passages: HashSet<_> = answer.windows(8).collect();
+    for source in sources {
+        let line = words(&source);
+        if line == answer
+            || line.windows(8).any(|span| passages.contains(span))
+            || echoes_line(draft, &source)
+        {
+            return true;
+        }
+        if answer.len() >= 7 {
+            spans.extend(line.windows(4).map(|w| hash.hash_one(w)));
+        }
+    }
+    let mut covered = 0;
+    let mut end = 0;
+    for (i, span) in answer.windows(4).enumerate() {
+        if spans.contains(&hash.hash_one(span)) {
+            covered += i + 4 - end.max(i);
+            end = i + 4;
+        }
+    }
+    covered * 4 >= answer.len() * 3
+}
+
+/// Only an explicit request in the current speaker's own text, not an old
+/// instruction embedded in a quote, opts into verbatim reproduction.
+pub fn requests_copy(text: &str) -> bool {
+    static COPY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s*(?:\x{fffc}[,:]?\s*)?(?:please\s+|prosím[ ,]+)?(?:repeat|quote|copy|say exactly|write exactly|zopakuj|ocituj|zkopíruj|napiš přesně)\b").unwrap()
+    });
+    COPY.is_match(text)
+}
+
 /// Detect a copied passage even when padded with a new opening or stitched
 /// to another reply. Ignore case and punctuation, not word order.
 pub fn shares_passage(a: &str, b: &str) -> bool {
@@ -344,6 +413,48 @@ pub fn revision_with_quote(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thread_replay_checks_short_turns_and_stitched_passages_not_shared_topics() {
+        let replay = |text| {
+            replays_thread(
+                text,
+                [
+                    "The ferry leaves at eight.",
+                    "Bring your own umbrella!",
+                    "We could walk down the hill to the little station.",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            )
+        };
+        assert!(replay("“BRING your own umbrella.”"));
+        assert!(replay(
+            "The ferry leaves at eight; bring your own umbrella."
+        ));
+        assert!(replay("That's tricky. We could walk down the hill to the little station. What do you think about that?"));
+        assert!(!replay("Sure."));
+        assert!(!replay("The ferry leaves at nine, not eight."));
+        assert!(!replay("At eight."));
+    }
+
+    #[test]
+    fn transcript_echo_is_not_a_short_answer_or_an_explicit_quote() {
+        let source = "Take the morning train and meet me at the ferry terminal.";
+        assert!(echoes_line(
+            "“Take the morning train and meet me at the ferry terminal!”",
+            source
+        ));
+        assert!(!echoes_line("Meet me at the ferry terminal", source));
+        assert!(!echoes_line(
+            "Take the morning train if you want to avoid traffic.",
+            source
+        ));
+        assert!(requests_copy("\u{fffc} please repeat this exactly"));
+        assert!(requests_copy("Zopakuj tu větu"));
+        assert!(!requests_copy("Don't repeat the line"));
+        assert!(!requests_copy("He said: quote me"));
+    }
+
     #[test]
     fn stitched_replies_outside_the_recent_window_are_reviewed_not_silenced() {
         let old = "The price of the night ferry is lower at the weekend.";

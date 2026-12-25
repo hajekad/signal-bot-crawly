@@ -26,7 +26,7 @@ services:
     # --disable-send-log: signal-cli otherwise keeps sent messages in its database for a day,
     # to resend them if a recipient can't decrypt them.
     command: ["-a", "${SIGNAL_PHONE_NUMBER}", "--disable-send-log", "daemon",
-              "--tcp", "0.0.0.0:7583", "--receive-mode=manual"]
+              "--tcp", "0.0.0.0:7583", "--receive-mode=manual", "--no-receive-stdout"]
     read_only: true
     tmpfs:
       # libsignal_jni is extracted here and executed; Docker's tmpfs is noexec by default

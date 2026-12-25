@@ -119,6 +119,18 @@ pub fn compact(
     {
         return;
     }
+    // Passive group traffic must not trigger a second, much larger model
+    // request. The graph's deterministic fallback pins live source records.
+    if crate::config::compact_groups()
+        && matches!(
+            crate::channel::Thread::of(chat),
+            crate::channel::Thread::Group(_)
+        )
+    {
+        let notes = graph.absorb("", &messages[..split]);
+        apply_summary(messages, split, notes);
+        return;
+    }
     let transcript = graph.compaction_input(&messages[..split]);
     if graph.deadline() <= crate::retention::now() {
         return;

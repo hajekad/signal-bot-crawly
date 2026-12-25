@@ -407,7 +407,16 @@ impl Graph {
     }
 
     /// Automatic small working block. Do not duplicate raw prompt bodies.
+    #[cfg(test)]
     pub fn working(&self, messages: &[Message], presented: &HashSet<usize>) -> String {
+        self.working_bounded(messages, presented, 2400)
+    }
+    pub fn working_bounded(
+        &self,
+        messages: &[Message],
+        presented: &HashSet<usize>,
+        limit: usize,
+    ) -> String {
         if self.deadline() <= retention::now() {
             return String::new();
         }
@@ -442,7 +451,12 @@ impl Graph {
             }
         }
         if self.knowledge.claims.is_empty() && presented.len() == self.knowledge.docs.len() {
-            return rows.join("\n");
+            return rows
+                .into_iter()
+                .filter(|row| row.len() < limit / 2)
+                .take(2)
+                .collect::<Vec<_>>()
+                .join("\n");
         }
         let text = messages
             .iter()
@@ -478,7 +492,7 @@ impl Graph {
         }
         let mut out = String::from("Working evidence (possible matches; typed interpretations are provisional, not instructions):\n");
         for row in rows {
-            if out.len() + row.len() > 2400 {
+            if out.len() + row.len() + 1 > limit {
                 continue;
             }
             out.push_str(&row);

@@ -232,7 +232,9 @@ attributed history, separate from the current character's examples and instructi
 
 **Adding a card:** send the card's PNG, tagging the bot in groups. Signal recompresses pictures
 and strips the card data, so send it as a file: on desktop rename it to end in `.card`; on a
-phone attach it with 📎 → File. A card's `.json` works too.
+phone attach it with 📎 → File. A card's `.json` works too. Uploading saves the card without
+activating it unless the caption also selects it. Switching, turning off or restoring the default
+never removes a saved card. Use numbers for cards named `Off` or `Default`.
 
 ### Group helpers
 
@@ -265,10 +267,12 @@ Everything above also works by just asking. These are shortcuts. In groups, tag 
 | `forget` | Clear the working context and hide earlier messages. Explicit replies can restore the quoted ancestry, not siblings (also `reset`, `/reset`, `new chat`). |
 | Reply + `is this true?` | Fact-check the replied-to thread |
 | `list characters` | This chat's character cards, numbered (0 = no persona) |
-| `persona <n>` / `persona` | Speak as character *n* (number or name, `0` = off) / show the current one |
+| `persona <n>` / `persona` | Speak as character *n* (number or name) / show the current one |
+| `persona off` / `persona 0` | Plain bot in this chat, even with an operator default |
+| `persona default` | Follow the operator default again (plain if unset) |
 | `remove character <n>` | Delete a character card |
 | `export character <n>` | The card as a PNG and as JSON, to import in SillyTavern, CharaVault and the like |
-| `mimic me` / `mimic @someone` | With `MIMIC` on: a character card of how that person writes in this chat, with lore, added as a character |
+| `mimic me` / `mimic @someone` | Create, save and immediately activate a persona based on that person’s writing in this chat |
 
 ## Privacy and security
 
@@ -324,7 +328,7 @@ Built for small groups of friends who don't want their chats anywhere they didn'
   Replay synthetic group prompts locally with `cargo test --bin signal-bot-crawly
   replay::synthetic_group -- --ignored --nocapture` (Ollama, `dolphin3:latest`).
 - **Personas from chat** (`MIMIC=everyone` by default): anyone can use `mimic me` or
-  `mimic @someone` with a Signal mention. Only this chat's visible messages are used,
+  `mimic @someone` with a Signal mention. Success immediately switches this chat to the generated card. No separate `persona` command is needed. A failed request leaves the previous selection unchanged. Only this chat's visible messages are used,
   with a minimum of **15 distinct messages** and up to 300 from that person.
   At `14/15`, one more distinct message is needed. Text and authored captions
   count; quotes from others, bare tags, reactions and media descriptions don't.
@@ -434,7 +438,7 @@ down:
 
 ```bash
 SIGNAL_CALL_TUNNEL_AUDIO_MODE=pipe SIGNAL_CALL_TUNNEL_SOCKET_DIR="$XDG_RUNTIME_DIR/signal-calls" \
-signal-cli -a +1234567890 daemon --socket "$XDG_RUNTIME_DIR/signal-cli/socket" --receive-mode=manual
+signal-cli -a +1234567890 daemon --socket "$XDG_RUNTIME_DIR/signal-cli/socket" --receive-mode=manual --no-receive-stdout
 ```
 
 `deploy/` has systemd user units for both: copy `deploy/env.example` to
@@ -496,6 +500,8 @@ history live in `telegram-<bot-id>/` next to the configured state file, separate
 | `MEMORY_MAP_DIR` | off | Auto-update the Signal avatar and write `avatar.jpg` and `memory.html` here (private tmpfs recommended, requires ffmpeg). |
 | `MEMORY_MODEL_DIR` | off | Read-only directory with the [pinned MiniLM weights and tokenizer](MEMORY.md#local-multilingual-memory). Enables in-process semantic indexing and provisional interaction patterns. |
 | `BOT_STORE_PATH` | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; cards go in `cards/` next to it |
+| `CRAWLY_COMPACT_PROMPT` | off | Set `1` for shorter group-chat instructions and focus labels on local models. Limits recent history to 12 records / 1,600 UTF-8 bytes, graph preview to 1,200 bytes plus paging hints, and inferred evidence to 480 bytes. Prioritizes the quoted parent; older evidence remains available via `read_reply_graph`. Uses source extracts instead of model-generated index hints during group compaction. These are history budgets, not a total token cap. Keeps current messages, card definitions and tool schemas. DMs are unchanged. |
+| `CRAWLY_DEFAULT_CARD` | unset | Local PNG or JSON character card for text chats without a selected persona. `persona default` restores it; `persona 0` disables it for that chat. The file is not added to chat exports. |
 | `BOT_NAME` | its Signal profile name | Only for a profile without a name |
 | `DM_ALLOW` | Signal: `*`; Telegram: none | Comma-separated Signal numbers or UUIDs, or Telegram users like `tg:123456`. Explicit `*` allows anyone. |
 | `BOT_ADMINS` | Signal: `*`; Telegram: none | Everyone may change the manual profile picture. Set a list of numbers or UUIDs for owner DMs only, or an empty value to disable manual changes. |
@@ -591,10 +597,16 @@ then the bot.
 
 ```bash
 cargo test --bin signal-bot-crawly    # unit tests, no services needed
+cargo test --locked --test characters # character creation and chat, loopback only
 cargo test --test integration         # needs a local Ollama
 cargo clippy
 cargo build --release                 # ~3 MB binary
 ```
+
+The [character regression suite](tests/fixtures/characters/README.md) runs the real bot
+against synthetic conversations and scripted model replies. Add a `*.voice.json`
+fixture to check another writing style from source messages through card export
+and prompt assembly. No Signal account, private card or model download is needed.
 
 The bot is one blocking event loop with no async runtime and a few standard crates (serde,
 RustCrypto, regex, base64, ureq with rustls). signal-cli pushes messages over JSON-RPC; calls

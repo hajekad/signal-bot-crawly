@@ -67,6 +67,22 @@ impl EncryptedStore {
         self.save()
     }
 
+    /// Unlike revocations, a preference change should only take effect if saved.
+    pub fn try_preference(&mut self, key: String, value: Option<String>) -> Result<(), String> {
+        let old = self.data.remove(&key);
+        if let Some(value) = value {
+            self.data.insert(key.clone(), value);
+        }
+        if let Err(e) = self.save() {
+            self.data.remove(&key);
+            if let Some(old) = old {
+                self.data.insert(key, old);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Set a key-value pair and persist to disk.
     pub fn set(&mut self, key: &str, value: &str) {
         self.data.insert(key.to_string(), value.to_string());

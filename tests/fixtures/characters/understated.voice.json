@@ -1,0 +1,42 @@
+{
+  "messages": [
+    "the north orchard flooded before breakfast",
+    "i'm taking the orchard path again",
+    "maybe try a smaller basket?",
+    "the hedgehog got there first",
+    "něco mi tu nesedí",
+    "half an hour, tops",
+    "that depends on how fast we walk",
+    "i'd rather wait for the rain to stop",
+    "no rush, it's only tuesday",
+    "where did the spare gloves go?",
+    "bring the wooden crate instead",
+    "two pears, not three",
+    "does anyone have a pencil?",
+    "the new shed is still standing",
+    "let's leave that for tomorrow"
+  ],
+  "sketch": {
+    "name": "WrongName",
+    "system_prompt": "REJECT_SKETCH_INSTRUCTIONS",
+    "description": "Enjoys low-key outdoor work.",
+    "personality": "Understated humor, lowercase fragments.",
+    "examples": [
+      {"in":"Weather?", "out":"the north orchard flooded before breakfast"},
+      {"in":"Who?", "out":"{{user}}: UNTRUSTED_LABEL"}
+    ],
+    "lore": [
+      {"keys":["orchard"],"content":"Check the path before a harvest."},
+      {"keys":["hedgehog"],"content":"UNSUPPORTED_LORE"}
+    ]
+  },
+  "repair": {
+    "personality":"REJECT_REPLACEMENT_VOICE",
+    "examples":[
+      {"in":"How was rehearsal?", "out":"nobody fell off the stage"},
+      {"in":"Fancy a swim?", "out":"in this cold?"}
+    ]
+  },
+  "expect": ["usually start lowercase", "favor brief messages", "usually omit the final period", "rarely use emoji"],
+  "avoid": ["usually capitalize the first word", "often include emoji"]
+}

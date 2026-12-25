@@ -2311,11 +2311,23 @@ pub fn complete_with(
         .iter()
         .map(|m| json!({"role": m.role, "content": m.content}))
         .collect();
-    let instructions = format!(
-        "{}\n\n{}",
-        capabilities(&tools, !is_dm_chat(to)),
+    // Group chat already includes the full schemas and the compact action
+    // policy. Keep MCP instructions, but don't repeat every tool description.
+    let instructions = if crate::config::compact_groups()
+        && !is_dm_chat(to)
+        && hooks
+            .extra_tools
+            .iter()
+            .any(|t| t["function"]["name"] == "read_reply_graph")
+    {
         instructions
-    );
+    } else {
+        format!(
+            "{}\n\n{}",
+            capabilities(&tools, !is_dm_chat(to)),
+            instructions
+        )
+    };
     match convo.first_mut() {
         Some(first) if first["role"] == "system" => {
             let text = format!(

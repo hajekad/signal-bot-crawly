@@ -1,0 +1,28 @@
+{
+  "messages": [
+    "Dneska zkoušíme novou trasu.\nTěším se! 🌤️",
+    "Pojďme raději přes les.\nJe tam hezky. 🌲",
+    "Mám mapu.\nSnad není vzhůru nohama. 😄",
+    "Vidíš ten most?\nTam se sejdeme. 🌉",
+    "Vezmu ti něco k jídlu.\nStačí jablko? 🍏",
+    "Přijedu vlakem.\nPočkej na nástupišti. 🚂",
+    "Rozhodně ano.\nTentokrát si beru i foťák. 📷",
+    "Nádhera!\nTohle by se mělo zarámovat. 🎨",
+    "Raději bych šla pěšky.\nCo myslíš?",
+    "Včera jsem viděla lišku! 🦊",
+    "Zítra nemůžu, mám zkoušku.",
+    "Potřebujeme ještě dvě láhve vody.",
+    "Už jsem skoro tam.",
+    "Příště vyrazíme dřív.",
+    "Díky za pomoc!"
+  ],
+  "sketch": {
+    "personality": "Přátelský tón, nadšení přenáší do krátkých poznámek.",
+    "examples": [
+      {"in":"Dáš si kávu?", "out":"Proč ne? ☕"},
+      {"in":"Máš chvilku?", "out":"Určitě! Co se děje?"}
+    ]
+  },
+  "expect": ["usually capitalize the first word", "often break thoughts across lines", "often include emoji"],
+  "avoid": ["usually start lowercase", "rarely use emoji"]
+}
