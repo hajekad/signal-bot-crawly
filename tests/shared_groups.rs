@@ -266,9 +266,15 @@ fn start(name: &str, web: std::net::SocketAddr) -> (Running, TcpStream) {
     let signal = TcpListener::bind("127.0.0.1:0").unwrap();
     let home = std::env::temp_dir().join(format!("crawly-synthetic-{name}-{}", std::process::id()));
     std::fs::create_dir(&home).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_signal-bot-crawly"));
+    command.env_clear();
+    if name == "review" {
+        command
+            .env("CRAWLY_TRACE_PATH", home.join("trace.jsonl"))
+            .env("CRAWLY_TRACE_PROBES", "boat,weekends");
+    }
     let bot = Running(
-        Command::new(env!("CARGO_BIN_EXE_signal-bot-crawly"))
-            .env_clear()
+        command
             .env("HOME", &home)
             .env("SIGNAL_CLI_ATTACHMENTS", &home)
             .env("BOT_STATE_KEY", "synthetic-store")
@@ -331,7 +337,7 @@ fn reviewing_a_copied_answer_keeps_the_historical_swipe_and_current_speaker() {
             });
         }
     });
-    let (_bot, mut socket) = start("review", web);
+    let (bot, mut socket) = start("review", web);
     let mut sent = 0;
     for line in BufReader::new(socket.try_clone().unwrap()).lines() {
         let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -384,6 +390,72 @@ fn reviewing_a_copied_answer_keeps_the_historical_swipe_and_current_speaker() {
     }
     assert_eq!(sent, 2);
     provider.join().unwrap();
+    let path = bot.1.join("trace.jsonl");
+    let start = std::time::Instant::now();
+    let raw = loop {
+        let raw = std::fs::read_to_string(&path).unwrap();
+        if raw.matches("delivery.result").count() == 2 && raw.ends_with('\n') {
+            break raw;
+        }
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    for private in [
+        "boat",
+        "weekends",
+        WHO,
+        OTHER,
+        ME,
+        "private alias",
+        "synthetic",
+        "@Lee",
+        FIRST,
+    ] {
+        assert!(!raw.contains(private));
+    }
+    let events: Vec<Value> = raw
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let mut attempts = std::collections::HashSet::new();
+    for event in &events {
+        if event["event"] == "inference.start" {
+            let id = event["request"].as_u64().unwrap();
+            assert!(attempts.insert(id));
+            for stage in [
+                "inference.request",
+                "inference.http",
+                "inference.response",
+                "inference.end",
+            ] {
+                assert!(events
+                    .iter()
+                    .any(|e| e["request"] == id && e["event"] == stage));
+            }
+        }
+    }
+    assert_eq!(attempts.len(), 3);
+    let turn = &events.last().unwrap()["turn"];
+    assert!(turn.is_string());
+    let rows: Vec<_> = events.iter().filter(|e| e["turn"] == *turn).collect();
+    for stage in [
+        "inbound.accepted",
+        "route",
+        "context.start",
+        "agent.round",
+        "inference.request",
+        "inference.response",
+        "inference.end",
+        "review.revised",
+        "validation.result",
+        "delivery.plan",
+        "delivery.result",
+    ] {
+        assert!(rows.iter().any(|e| e["event"] == stage), "missing {stage}");
+    }
+    assert!(rows
+        .iter()
+        .any(|e| e["event"] == "delivery.plan" && e["data"]["hits"] == json!([1])));
 }
 
 #[test]

@@ -17,10 +17,10 @@ use regex::{Captures, Regex, RegexBuilder};
 use serde_json::Value;
 use std::sync::OnceLock;
 
-const DEFAULT_MAIN_PROMPT: &str = "Reply as {{char}} to {{user}} on Signal.";
+const DEFAULT_MAIN_PROMPT: &str = "Reply as {{char}} to {{user}} on {platform}.";
 // The current speaker is identified in each turn. Rotating the group member
 // here would invalidate the entire cached character definition and history.
-const DEFAULT_MAIN_PROMPT_GROUP: &str = "Speak as {{char}} in this Signal group.";
+const DEFAULT_MAIN_PROMPT_GROUP: &str = "Speak as {{char}} in this {platform} group.";
 /// Messages scanned for lorebook keys when the book doesn't set `scan_depth`
 const DEFAULT_SCAN_DEPTH: usize = 4;
 const MAX_RECURSION_PASSES: usize = 3;
@@ -823,7 +823,10 @@ impl Card {
         } else {
             DEFAULT_MAIN_PROMPT
         };
-        let default_main = apply_macros(default_main, &self.macros(setting.user, ""));
+        let default_main = apply_macros(
+            &default_main.replace("{platform}", crate::platform_name()),
+            &self.macros(setting.user, ""),
+        );
         let m = self.macros(setting.user, &default_main);
         let at = |p: Position| -> Vec<&str> {
             lore.iter()

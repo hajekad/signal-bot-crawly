@@ -1,6 +1,7 @@
 //! Opt-in Telegram Bot API text transport. The token is part of the URL: never
 //! log requests, transport errors or response bodies, or follow redirects.
-use crate::channel::{Capabilities, Channel, Group, Inbound, Mention, Message, Quote};
+use crate::channel::format::{FormattedText, Span, Style};
+use crate::channel::{Capabilities, Channel, Group, Inbound, Mention, Message, Quote, Transcript};
 use crate::{crypto::Private, retention};
 use serde_json::{json, Value};
 use std::{
@@ -194,6 +195,7 @@ impl Telegram {
         let sender = account(from)?;
         let chat = format!("tg:{}", wire["chat"]["id"].as_i64()?);
         if !self.allowed(&chat) {
+            crate::trace::event!("telegram.denied", "edit":edited);
             return None;
         }
         let group_id = match wire["chat"]["type"].as_str()? {
@@ -202,7 +204,12 @@ impl Telegram {
             _ => return None,
         };
         if edited {
-            let q = state.quote(&chat, wire)?;
+            let Some(q) = state.quote(&chat, wire) else {
+                crate::trace::event!("telegram.edit_miss", "cached":false);
+                return None;
+            };
+            let _scope = crate::trace::scope(&chat, q.id);
+            crate::trace::event!("telegram.edit", "hits":wire["text"].as_str().map(crate::trace::hits));
             return Some(Inbound::Change(
                 chat,
                 retention::Change::Edit(q, wire["text"].as_str()?.replace('\u{fffc}', "�")),
@@ -215,6 +222,8 @@ impl Telegram {
             || (account(&parent["from"]).as_ref() == Some(&self.id)
                 && parent["chat"]["id"] == wire["chat"]["id"]);
         let timestamp = state.remember(&chat, &sender, wire)?;
+        let _scope = crate::trace::scope(&chat, timestamp);
+        crate::trace::event!("telegram.received", "native_reply":parent.is_object(), "resolved":quote.is_some(), "mentioned":!mentions.is_empty());
         if let Some(name) = from["first_name"].as_str() {
             state.names.insert(sender.clone(), name.into());
         }
@@ -233,8 +242,9 @@ impl Telegram {
     fn send(
         &self,
         to: &str,
-        text: &str,
+        markdown: &str,
         reply: Option<&Message>,
+        transcript: Option<Transcript>,
         live: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         if !self.allowed(to) {
@@ -262,35 +272,86 @@ impl Telegram {
                 });
             }
         }
-        let mut rest = text;
+        let FormattedText { text, mut spans } = FormattedText::parse(markdown);
+        if text.trim().is_empty() {
+            return Err("Empty Telegram message".into());
+        }
+        // Telegram expects outer entities before their nested spans.
+        spans.sort_by_key(|s| {
+            (
+                s.offset,
+                std::cmp::Reverse(s.length),
+                s.style == Style::Code,
+            )
+        });
+        let mut rest = text.as_str();
+        let mut offset = 0;
         while !rest.is_empty() {
             let end = rest.char_indices().nth(4096).map_or(rest.len(), |(i, _)| i);
             let (part, tail) = rest.split_at(end);
             params["text"] = json!(part);
+            let next = offset + part.encode_utf16().count();
+            params["entities"] = Value::Array(entities(&spans, offset, next));
+            offset = next;
             if !live() {
                 return Err("Expired Telegram message".into());
             }
-            let sent = self.api.call("sendMessage", params.clone())?;
+            crate::trace::event!("telegram.send", "reply":quote.is_some(), "record":transcript.is_some(),"notice":transcript==Some(Transcript::Notice),"more":!tail.is_empty(),"bytes":part.len(),"hits":crate::trace::hits(part));
+            let sent = self
+                .api
+                .call("sendMessage", params.clone())
+                .inspect_err(|_| {
+                    crate::trace::event!("telegram.send_failed", "ok":false);
+                })?;
             let mut state = self.state.lock().unwrap();
             let timestamp = state
                 .remember(to, &self.id, &sent)
                 .ok_or("Missing Telegram delivery id")?;
-            let msg = Message {
-                sender: self.id.clone(),
-                sender_uuid: Some(self.id.clone()),
-                sender_name: Some(self.name.clone()),
-                timestamp,
-                text: part.into(),
-                group_id: chat_id(to).filter(|n| *n < 0).map(|_| to.to_owned()),
-                quote: quote.take(),
-                ..Default::default()
-            };
-            state.sent.push(Private::new(&(to, msg)));
+            crate::trace::event!("telegram.sent", "message":crate::trace::id(to,timestamp), "parent":quote.as_ref().map(|q|crate::trace::id(to,q.id)));
+            if let Some(transcript) = transcript {
+                let msg = Message {
+                    transcript,
+                    sender: self.id.clone(),
+                    sender_uuid: Some(self.id.clone()),
+                    sender_name: Some(self.name.clone()),
+                    timestamp,
+                    text: part.into(),
+                    group_id: chat_id(to).filter(|n| *n < 0).map(|_| to.to_owned()),
+                    quote: quote.take(),
+                    ..Default::default()
+                };
+                state.sent.push(Private::new(&(to, msg)));
+            }
             params.as_object_mut().unwrap().remove("reply_parameters");
             rest = tail;
         }
         Ok(())
     }
+}
+
+/// Clip ranges at part boundaries, using the offset within each outgoing part.
+/// Telegram forbids code inside other entities: prefer the outer style (in
+/// particular, never unhide the contents of a spoiler).
+fn entities(spans: &[Span], from: usize, to: usize) -> Vec<Value> {
+    let mut outer_end = from;
+    let mut result = Vec::new();
+    for span in spans.iter().take_while(|s| s.offset < to) {
+        let start = span.offset.max(from);
+        let end = (span.offset + span.length).min(to);
+        if start >= end || (span.style == Style::Code && start < outer_end) {
+            continue;
+        }
+        let kind = match span.style {
+            Style::Bold => "bold",
+            Style::Italic => "italic",
+            Style::Strike => "strikethrough",
+            Style::Spoiler => "spoiler",
+            Style::Code => "code",
+        };
+        result.push(json!({"type":kind,"offset":start-from,"length":end-start}));
+        outer_end = outer_end.max(end);
+    }
+    result
 }
 
 // Telegram entity offsets count UTF-16 code units, not bytes or Rust chars.
@@ -385,6 +446,7 @@ impl Channel for Telegram {
                 .and_then(|i| i.checked_add(1))
                 .ok_or("Invalid update id")?;
             if next <= state.offset {
+                crate::trace::event!("telegram.duplicate", "ignored":true);
                 continue;
             }
             state.offset = next;
@@ -394,38 +456,39 @@ impl Channel for Telegram {
         }
         Ok((!batch.is_empty()).then_some(batch))
     }
-    fn send_message(&self, to: &str, text: &str) -> Result<(), String> {
-        self.send(to, text, None, &|| true)
-    }
-    fn send_message_when(
+    fn send_text_when(
         &self,
         to: &str,
-        text: &str,
+        markdown: &str,
+        transcript: Transcript,
         live: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        self.send(to, text, None, live)
+        self.send(to, markdown, None, Some(transcript), live)
     }
     fn send_message_tagging(
         &self,
         to: &str,
-        text: &str,
+        markdown: &str,
         _: &[(String, String)],
         until: i64,
     ) -> Result<(), String> {
-        self.send_draft(to, text, &[], None, until)
+        self.send_draft(to, markdown, &[], None, until)
     }
     fn send_draft(
         &self,
         to: &str,
-        text: &str,
+        markdown: &str,
         _: &[(String, String)],
         reply: Option<&Message>,
         until: i64,
     ) -> Result<(), String> {
-        self.send(to, text, reply, &|| retention::now() < until)
+        self.send(to, markdown, reply, Some(Transcript::Conversation), &|| {
+            retention::now() < until
+        })
     }
-    fn send_digest(&self, to: &str, text: &str, until: i64) -> Result<(), String> {
-        self.send_draft(to, text, &[], None, until)
+    fn send_digest(&self, to: &str, markdown: &str, until: i64) -> Result<(), String> {
+        // Like Signal digests, do not detach a summary from its revocable sources.
+        self.send(to, markdown, None, None, &|| retention::now() < until)
     }
     fn take_sent(&self) -> Vec<(String, Message)> {
         std::mem::take(&mut self.state.lock().unwrap().sent)
@@ -592,6 +655,229 @@ mod tests {
         m["message_id"] = json!(1015);
         assert_ne!(s.remember("tg:-90", "tg:99", &m).unwrap(), first.timestamp);
     }
+    #[test]
+    fn notices_are_addressable_graph_evidence_but_digests_are_not() {
+        let (bot, _) = bot();
+        bot.send_message("tg:-90", "real answer").unwrap();
+        bot.send_notice("tg:-90", "Shortcuts").unwrap();
+        bot.send_digest("tg:-90", "summary", i64::MAX).unwrap();
+        bot.send_message("tg:42", "another answer").unwrap();
+        let history = bot.take_sent();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].1.text, "real answer");
+        assert!(!history[0].1.is_notice());
+        assert!(history[1].1.is_notice());
+        assert_eq!(history[1].1.text, "Shortcuts");
+        assert_eq!(history[2].1.text, "another answer");
+        let mut m = message();
+        m["text"] = json!("what does that mean?");
+        m["entities"] = json!([]);
+        m["reply_to_message"] = json!({"chat":m["chat"],"message_id":102,"from":{"id":7}});
+        let mut state = bot.state.lock().unwrap();
+        let Some(Inbound::Message(reply)) = bot.parse(&mut state, &json!({"message":m})) else {
+            panic!()
+        };
+        assert!(reply.mentions_bot);
+        let q = reply.quote.unwrap();
+        assert_eq!(q.id, history[1].1.timestamp);
+        assert!(q.text.is_empty());
+    }
+
+    #[test]
+    fn text_only_actions_and_commands_match_transport() {
+        let (bot, _) = bot();
+        let text = bot.capabilities();
+        let signal = crate::signal::SIGNAL.capabilities();
+        for group in [true, false] {
+            let menu = crate::shortcuts(text, "", group, crate::mimic::Mode::Everyone);
+            for unsupported in [
+                "voices",
+                "imagine",
+                "PNG",
+                "@someone",
+                "shared groups",
+                "calls",
+                "export character",
+            ] {
+                assert!(!menu.contains(unsupported), "{unsupported}");
+            }
+            assert!(menu.contains("mimic me") && menu.contains("search"));
+            assert!(text.actions(group).contains("[reply PickRefN]"));
+            assert!(!text.actions(group).contains("[react"));
+            assert!(signal.actions(group).contains("[react"));
+        }
+        assert!(!text.writing_hint().contains("@Name /help"));
+        assert!(signal.writing_hint().contains("@Name /help"));
+        for cmd in [
+            crate::Command::Imagine("sun".into()),
+            crate::Command::ExportCharacter(None),
+            crate::Command::Voices,
+        ] {
+            assert!(!text.supports_command(&cmd));
+        }
+        assert!(signal.supports_command(&crate::Command::Imagine("sun".into())));
+        assert!(signal
+            .validate_reply("[react PickRef1 👍]", |_| true)
+            .is_some());
+    }
+
+    #[test]
+    fn direct_reaction_retries_once_but_ambient_can_be_silent() {
+        use crate::{Delivery, Pending, Speech};
+        let (bot, api) = bot();
+        let caps = bot.capabilities();
+        let mut turn = Pending::default();
+        let Some(Inbound::Message(m)) = bot.parse(
+            &mut bot.state.lock().unwrap(),
+            &json!({"message":message()}),
+        ) else {
+            panic!()
+        };
+        let speech = Speech {
+            chat: "tg:-90",
+            card_id: None,
+            deadline: i64::MAX,
+            persona: None,
+            chosen: None,
+            model: String::new(),
+        };
+        let send = |turn: &Pending| {
+            crate::deliver(&bot, speech.chat, turn, None, &[], &speech, &mut || true)
+        };
+        let reaction = "[reply PickRef1] [react PickRef1 👍]";
+        turn.push(*m, false);
+        for empty in [reaction, "[reply PickRef1]", "[silent]", "[react nope]", ""] {
+            assert!(caps.validate_reply(empty, |_| true).is_none());
+        }
+        assert!(crate::retry_invalid::<()>(&turn, || panic!("unsolicited retry")).is_err());
+        turn.draft = Some(crate::clean_chat_reply(reaction).unwrap());
+        assert_eq!(send(&turn), Delivery::Suppressed);
+        assert!(api.calls.lock().unwrap().is_empty());
+        let mut direct = Pending::default();
+        direct.push(turn.messages.remove(0), true);
+        let mut retries = 0;
+        direct.draft = Some(
+            crate::retry_invalid(&direct, || {
+                retries += 1;
+                caps.validate_reply("[react 👍] April", |_| true)
+                    .ok_or_else(|| "failed".to_owned())
+            })
+            .unwrap(),
+        );
+        assert_eq!(retries, 1);
+        assert_eq!(send(&direct), Delivery::Sent);
+        let calls = api.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1["text"], "April");
+        assert_eq!(calls[0].1["reply_parameters"]["message_id"], 15);
+    }
+
+    #[test]
+    fn only_a_private_draft_may_be_replayed() {
+        use crate::Delivery::*;
+        let deferred = || Err(crate::rpc::DEFERRED.to_owned());
+        assert_eq!(Suppressed.then(deferred()), Deferred);
+        assert_eq!(Suppressed.then(Err("failed".into())), Failed);
+        assert_eq!(Sent.then(deferred()), Partial);
+        assert_eq!(Failed.then(deferred()), Failed);
+        assert_eq!(Failed.then(Ok(())), Partial);
+    }
+    #[test]
+    fn formatted_sends_match_signal_and_archive_the_visible_text() {
+        let (bot, api) = bot();
+        let markdown = "🦆 **Hi _Zoë_** ~no~ ||ok|| `x*y`\n2*3*4 snake_case_name";
+        let signal = crate::signal::send_params("Z3JvdXA=", markdown, &[]);
+        let visible = "🦆 Hi Zoë no ok x*y\n2*3*4 snake_case_name";
+        assert_eq!(signal["message"], visible);
+        assert_eq!(
+            signal["textStyle"],
+            json!([
+                "6:3:ITALIC",
+                "3:6:BOLD",
+                "10:2:STRIKETHROUGH",
+                "13:2:SPOILER",
+                "16:3:MONOSPACE"
+            ])
+        );
+        bot.send_draft("tg:-90", markdown, &[], None, i64::MAX)
+            .unwrap();
+        bot.send_digest("tg:-90", markdown, i64::MAX).unwrap();
+        let sent = bot.take_sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.text, visible);
+        for (_, request) in api.calls.lock().unwrap().iter() {
+            assert_eq!(request["text"], signal["message"]);
+            assert!(request.get("parse_mode").is_none());
+            assert_eq!(
+                request["entities"],
+                json!([
+                    {"type":"bold","offset":3,"length":6},
+                    {"type":"italic","offset":6,"length":3},
+                    {"type":"strikethrough","offset":10,"length":2},
+                    {"type":"spoiler","offset":13,"length":2},
+                    {"type":"code","offset":16,"length":3}
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn help_and_status_use_native_styles_not_markdown_delimiters() {
+        let (bot, api) = bot();
+        let menu = crate::shortcuts(
+            bot.capabilities(),
+            "@Test_Bot ",
+            true,
+            crate::mimic::Mode::Everyone,
+        );
+        for markdown in [menu, "Stay mode on. *@Test_Bot shut* turns it off.".into()] {
+            bot.send_notice("tg:-90", &markdown).unwrap();
+            let signal = crate::signal::send_params("Z3JvdXA=", &markdown, &[]);
+            let sent = bot.take_sent();
+            let calls = api.calls.lock().unwrap();
+            let wire = &calls.last().unwrap().1;
+            assert_eq!(wire["text"], signal["message"]);
+            assert_eq!(sent[0].1.text, wire["text"]);
+            assert!(sent[0].1.is_notice());
+            assert!(!sent[0].1.text.contains('*'));
+            assert!(sent[0].1.text.contains("@Test_Bot shut"));
+            assert_eq!(
+                wire["entities"].as_array().unwrap().len(),
+                signal["textStyle"].as_array().unwrap().len()
+            );
+        }
+    }
+
+    #[test]
+    fn telegram_clips_and_rebases_utf16_spans_per_part() {
+        let (bot, api) = bot();
+        let input = format!("{}**🚀xy** _next_", "a".repeat(4095));
+        bot.send_message("tg:42", &input).unwrap();
+        let calls = api.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].1["entities"],
+            json!([{"type":"bold","offset":4095,"length":2}])
+        );
+        assert_eq!(calls[1].1["text"], "xy next");
+        assert_eq!(
+            calls[1].1["entities"],
+            json!([{"type":"bold","offset":0,"length":2},{"type":"italic","offset":3,"length":4}])
+        );
+    }
+
+    #[test]
+    fn nested_code_cannot_disable_a_spoiler_or_break_telegram_delivery() {
+        let (bot, api) = bot();
+        bot.send_message("tg:42", "||hidden `word`||").unwrap();
+        let calls = api.calls.lock().unwrap();
+        assert_eq!(calls[0].1["text"], "hidden word");
+        assert_eq!(
+            calls[0].1["entities"],
+            json!([{"type":"spoiler","offset":0,"length":11}])
+        );
+    }
+
     #[test]
     fn long_unicode_sends_check_liveness_per_part() {
         let (bot, api) = bot();

@@ -1,5 +1,6 @@
 //! Signal over a signal-cli daemon: envelope parsing and the calls the bot makes.
 
+use crate::channel::format::{FormattedText, Style};
 use crate::rpc::{Endpoint, Event, Rpc};
 use serde_json::{json, Value};
 use std::sync::{
@@ -8,7 +9,9 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use crate::channel::{Attachment, Group, Mention, Message, Quote, Reaction, SharedGroup, Thread};
+use crate::channel::{
+    Attachment, Group, Mention, Message, Quote, Reaction, SharedGroup, Thread, Transcript,
+};
 
 /// A reaction somebody else made, or None for anything else.
 pub fn parse_reaction(env: &Value, own_ids: &[&str]) -> Option<Reaction> {
@@ -357,6 +360,7 @@ pub fn parse_envelope(env: &Value, own_ids: &[&str]) -> Option<Message> {
     let mentions_bot = replies_to_bot || mentions.iter().any(|m| is_own(&m.uuid));
     let voice_note = text.is_empty() && attachments.iter().any(|a| a.voice_note);
     Some(Message {
+        transcript: Transcript::Conversation,
         // Provenance is assigned only after verifying profile labels.
         original: None,
         voice_generation: None,
@@ -488,21 +492,19 @@ fn target(to: &str, mut params: Value) -> Value {
     params
 }
 
-/// Signal's text styles for a message, with the markdown markers removed.
-/// The REST gateway's `text_mode: styled` used to do this; signal-cli takes
-/// explicit `start:length:STYLE` ranges in UTF-16 units instead.
+/// Convert the shared text to signal-cli ranges after replacing native tags.
 fn styled_text(input: &str, people: &[(String, String)]) -> (String, Vec<String>, Vec<String>) {
-    let mut out = String::with_capacity(input.len());
-    let mut pos16 = 0usize;
-    let mut styles = Vec::new();
-    render(input, &mut out, &mut pos16, &mut styles);
+    let FormattedText {
+        mut text,
+        mut spans,
+    } = FormattedText::parse(input);
     // signal-cli transmits the supplied text verbatim. Signal clients
     // address people with a single object replacement character, not the
     // visible @name. Both styles and mention offsets count UTF-16 units.
-    let tags = find_mentions(&out, people);
+    let tags = find_mentions(&text, people);
     let mut mentions = Vec::new();
     if !tags.is_empty() {
-        let body: Vec<u16> = out.encode_utf16().collect();
+        let body: Vec<u16> = text.encode_utf16().collect();
         let mut wire = Vec::with_capacity(body.len());
         let mut cursor = 0;
         for (start, len, uuid) in &tags {
@@ -512,113 +514,40 @@ fn styled_text(input: &str, people: &[(String, String)]) -> (String, Vec<String>
             cursor = start + len;
         }
         wire.extend_from_slice(&body[cursor..]);
-        out = String::from_utf16(&wire).expect("tag boundaries are whole characters");
+        text = String::from_utf16(&wire).expect("tag boundaries are whole characters");
         let offset = |pos: usize| {
             pos - tags
                 .iter()
                 .map(|(start, len, _)| pos.saturating_sub(start + 1).min(len - 1))
                 .sum::<usize>()
         };
-        for (start, len, _) in &mut styles {
-            let end = offset(*start + *len);
-            *start = offset(*start);
-            *len = end - *start;
+        for span in &mut spans {
+            let end = offset(span.offset + span.length);
+            span.offset = offset(span.offset);
+            span.length = end - span.offset;
         }
-        styles.retain(|(_, len, _)| *len > 0);
+        spans.retain(|span| span.length > 0);
     }
-    let styles = styles
+    let styles = spans
         .into_iter()
-        .map(|(start, len, style)| format!("{}:{}:{}", start, len, style))
+        .map(|span| {
+            let kind = match span.style {
+                Style::Bold => "BOLD",
+                Style::Italic => "ITALIC",
+                Style::Strike => "STRIKETHROUGH",
+                Style::Spoiler => "SPOILER",
+                Style::Code => "MONOSPACE",
+            };
+            format!("{}:{}:{kind}", span.offset, span.length)
+        })
         .collect();
-    (out, styles, mentions)
+    (text, styles, mentions)
 }
 
 #[cfg(test)]
 fn markdown_to_styles(input: &str) -> (String, Vec<String>) {
     let (text, styles, _) = styled_text(input, &[]);
     (text, styles)
-}
-
-/// Longest delimiters first, so `**` wins over `*`.
-const DELIMS: [(&str, &str); 6] = [
-    ("**", "BOLD"),
-    ("||", "SPOILER"),
-    ("`", "MONOSPACE"),
-    ("*", "ITALIC"),
-    ("_", "ITALIC"),
-    ("~", "STRIKETHROUGH"),
-];
-
-type Style = (usize, usize, &'static str);
-
-fn render(s: &str, out: &mut String, pos16: &mut usize, styles: &mut Vec<Style>) {
-    let mut i = 0;
-    while i < s.len() {
-        let found = DELIMS.iter().find_map(|&(d, style)| {
-            s[i..]
-                .starts_with(d)
-                .then(|| find_close(s, i, d))
-                .flatten()
-                .map(|close| (d, style, close))
-        });
-        if let Some((d, style, close)) = found {
-            let inner = &s[i + d.len()..close];
-            let start = *pos16;
-            if style == "MONOSPACE" {
-                out.push_str(inner);
-                *pos16 += inner.encode_utf16().count();
-            } else {
-                render(inner, out, pos16, styles);
-            }
-            styles.push((start, *pos16 - start, style));
-            i = close + d.len();
-            continue;
-        }
-        let ch = s[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        *pos16 += ch.len_utf16();
-        i += ch.len_utf8();
-    }
-}
-
-/// Byte index of the delimiter closing the one at `open`, on the same line.
-/// Content must not start or end with whitespace, and the single-character
-/// markers must sit at word boundaries, so `2*3*4`, `snake_case_name` and a
-/// `* bullet` are left alone.
-fn find_close(s: &str, open: usize, d: &str) -> Option<usize> {
-    let word_marker = matches!(d, "*" | "_" | "~");
-    let after = open + d.len();
-    let first = s[after..].chars().next()?;
-    if first.is_whitespace() || s[after..].starts_with(d) {
-        return None;
-    }
-    if word_marker
-        && s[..open]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric)
-    {
-        return None;
-    }
-    let line_end = s[after..].find('\n').map_or(s.len(), |n| after + n);
-    let mut from = after + first.len_utf8();
-    while from <= line_end {
-        let close = from + s[from..line_end].find(d)?;
-        let before_ws = s[..close]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace);
-        let after_alnum = word_marker
-            && s[close + d.len()..]
-                .chars()
-                .next()
-                .is_some_and(char::is_alphanumeric);
-        if !before_ws && !after_alnum {
-            return Some(close);
-        }
-        from = close + 1; // delimiters are ASCII, so +1 stays on a char boundary
-    }
-    None
 }
 
 /// Finds "@Name" tags for known people in an outgoing message's plain text.
@@ -721,9 +650,18 @@ pub fn send_message_when(
     markdown: &str,
     live: impl FnOnce() -> bool,
 ) -> Result<(), String> {
+    send_text_when(to, markdown, Transcript::Conversation, live)
+}
+
+fn send_text_when(
+    to: &str,
+    markdown: &str,
+    transcript: Transcript,
+    live: impl FnOnce() -> bool,
+) -> Result<(), String> {
     let params = send_params(to, markdown, &[]);
     let text = params["message"].as_str().unwrap_or_default().to_owned();
-    send_and_record_as(to, params, None, text, vec![], None, live)
+    send_and_record_as(to, params, None, (text, transcript), vec![], None, live)
 }
 
 /// Send a message, turning "@Name" for anyone in `people` (name, uuid) into a real tag.
@@ -813,7 +751,7 @@ pub fn send_report(
         group,
         &res,
         Some(quote),
-        body,
+        (body, Transcript::Conversation),
         vec![],
         Some(character),
         Default::default(),
@@ -847,9 +785,15 @@ fn send_and_record(
             })
         })
         .collect();
-    send_and_record_as(to, params, quote, text, mentions, draft_to, || {
-        crate::retention::now() < until
-    })
+    send_and_record_as(
+        to,
+        params,
+        quote,
+        (text, Transcript::Conversation),
+        mentions,
+        draft_to,
+        || crate::retention::now() < until,
+    )
 }
 
 /// Like `send_and_record`, archiving `text` as what the message says.
@@ -857,7 +801,7 @@ fn send_and_record_as(
     to: &str,
     params: Value,
     quote: Option<Quote>,
-    text: String,
+    text: (String, Transcript),
     mentions: Vec<Mention>,
     draft_to: Option<&str>,
     live: impl FnOnce() -> bool,
@@ -880,7 +824,7 @@ fn record_delivery(
     to: &str,
     res: &Value,
     quote: Option<Quote>,
-    text: String,
+    (text, transcript): (String, Transcript),
     mentions: Vec<Mention>,
     report: Option<Option<&str>>,
     revoked: Arc<AtomicBool>,
@@ -892,6 +836,7 @@ fn record_delivery(
             crate::crypto::Private::new(&(
                 to.to_string(),
                 Message {
+                    transcript,
                     group_revision: None,
                     original: None,
                     voice_generation: report.map(|_| 0),
@@ -929,7 +874,12 @@ pub fn take_sent() -> impl Iterator<Item = (String, Message)> {
 
 /// Send an image as an attachment, with a caption.
 pub fn send_image(job: &crate::agent::Job, caption: &str, png: &[u8]) -> Result<(), String> {
-    send_images(job, caption, &[("image.png".to_string(), png.to_vec())])
+    send_images(
+        job,
+        caption,
+        &[("image.png".to_string(), png.to_vec())],
+        Transcript::Conversation,
+    )
 }
 
 /// Send several images in one message (shown as an album, in order), each as (file name, bytes).
@@ -937,6 +887,7 @@ pub fn send_images(
     job: &crate::agent::Job,
     caption: &str,
     images: &[(String, Vec<u8>)],
+    transcript: Transcript,
 ) -> Result<(), String> {
     let files: Vec<(String, &str, Vec<u8>)> = images
         .iter()
@@ -949,7 +900,7 @@ pub fn send_images(
             (format!("{}.{}", stem, ext), mime, data.clone())
         })
         .collect();
-    send_files(job, caption, &files)
+    send_files(job, caption, &files, transcript)
 }
 
 /// Send files in one message, each as (file name, MIME type, bytes).
@@ -957,6 +908,7 @@ pub fn send_files(
     job: &crate::agent::Job,
     caption: &str,
     files: &[(String, &str, Vec<u8>)],
+    transcript: Transcript,
 ) -> Result<(), String> {
     use base64::prelude::*;
     let to = job.chat();
@@ -977,14 +929,20 @@ pub fn send_files(
         .collect();
     let mut params = send_params(to, caption, &[]);
     params["attachments"] = json!(attachments);
-    let text = if caption.is_empty() {
-        "[attachment]"
-    } else {
-        caption
-    };
-    send_and_record_as(to, params, None, text.to_owned(), Vec::new(), None, || {
-        job.live()
-    })
+    let text = params["message"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("[attachment]")
+        .to_owned();
+    send_and_record_as(
+        to,
+        params,
+        None,
+        (text, transcript),
+        Vec::new(),
+        None,
+        || job.live(),
+    )
 }
 
 /// A voice message (AAC), as a swipe-reply to `reply_to` when given. `spoken` is what it
@@ -1009,7 +967,10 @@ pub fn send_voice_note(
         to,
         params,
         quote,
-        format!("[voice message] {}", spoken),
+        (
+            format!("[voice message] {}", spoken),
+            Transcript::Conversation,
+        ),
         Vec::new(),
         draft.then_some(to),
         || crate::retention::now() < until,
@@ -1544,6 +1505,7 @@ impl crate::channel::Channel for Signal {
     }
     fn capabilities(&self) -> crate::channel::Capabilities {
         crate::channel::Capabilities {
+            member_tags: true,
             reactions: true,
             presence: true,
             media: true,
@@ -1599,16 +1561,22 @@ impl crate::channel::Channel for Signal {
     fn group_details(&self, group: &str) -> Vec<(&'static str, String)> {
         group_details(group)
     }
-    fn send_message(&self, to: &str, markdown: &str) -> Result<(), String> {
-        send_message(to, markdown)
-    }
-    fn send_message_when(
+    fn send_text_when(
         &self,
         to: &str,
         markdown: &str,
+        transcript: Transcript,
         live: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        send_message_when(to, markdown, live)
+        send_text_when(to, markdown, transcript, live)
+    }
+    fn preserves_mentions(
+        &self,
+        original: &str,
+        revision: &str,
+        people: &[(String, String)],
+    ) -> bool {
+        styled_text(original, people).2 == styled_text(revision, people).2
     }
     fn send_message_tagging(
         &self,
@@ -1648,16 +1616,18 @@ impl crate::channel::Channel for Signal {
         job: &crate::agent::Job,
         caption: &str,
         images: &[(String, Vec<u8>)],
+        transcript: Transcript,
     ) -> Result<(), String> {
-        send_images(job, caption, images)
+        send_images(job, caption, images, transcript)
     }
     fn send_files(
         &self,
         job: &crate::agent::Job,
         caption: &str,
         files: &[(String, &str, Vec<u8>)],
+        transcript: Transcript,
     ) -> Result<(), String> {
-        send_files(job, caption, files)
+        send_files(job, caption, files, transcript)
     }
     fn send_voice_note(
         &self,
@@ -1962,7 +1932,7 @@ mod tests {
             chat,
             &json!({"timestamp":1}),
             None,
-            "old transcript".into(),
+            ("old transcript".into(), Transcript::Conversation),
             vec![],
             None,
             revoked,
@@ -1972,16 +1942,25 @@ mod tests {
             chat,
             &json!({"timestamp":2}),
             None,
-            "new answer".into(),
+            ("new answer".into(), Transcript::Conversation),
             vec![],
             None,
             Arc::default(),
         );
-        let times: Vec<_> = take_sent()
+        record_delivery(
+            chat,
+            &json!({"timestamp":3}),
+            None,
+            ("menu".into(), Transcript::Notice),
+            vec![],
+            None,
+            Arc::default(),
+        );
+        let deliveries: Vec<_> = take_sent()
             .filter(|(to, _)| to == chat)
-            .map(|(_, m)| m.timestamp)
+            .map(|(_, m)| (m.timestamp, m.is_notice()))
             .collect();
-        assert_eq!(times, [2]);
+        assert_eq!(deliveries, [(2, false), (3, true)]);
     }
 
     #[test]

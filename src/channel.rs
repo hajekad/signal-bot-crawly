@@ -3,7 +3,9 @@
 //! service (`signal.rs`); its message identity, a timestamp in milliseconds plus the author,
 //! is the one every service maps its own message ids onto.
 
-/// A Signal group the account belongs to.
+pub mod format;
+
+/// A group the account belongs to.
 #[derive(Debug, Clone)]
 pub struct Group {
     pub name: String,
@@ -39,6 +41,9 @@ pub struct Original {
 /// A message someone sent: text, files, or both.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Message {
+    /// Local delivery provenance; older records and incoming posts are ordinary conversation.
+    #[serde(default)]
+    pub transcript: Transcript,
     #[serde(default)]
     pub group_revision: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,7 +53,7 @@ pub struct Message {
     pub voice_generation: Option<usize>,
     /// Signal timer on this message. None for our own sends (inherit chat timer).
     pub ttl: Option<u64>,
-    /// Phone number when Signal shares it, otherwise the sender's UUID.
+    /// Channel sender ID (phone number or UUID on Signal, prefixed ID on Telegram).
     pub sender: String,
     pub sender_name: Option<String>,
     /// Local metadata on delivered answers only, separate from the Signal profile.
@@ -60,7 +65,7 @@ pub struct Message {
     pub mentions_bot: bool,
     pub quote: Option<Quote>,
     pub sender_uuid: Option<String>,
-    /// People tagged in the message, in text order (one per U+FFFC placeholder)
+    /// Verified wire mentions, in text order (one per U+FFFC placeholder).
     pub mentions: Vec<Mention>,
     /// Files sent with the message (stored by signal-cli until deleted)
     pub attachments: Vec<Attachment>,
@@ -73,6 +78,10 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn is_notice(&self) -> bool {
+        self.transcript == Transcript::Notice
+    }
+
     /// Only the first *wire* tag at the start is an address cue. A mention
     /// in the sentence can just be who the speaker is talking about.
     pub fn opening_tag(&self) -> Option<&Mention> {
@@ -362,6 +371,8 @@ pub enum Inbound {
 /// What a service can do. Features that need a missing ability stay off for its chats.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Capabilities {
+    /// Resolve other members' tags and render native mentions in outgoing messages.
+    pub member_tags: bool,
     /// Emoji reactions, sent and received
     pub reactions: bool,
     /// Typing indicators and read receipts
@@ -377,6 +388,14 @@ pub struct Capabilities {
     pub membership_history: bool,
     /// Voice and video calls
     pub calls: bool,
+}
+
+/// Notices are graph evidence, not examples of conversational speech.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Transcript {
+    #[default]
+    Conversation,
+    Notice,
 }
 
 /// One messaging service. Chat ids are the service's own; message identity is a millisecond
@@ -430,15 +449,52 @@ pub trait Channel: Send + Sync {
     }
 
     // ── Sending ──
-    fn send_message(&self, to: &str, markdown: &str) -> Result<(), String>;
-    /// Sent only while `live` holds when the send happens
+    /// All text sends accept the same lightweight Markdown. Each transport
+    /// encodes format::FormattedText in native styles, never a provider parse mode.
+    fn send_text_when(
+        &self,
+        to: &str,
+        markdown: &str,
+        transcript: Transcript,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), String>;
+
+    fn send_message(&self, to: &str, markdown: &str) -> Result<(), String> {
+        self.send_message_when(to, markdown, &|| true)
+    }
     fn send_message_when(
         &self,
         to: &str,
         markdown: &str,
         live: &dyn Fn() -> bool,
-    ) -> Result<(), String>;
-    /// Sent with `people` (name, id) turned into real mentions
+    ) -> Result<(), String> {
+        self.send_text_when(to, markdown, Transcript::Conversation, live)
+    }
+    /// Retain the delivery address but label this output as operational evidence.
+    fn send_notice(&self, to: &str, markdown: &str) -> Result<(), String> {
+        self.send_notice_when(to, markdown, &|| true)
+    }
+    fn send_notice_when(
+        &self,
+        to: &str,
+        markdown: &str,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let result = self.send_text_when(to, markdown, Transcript::Notice, live);
+        crate::trace::event!("notice.result", "ok":result.is_ok(), "bytes":markdown.len());
+        result
+    }
+    /// A review must not change who gets tagged. Channels with native member
+    /// tags must compare the resolved mentions before accepting a revision.
+    fn preserves_mentions(
+        &self,
+        _original: &str,
+        _revision: &str,
+        _people: &[(String, String)],
+    ) -> bool {
+        !self.capabilities().member_tags
+    }
+    /// Resolve `people` (name, id) to native mentions where supported.
     fn send_message_tagging(
         &self,
         to: &str,
@@ -479,6 +535,7 @@ pub trait Channel: Send + Sync {
         _job: &crate::agent::Job,
         _caption: &str,
         _images: &[(String, Vec<u8>)],
+        _transcript: Transcript,
     ) -> Result<(), String> {
         Err("Unsupported by this channel".into())
     }
@@ -487,6 +544,7 @@ pub trait Channel: Send + Sync {
         _job: &crate::agent::Job,
         _caption: &str,
         _files: &[(String, &str, Vec<u8>)],
+        _transcript: Transcript,
     ) -> Result<(), String> {
         Err("Unsupported by this channel".into())
     }
@@ -544,7 +602,7 @@ pub trait Channel: Send + Sync {
         false
     }
     fn applied_withdrawals(&self) {}
-    /// Messages the account sent from another device, to add to the archive
+    /// Drain delivered messages and notices for the archive, with display text, not markup.
     fn take_sent(&self) -> Vec<(String, Message)> {
         Vec::new()
     }
@@ -627,13 +685,11 @@ mod tests {
         fn list_groups(&self) -> Result<Vec<Group>, String> {
             Ok(Vec::new())
         }
-        fn send_message(&self, _: &str, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn send_message_when(
+        fn send_text_when(
             &self,
             _: &str,
             _: &str,
+            _: Transcript,
             live: &dyn Fn() -> bool,
         ) -> Result<(), String> {
             live().then_some(()).ok_or_else(|| "stale".to_string())

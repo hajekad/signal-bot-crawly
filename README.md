@@ -8,9 +8,13 @@
 
 ---
 
+**[Project roadmap](docs/roadmap.md)** · [Channel implementation plan](docs/channels.md)
+
+Crawly is a conversational participant first. The roadmap prioritizes Telegram, Discord and WhatsApp, followed by optional group participation styles for `stay`.
+
 **Telegram text support is experimental and opt-in.** Telegram bot chats are not
 end-to-end encrypted. Telegram can read and store both sides of the conversation.
-See [Telegram setup](#telegram-text-only) before enabling it. The Signal instructions below
+See [Telegram setup](#telegram-text-only) and [Telegram terms](docs/channels.md#telegram-terms) before enabling it. The Signal instructions below
 remain the default.
 
 Crawly is a Signal account run by a small Rust program on your own server. Add it to a group
@@ -467,7 +471,14 @@ notify bots about ordinary deletions. Use Crawly's `forget` command to clear its
 
 Text, replies and edits to recently seen messages work in DMs and ordinary groups.
 Forum topics, media, calls, reactions, cross-chat relay and membership-based lookups are
-not supported. Output is plain text. The reply address cache is in memory only; after a
+not supported. Telegram and Signal render the same inline markup as native bold,
+italic, strikethrough, spoiler and monospace styles. Telegram keeps the outer
+style when it cannot nest monospace inside it. Incoming text is not parsed as markup.
+Use `help` in a DM or `@YourBot help` in a group
+for the available commands. Menus and settings confirmations are retained as lower-priority
+records in the same chat, not as examples of the bot's conversational voice. Reply to a
+notice to refer to its exact text. Reaction-only drafts get one tool-free retry when addressed;
+in unaddressed `stay` traffic the bot can remain silent. The reply address cache is in memory only; after a
 restart an old message can be answered without a native quote. Settings, cards and optional
 history live in `telegram-<bot-id>/` next to the configured state file, separate from Signal.
 
@@ -488,6 +499,8 @@ history live in `telegram-<bot-id>/` next to the configured state file, separate
 | `OPEN_WEBUI_URL` | `http://open-webui:8080` | Open WebUI, on localhost or a private network (plain HTTP) |
 | `OLLAMA_MODEL` | | Chat models in priority order, comma separated (`own-box-model, hosted-model`): the first that answers wins, and when one is offline or fails the next takes over. One that just failed is skipped for a minute. A chat's `use <model>` goes first, the list after it; `use default` resets that |
 | `CONNECTIONS` | | Named hosts with their models, `Home PC=local-model;Cloud=model-a,model-b,model-c`. Chats pick one with `connection <n>` and its models with `use a`, `use b`, ...; a picked connection is the only one used, and it stays picked |
+| `CRAWLY_TRACE_PATH` | unset | Opt-in development events. New private JSONL file, no overwrite, 8 MiB per run. See [tracing](docs/tracing.md). |
+| `CRAWLY_TRACE_PROBES` | unset | Optional comma-separated synthetic markers for tracing (up to 16, 64 bytes each). Logs match positions in this list, not the words. |
 | `CALL_TRACE` | off | Call timing, audio levels, queue and playback diagnostics. No speech, replies or participant names. Disabled for delegated calls. |
 | `CALL_MODEL` | the chat's | Models for calls instead, same format: e.g. without a slow thinking model, since calls need the first words fast |
 | `BOT_STATE_KEY` | the API key | Encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |

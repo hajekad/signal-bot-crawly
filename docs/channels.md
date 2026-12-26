@@ -1,7 +1,9 @@
 # Channels: other messaging services
 
 Plan for running Crawly on services other than Signal: Telegram, Discord and WhatsApp.
-Status: Phase 0 merged (#16); Phase 1 Telegram text transport implemented, live verification pending. Discord and WhatsApp not started.
+Status: Phase 0 merged (#16); Telegram Bot API text transport implemented, live DM and group replies confirmed, restart verification pending. Discord and WhatsApp not started.
+
+See the [product roadmap](roadmap.md) for priorities and release criteria. The dedicated Telegram user account is [on hold](#telegram-terms).
 
 ## Starting point before Phase 0
 
@@ -98,13 +100,13 @@ setting is documented).
 **1a: text transport.** `BOT_CHANNEL=telegram` opts one process into the Bot API.
 See [setup and privacy](../README.md#telegram-text-only). The bot uses explicit group
 and DM allowlists and per-bot storage. Text updates, edits, UTF-16 bot mentions,
-long polling, plain-text sends and native replies use the shared channel interface.
+long polling, native styled text and native replies use the shared channel interface.
 The last 4096 message addresses are cached in memory, scoped by chat and author.
 There is no general Telegram deletion event. Membership-dependent features stay off.
 
-**Next:** smoke-test a dedicated bot in an allowed DM and group, including privacy
-mode, reply threading, edits and restart. Add retry/backoff for Telegram rate limits,
-then file transfer and voice notes. Forum topics need separate chat keys before support.
+**Next:** finish DM and group tests, including denied chats, privacy mode, reply
+threading, edits and restart. Add retry/backoff for Telegram rate limits and test
+recovery. Defer file transfer and voice notes. Forum topics need separate chat keys before support.
 
 
 - **No new crates:** the Bot API over HTTPS with long polling, through the existing `ureq`.
@@ -118,6 +120,18 @@ then file transfer and voice notes. Forum topics need separate chat keys before 
   - Bots can't make calls.
 - **Privacy:** chats with bots are not end-to-end encrypted. The README's promise has to say
   Telegram's servers see everything.
+
+### Telegram terms
+
+The dedicated-account experiment is paused. Only the opt-in BotFather Bot API
+transport is in scope. Using a bot does not exempt AI use from Telegram's terms.
+
+**Policy boundary:** [Telegram API terms §1.5](https://core.telegram.org/api/terms)
+and [content licensing terms](https://telegram.org/tos/content-licensing) restrict
+AI use of Telegram data, including deployment and benchmarking. Exceptions may
+be granted under specified ongoing individual consent conditions; a private
+chat alone does not establish one. Verify permission before any AI use, including
+Bot API testing.
 
 ## Phase 2: Discord
 

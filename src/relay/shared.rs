@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 pub const SHARED_TOOL: &str = "read_shared_groups";
 
 pub fn shared_tool(chat: &str) -> Option<Value> {
+    if !crate::channel::active().capabilities().membership_history {
+        return None;
+    }
     crate::channel::active().is_account_id(crate::channel::active().recipient(chat)).then(|| json!({
         "type":"function", "function":{
             "name":SHARED_TOOL,
@@ -131,7 +134,7 @@ fn requester<'a>(chat: &str, messages: &'a [Message]) -> Option<&'a str> {
 
 impl Lookup {
     pub fn command(m: &Message) -> Option<Self> {
-        if m.group_id.is_some() {
+        if !crate::channel::active().capabilities().membership_history || m.group_id.is_some() {
             return None;
         }
         let text = m.text.get(..m.original.as_ref()?.bytes)?;

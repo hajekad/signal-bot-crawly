@@ -29,7 +29,9 @@ pub fn redact_phone_numbers(text: &str) -> std::borrow::Cow<'_, str> {
 /// The JSON body of a chat completion request.
 pub fn completion_body(model: &str, messages: &[ChatMessage], temperature: Option<f64>) -> String {
     let rows: Vec<_> = messages.iter().map(|m| serde_json::json!(m)).collect();
-    message_body(model, &rows, temperature, None, false, None).to_string()
+    let body = message_body(model, &rows, temperature, None, false, None);
+    crate::trace::request(&body);
+    body.to_string()
 }
 
 /// How long a model that just failed is skipped, so an offline backend doesn't slow every
@@ -226,7 +228,8 @@ fn with_fallback_when<T>(
         if !valid() {
             return Err("Chat context expired".into());
         }
-        match attempt(model) {
+        let result = crate::trace::attempt(model, i, || attempt(model));
+        match result {
             Ok(v) => {
                 note_result(model, true);
                 note_answer(models, model);
@@ -317,11 +320,13 @@ pub fn complete_message_when(
 ) -> Result<serde_json::Value, String> {
     with_fallback_when(model, valid, |m| {
         let body = message_body(m, messages, temperature, tools, allow_calls, session);
+        crate::trace::request(&body);
         let raw = post_completion(host, port, api_key, &body.to_string())?;
         let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| "Invalid chat response".to_string())?;
         log_usage(m, &value["usage"]);
         let message = value["choices"][0]["message"].clone();
+        crate::trace::response(&message, &value["usage"]);
         if message.is_null() {
             return Err("No message in chat response".into());
         }
@@ -362,21 +367,23 @@ pub fn complete_message_streaming(
     let mut last = "no model configured".to_string();
     for (i, m) in order.iter().enumerate() {
         let spoke = std::cell::Cell::new(false);
-        let result = stream_once(
-            host,
-            port,
-            api_key,
-            m,
-            messages,
-            temperature,
-            tools,
-            allow_calls,
-            session,
-            &|t| {
-                spoke.set(true);
-                on_text(t)
-            },
-        );
+        let result = crate::trace::attempt(m, i, || {
+            stream_once(
+                host,
+                port,
+                api_key,
+                m,
+                messages,
+                temperature,
+                tools,
+                allow_calls,
+                session,
+                &|t| {
+                    spoke.set(true);
+                    on_text(t)
+                },
+            )
+        });
         match result {
             Ok(message) => {
                 note_result(m, true);
@@ -415,6 +422,7 @@ fn stream_once(
     let mut body = message_body(model, messages, temperature, tools, allow_calls, session);
     body["stream"] = serde_json::json!(true);
     body["stream_options"] = serde_json::json!({"include_usage": true});
+    crate::trace::request(&body);
     let resp = crate::mcp::http_agent(std::time::Duration::from_secs(300))
         .post(&format!("http://{}:{}/api/chat/completions", host, port))
         .header("Authorization", &format!("Bearer {}", api_key))
@@ -422,6 +430,7 @@ fn stream_once(
         .send(body.to_string())
         .map_err(|e| format!("Chat failed: {}", e))?;
     let status = resp.status().as_u16();
+    crate::trace::event!("inference.http", "status":status);
     let mut reader = std::io::BufReader::new(resp.into_body().into_reader());
     if status != 200 {
         return Err(format!("Chat failed (HTTP {status})"));
@@ -492,6 +501,7 @@ fn stream_once(
     if !calls.is_empty() {
         message["tool_calls"] = serde_json::json!(calls);
     }
+    crate::trace::response(&message, &usage);
     Ok(message)
 }
 
@@ -535,10 +545,11 @@ fn message_body(
     // prefix independent of the model, persona and chat; never send an ACI.
     let name = redact_phone_numbers(&crate::bot_identity().1);
     let identity = format!(
-        "You are {} on Signal. One account across models, tools, calls and personas. \
+        "You are {} on {}. One account across models, tools and personas. \
          Your earlier messages are yours, even in a different voice. A name alone never \
          identifies a sender. Keep other speakers' words and actions separate from yours.",
-        serde_json::json!(name)
+        serde_json::json!(name),
+        crate::platform_name()
     );
     if let Some(first) = wire
         .first_mut()
@@ -583,6 +594,7 @@ fn post_completion(
         json_body,
         Some(api_key),
     )?;
+    crate::trace::event!("inference.http", "status":status);
     if status != 200 {
         let hint = if body.contains("provider")
             && REQUIRE_ZDR.load(std::sync::atomic::Ordering::Relaxed)
@@ -601,6 +613,7 @@ fn post_completion(
 pub fn extract_reply(body: &str) -> Result<String, String> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|_| "Invalid chat response".to_string())?;
+    crate::trace::response(&value["choices"][0]["message"], &value["usage"]);
     value["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.trim().to_string())

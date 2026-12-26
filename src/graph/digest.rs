@@ -15,7 +15,7 @@ const WRITE: &str = "Summarize this group's activity using only the supplied mes
     to the latest stated outcome, including owners, dates and open questions where supported. \
     Distinguish proposals from commitments, reports from facts, and corrections from consensus. \
     Visual observations are uncertain descriptions of images, not the sender's words. \
-    Only Signal replies establish ancestry; possible_topic is a fallible retrieval hint. \
+    Only native replies establish ancestry; possible_topic is a fallible retrieval hint. \
     Do not print private labels, IDs, JSON or a message count.";
 
 pub enum Period {
