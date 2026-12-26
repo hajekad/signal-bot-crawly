@@ -3,10 +3,19 @@
 <p align="center">
   A self-hosted AI member for your Signal chats: it talks, sees, listens, speaks, draws, makes
   music, joins calls and calls you back.<br>
-  Bring your own keys. Zero data retention. Nothing about your chats on disk.
+  Bring your own keys. Chat history stays in memory by default.
 </p>
 
 ---
+
+**[Project roadmap](docs/roadmap.md)** · [Channel implementation plan](docs/channels.md)
+
+Crawly is a conversational participant first. The roadmap prioritizes Telegram, Discord and WhatsApp, followed by optional group participation styles for `stay`.
+
+**Telegram text support is experimental and opt-in.** Telegram bot chats are not
+end-to-end encrypted. Telegram can read and store both sides of the conversation.
+See [Telegram setup](#telegram-text-only) and [Telegram terms](docs/channels.md#telegram-terms) before enabling it. The Signal instructions below
+remain the default.
 
 Crawly is a Signal account run by a small Rust program on your own server. Add it to a group
 or message it directly, and it takes part like a person would: it answers when you tag it or
@@ -438,17 +447,60 @@ signal-cli -a +1234567890 daemon --socket "$XDG_RUNTIME_DIR/signal-cli/socket" -
 
 ## Configuration
 
-Everything is set through environment variables. Only the first two are required.
+Everything is set through environment variables. Both channels require `OPEN_WEBUI_API_KEY`.
+
+### Telegram (text only)
+
+Create a bot with [BotFather](https://t.me/BotFather). Run a separate Crawly process
+using the Rust binary, **not** the Signal Compose stack. Supply `TELEGRAM_BOT_TOKEN`
+as a secret environment variable and use a separate Open WebUI bot account. No Signal
+number, daemon or public webhook is needed. Stop any other poller and remove any existing
+webhook for this bot first. For example, with both secrets already exported:
+
+```sh
+BOT_CHANNEL=telegram DM_ALLOW=tg:123456 TELEGRAM_GROUPS=tg:-1001234567890 cargo run --release
+```
+
+Replace the examples with actual numeric IDs. Omit either list to disable those chats.
+Start a DM with the bot or mention `@YourBotUsername` in an allowed group. Replies to
+the bot also invite it to respond. Group privacy mode limits which messages Telegram
+forwards; turn it off via BotFather and re-add the bot only if members agree to full
+conversation access for stay mode or summaries. **Bot chats are not end-to-end encrypted.**
+Model-side zero-retention settings do not govern Telegram's servers. Telegram does not
+notify bots about ordinary deletions. Use Crawly's `forget` command to clear its chat memory.
+
+Text, replies and edits to recently seen messages work in DMs and ordinary groups.
+Forum topics, media, calls, reactions, cross-chat relay and membership-based lookups are
+not supported. Telegram and Signal render the same inline markup as native bold,
+italic, strikethrough, spoiler and monospace styles. Telegram keeps the outer
+style when it cannot nest monospace inside it. Incoming text is not parsed as markup.
+Use `help` in a DM or `@YourBot help` in a group
+for the available commands. Menus and settings confirmations are retained as lower-priority
+records in the same chat, not as examples of the bot's conversational voice. Reply to a
+notice to refer to its exact text. Reaction-only drafts get one tool-free retry when addressed;
+in unaddressed `stay` traffic the bot can remain silent. The reply address cache is in memory only; after a
+restart an old message can be answered without a native quote. Settings, cards and optional
+history live in `telegram-<bot-id>/` next to the configured state file, separate from Signal.
+
+| Variable | Default | Description |
+|---|---|---|
+| `BOT_CHANNEL` | `signal` | Select `signal` or `telegram` for this process |
+| `TELEGRAM_BOT_TOKEN` | unset | Required for Telegram; never publish this token |
+| `TELEGRAM_GROUPS` | none | Comma-separated allowed groups, e.g. `tg:-1001234567890` |
+| `TELEGRAM_HISTORY` | `false` | Persist encrypted Telegram history. Requires a separate `BOT_STATE_KEY` of at least 32 bytes. Independent of `SIGNAL_HISTORY`. |
+
 
 **Basics**
 
 | Variable | Default | Description |
 |---|---|---|
-| `SIGNAL_PHONE_NUMBER` | *required* | The bot's Signal number |
+| `SIGNAL_PHONE_NUMBER` | *required for Signal* | The bot's Signal number |
 | `OPEN_WEBUI_API_KEY` | *required* | The bot user's Open WebUI API key |
 | `OPEN_WEBUI_URL` | `http://open-webui:8080` | Open WebUI, on localhost or a private network (plain HTTP) |
 | `OLLAMA_MODEL` | | Chat models in priority order, comma separated (`own-box-model, hosted-model`): the first that answers wins, and when one is offline or fails the next takes over. One that just failed is skipped for a minute. A chat's `use <model>` goes first, the list after it; `use default` resets that |
 | `CONNECTIONS` | | Named hosts with their models, `Home PC=local-model;Cloud=model-a,model-b,model-c`. Chats pick one with `connection <n>` and its models with `use a`, `use b`, ...; a picked connection is the only one used, and it stays picked |
+| `CRAWLY_TRACE_PATH` | unset | Opt-in development events. New private JSONL file, no overwrite, 8 MiB per run. See [tracing](docs/tracing.md). |
+| `CRAWLY_TRACE_PROBES` | unset | Optional comma-separated synthetic markers for tracing (up to 16, 64 bytes each). Logs match positions in this list, not the words. |
 | `CALL_TRACE` | off | Call timing, audio levels, queue and playback diagnostics. No speech, replies or participant names. Disabled for delegated calls. |
 | `CALL_MODEL` | the chat's | Models for calls instead, same format: e.g. without a slow thinking model, since calls need the first words fast |
 | `BOT_STATE_KEY` | the API key | Encrypts settings and cards. Set it, so rotating the API key doesn't lock you out |
@@ -458,8 +510,8 @@ Everything is set through environment variables. Only the first two are required
 | `MEMORY_MODEL_DIR` | off | Read-only directory with the [pinned MiniLM weights and tokenizer](MEMORY.md#local-multilingual-memory). Enables in-process semantic indexing and provisional interaction patterns. |
 | `BOT_STORE_PATH` | `~/.config/signal-bot-crawly/state.enc` | Encrypted settings; cards go in `cards/` next to it |
 | `BOT_NAME` | its Signal profile name | Only for a profile without a name |
-| `DM_ALLOW` | `*` (anyone) | Numbers or UUIDs that get answers in DMs, comma separated |
-| `BOT_ADMINS` | `*` | Everyone may change the manual profile picture. Set a list of numbers or UUIDs for owner DMs only, or an empty value to disable manual changes. |
+| `DM_ALLOW` | Signal: `*`; Telegram: none | Comma-separated Signal numbers or UUIDs, or Telegram users like `tg:123456`. Explicit `*` allows anyone. |
+| `BOT_ADMINS` | Signal: `*`; Telegram: none | Everyone may change the manual profile picture. Set a list of numbers or UUIDs for owner DMs only, or an empty value to disable manual changes. |
 | `REQUIRE_ZDR` | `true` | Send the zero-data-retention routing field; `false` for backends that reject it |
 
 **Signal**

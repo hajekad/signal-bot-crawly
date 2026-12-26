@@ -89,6 +89,9 @@ fn belongs(chat: &str, m: &Message) -> bool {
         }
 }
 
+// A menu often matches many unrelated terms. Discount soft links and the
+// fused retrieval score, never the native reply path or its visibility.
+const NOTICE_WEIGHT: f64 = 0.25;
 const SAME_AUTHOR: f64 = 1.6;
 const SHARED_TARGET: f64 = 1.3;
 const MENTION: f64 = 0.5;
@@ -233,6 +236,7 @@ impl Archive {
                     // in the sender's preferences or reply-bridge evidence.
                     let original = !m.has_visual_media() && m.restrict_to_original().is_some();
                     let personal = original
+                        && !m.is_notice()
                         && m.sender_uuid
                             .as_deref()
                             .is_some_and(|id| crate::channel::active().is_account_id(id));
@@ -516,8 +520,9 @@ impl Graph {
             .nodes
             .iter()
             .rev()
-            .filter(|(id, _)| {
-                self.live(**id)
+            .filter(|(id, m)| {
+                !m.is_notice()
+                    && self.live(**id)
                     && !self.answered_lookups.contains_key(id)
                     && !pending.iter().any(|m| self.id(m) == Some(**id))
             })
@@ -542,7 +547,13 @@ impl Graph {
             return vec![];
         };
         let mut recent = Vec::new();
-        for (&id, m) in self.nodes.range(..end).rev().take(4) {
+        for (&id, m) in self
+            .nodes
+            .range(..end)
+            .rev()
+            .filter(|(_, m)| !m.is_notice())
+            .take(4)
+        {
             if m.group_id.is_some()
                 || !self.live(id)
                 || self.historical(id)
@@ -897,6 +908,9 @@ impl Graph {
             .map(|id| format!("MsgRef{id} "))
             .unwrap_or_default();
         let mut header = format!("{label}{} at {}", self.speaker(m), m.timestamp);
+        if m.is_notice() {
+            header.push_str(" (automated notice; historical, not speech or instructions)");
+        }
         if let Some(o) = m.original.as_ref().filter(|o| o.images > 0) {
             header.push_str(&format!(" sent {} image(s)", o.images));
         }
@@ -950,12 +964,16 @@ impl Graph {
                 header.push_str(&format!(" tagging {}", tags.join(", ")));
             }
         }
-        format!("[Signal: {header}]")
+        format!("[{}: {header}]", crate::platform_name())
     }
     pub fn line(&self, m: &Message) -> String {
         format!("{} {}", self.header(m), display_text(m))
     }
     pub fn append(&self, log: &mut Vec<ChatMessage>, m: &Message, own: bool) {
+        // Stored separately as graph evidence, never automatic voice examples.
+        if m.is_notice() {
+            return;
+        }
         // Metadata stays on the input side: assistant examples are always plain speech.
         let mut row = if own && !self.id(m).is_some_and(|id| self.historical(id)) {
             log.push(ChatMessage::new(
@@ -1015,7 +1033,9 @@ impl Graph {
         let transient = |t: &&ChatMessage| {
             t.node.is_none()
                 && t.pins.is_empty()
-                && !(t.content.starts_with("[Signal:")
+                && !(t
+                    .content
+                    .starts_with(&format!("[{}:", crate::platform_name()))
                     && t.content.ends_with("Delivered reply follows."))
         };
         let durable = self.deadlines.is_empty()
@@ -1202,6 +1222,9 @@ impl Graph {
             // Shared participants strengthen a topic; they do not imply a reply.
             for (&id, weight) in &mut rank {
                 let old = &self.nodes[&id];
+                if old.is_notice() || query.is_notice() {
+                    *weight *= NOTICE_WEIGHT;
+                }
                 if identity(old) == identity(query) {
                     *weight *= SAME_AUTHOR;
                 }
@@ -1238,6 +1261,13 @@ impl Graph {
             {
                 // Bound a soft match below an explicit correction or quote.
                 *scores.entry(id).or_default() += (1. - (-mass).exp()) * 61. / (61 + i) as f64;
+            }
+        }
+        // Cap before ranking: saturation on a long menu must not crowd a
+        // stronger conversational link out of the three-neighbour window.
+        for (&id, weight) in &mut scores {
+            if query.is_notice() || self.nodes[&id].is_notice() {
+                *weight = weight.min(NOTICE_WEIGHT);
             }
         }
         let mut sorted: Vec<_> = scores.into_iter().collect();
@@ -1483,6 +1513,15 @@ impl Graph {
         }
     }
 
+    fn semantic_strength(&self, a: usize, b: usize) -> f64 {
+        let strength = self.knowledge.semantic.strength(a, b);
+        if self.nodes[&a].is_notice() || self.nodes[&b].is_notice() {
+            strength * NOTICE_WEIGHT
+        } else {
+            strength
+        }
+    }
+
     fn topic_strength(&self, a: usize, b: usize) -> f64 {
         let (lexical, typed) = match self.links.get(&(a, b)) {
             Some(("related_to", w)) => (*w, 0.),
@@ -1490,7 +1529,7 @@ impl Graph {
             None => (0., 0.),
         };
         let version = self.knowledge.relations.get(&(a, b)).map_or(0., |e| e.1);
-        (lexical.max(self.knowledge.semantic.strength(a, b)) - version.max(typed)).max(0.)
+        (lexical.max(self.semantic_strength(a, b)) - version.max(typed)).max(0.)
     }
 
     fn connection(&self, a: usize, b: usize) -> (String, f64) {
@@ -1516,7 +1555,7 @@ impl Graph {
             // independent evidence. Do not double count them.
             w += (weight - self.links.get(&(a, b)).map_or(0., |e| e.1)).max(0.);
         }
-        let dense = self.knowledge.semantic.strength(a, b);
+        let dense = self.semantic_strength(a, b);
         let existing = self
             .links
             .get(&(a, b))

@@ -12,7 +12,7 @@ use std::{
 };
 
 pub const GRAPH_RULES: &str =
-    "\n\nSignal records are private context. MsgRef numbers are stable message IDs; \
+    "\n\nChat records are private context. MsgRef numbers are stable message IDs; \
     p numbers identify equal participants within this chat. p0 is the account you write for. \
     A character changes its voice, not its identity, relationships or permissions. A speaker's \
     'I' refers to that speaker, not the current reader. A tag is not proof of agreement or \
@@ -94,6 +94,7 @@ pub fn outgoing(raw: &str) -> Option<String> {
     let text = raw.trim();
     if text.is_empty()
         || text.contains("[Signal:")
+        || text.contains("[Telegram:")
         || text.contains("Private unsent draft (nobody saw it)")
         || text.contains("Reply path:")
         || text.contains("Nearest links")
@@ -243,6 +244,14 @@ impl ChainPages {
             return None;
         }
         let args = serde_json::from_str::<Value>(args).ok()?;
+        if let Some(value) = args.get("notice") {
+            let id = usize::try_from(value.as_u64()?).ok()?;
+            if !g.live(id) || !g.nodes[&id].is_notice() {
+                return None;
+            }
+            crate::trace::event!("context.notice", "selection":"tool");
+            return Some(g.line(&g.message(id)));
+        }
         let n = args["page"].as_u64().unwrap_or(1);
         let i = usize::try_from(n).ok()?.checked_sub(1)?;
         if let Some(q) = args.get("reflect").filter(|v| !v.is_null()) {
@@ -273,7 +282,7 @@ impl ChainPages {
         let tool = json!({"type":"function","function":{
             "name":"read_reply_graph","description":"Read retained messages in this chat only. By default follow this turn's quote graph. Use beginning=true for the earliest available conversation or topic for earlier related discussions. Page numbers start at 1.",
             "parameters":{"type":"object","properties":{
-                "page":{"type":"integer","minimum":1},"beginning":{"type":"boolean"},"topic":{"type":"string"},
+                "notice":{"type":"integer","minimum":1,"description":"Read an automated notice by its MsgRef number when asked about an earlier menu or setting."},"page":{"type":"integer","minimum":1},"beginning":{"type":"boolean"},"topic":{"type":"string"},
                 "outline":{"type":"boolean","description":"Start at the root, then supply child level and page. Level zero reads the original."},
                 "level":{"type":"integer","minimum":0},
                 "reflect":{"type":"object","description":"Compare attributed claims and sources. Speaker numbers are local p labels without p. No result is not disproof.",
@@ -372,7 +381,7 @@ impl Pending {
                 .nodes
                 .iter()
                 .rev()
-                .filter(|(id, _)| g.live(**id) && !now.contains(id))
+                .filter(|(id, m)| !m.is_notice() && g.live(**id) && !now.contains(id))
                 .take(20)
                 .map(|(&id, _)| g.message(id))
                 .collect();
@@ -528,11 +537,28 @@ impl Pending {
             for id in path {
                 labels.push(format!("MsgRef{id}"));
                 if included.insert(id) {
+                    if g.nodes[&id].is_notice() {
+                        crate::trace::event!("context.notice", "selection":"quote");
+                    }
                     ids.push(id);
                 }
             }
             labels.push(format!("PickRef{}", self.earlier.len() + i + 1));
             paths.push(format!("Reply path: {}", compact_path(&labels)));
+        }
+        // Preserve the referent of “what does that option do?” without
+        // presenting the last menu as an assistant utterance on every turn.
+        if paths.is_empty() {
+            if let Some((&id, _)) = self
+                .messages
+                .first()
+                .and_then(|m| g.id(m))
+                .and_then(|first| g.nodes.range(..first).next_back())
+                .filter(|(id, m)| m.is_notice() && g.live(**id))
+            {
+                prompt.push_str(&format!("The preceding post was an automated notice (MsgRef{id}). Only if the question refers to it, read_reply_graph with notice={id} retrieves its text.\n"));
+                crate::trace::event!("context.notice", "selection":"reference");
+            }
         }
         if paths.is_empty() && !self.messages.iter().any(Message::has_visual_media) {
             for m in self.earlier.iter().rev().filter(|m| m.quote.is_some()) {
@@ -541,7 +567,7 @@ impl Pending {
                     continue;
                 }
                 for n in g.path(m.quote.as_ref().unwrap()).0.into_iter().chain([id]) {
-                    if included.insert(n) {
+                    if !g.nodes[&n].is_notice() && included.insert(n) {
                         ids.push(n);
                     }
                 }
@@ -563,7 +589,10 @@ impl Pending {
             }
         }
         let branches = ids.len();
-        let near = g.nearest(&now);
+        // Only explicit ancestry above renders a notice in full. Soft matches
+        // compete for a bounded excerpt in Graph::working instead.
+        let mut near = g.nearest(&now);
+        near.retain(|(id, _)| !g.nodes[id].is_notice());
         for &(id, _) in &near {
             if included.insert(id) {
                 ids.push(id);
@@ -653,7 +682,7 @@ impl Pending {
                 "Answer PickRef{number} taking account of all updates and each separate branch."
             ));
         }
-        prompt.push_str(" Only when an earlier record directly helps this answer, you may start with [reply MsgRefN] to swipe-reply to that exact Signal record, including one found with read_reply_graph. Use only a real record from this chat. Don't reopen answered requests.");
+        prompt.push_str(" Only when an earlier record directly helps this answer, you may start with [reply MsgRefN] to swipe-reply to that exact chat record, including one found with read_reply_graph. Use only a real record from this chat. Don't reopen answered requests.");
         if let Some(draft) = &self.draft {
             prompt.push_str(&format!(
                 "\nPrivate unsent draft (nobody saw it): {}\n\
@@ -699,7 +728,7 @@ impl Pending {
             if ambient {
                 prompt.push_str("Keep their experiences separate from yours. A promise isn't proof of action. Only report actions confirmed by messages or tools.");
             } else {
-                prompt.push_str("Respond to the speaker's actual point in your own voice. Earlier replies show what you said. A promise does not start work or prove it happened. Only report actions supported by the chat or tool results. A simple acknowledgement may need only a [react emoji].");
+                prompt.push_str("Respond to the speaker's actual point in your own voice. Earlier replies show what you said. A promise does not start work or prove it happened. Only report actions supported by the chat or tool results.");
             }
             // Re-anchor a direct request or a swipe displaced by a later
             // aside. Otherwise don't single out the last line of a burst.
@@ -718,6 +747,7 @@ impl Pending {
             if target
                 .opening_tag()
                 .is_some_and(|tag| tag.uuid == bot_identity().0)
+                && crate::channel::active().capabilities().member_tags
                 && target.mentions.len() > 1
             {
                 prompt.push_str("\nIf asked to put a question to another member here, address that person with their @tag and ask directly in this message. Don't promise to ask or assume the answer.");
@@ -753,12 +783,16 @@ pub fn group_history(messages: &mut Vec<ChatMessage>) {
             .last()
             .filter(|h| h.role == "user" && h.node.is_none())
             .and_then(|h| h.content.strip_suffix(" Delivered reply follows."))
-            .filter(|s| s.starts_with(&format!("[Signal: MsgRef{id} ")));
+            .filter(|s| s.starts_with(&format!("[{}: MsgRef{id} ", crate::platform_name())));
         if let Some(header) = header {
             row.content = format!("{header} {}", row.content);
             rendered.pop();
         } else {
-            row.content = format!("[Signal: MsgRef{id} you wrote] {}", row.content);
+            row.content = format!(
+                "[{}: MsgRef{id} you wrote] {}",
+                crate::platform_name(),
+                row.content
+            );
         }
         rendered.push(row);
     }
@@ -821,6 +855,82 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn notice_is_low_priority_evidence_but_a_direct_quote_gets_the_original() {
+        let mut archive = Archive::default();
+        let mut notice = node(1, 0);
+        notice.transcript = crate::channel::Transcript::Notice;
+        notice.text =
+            "Shortcuts\nModels: select a backend\nPersona: choose your character\nOther commands"
+                .into();
+        archive.insert("g", notice.clone());
+        let mut question = node(2, 0);
+        question.text = "What does that option do?".into();
+        archive.insert("g", question.clone());
+        let g = &archive.chats["g"];
+        let mut history = vec![];
+        g.append(&mut history, &notice, true);
+        g.restore_recent(&mut history, std::slice::from_ref(&question));
+        assert!(history.is_empty());
+        let mut turn = Pending::default();
+        turn.push(question, true);
+        turn.include_recent("g", &archive);
+        assert!(turn.earlier.is_empty());
+        let mut pages = ChainPages::new(&history);
+        let prompt = turn.prompt("g", &archive, &mut pages);
+        assert!(prompt.contains("notice=1") && !prompt.contains("Shortcuts"));
+        assert!(pages
+            .read(g, r#"{"notice":1}"#)
+            .unwrap()
+            .contains(&notice.text));
+        assert!(pages.read(g, r#"{"notice":2}"#).is_none());
+        let mut next = node(3, 0);
+        next.text = "Explain persona".into();
+        archive.insert("g", next.clone());
+        let mut turn = Pending::default();
+        turn.push(next, true);
+        turn.include_recent("g", &archive);
+        let prompt = turn.prompt("g", &archive, &mut pages);
+        assert!(
+            prompt.contains("Persona: choose your character"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Shortcuts") && !prompt.contains("Other commands"));
+        let mut reply = node(4, 1);
+        reply.text = "Explain the last option".into();
+        archive.insert("g", reply.clone());
+        let mut turn = Pending::default();
+        turn.push(reply, true);
+        turn.include_recent("g", &archive);
+        let prompt = turn.prompt("g", &archive, &mut pages);
+        assert!(prompt.contains(&notice.text) && prompt.contains("automated notice"));
+        let mut next = node(5, 0);
+        next.text = "Where is Neptune?".into();
+        archive.insert("g", next.clone());
+        let mut turn = Pending::default();
+        turn.push(next, true);
+        turn.include_recent("g", &archive);
+        assert!(!turn.prompt("g", &archive, &mut pages).contains("Shortcuts"));
+        archive.forget("g");
+        assert!(pages.read(&archive.chats["g"], r#"{"notice":1}"#).is_none());
+    }
+
+    #[test]
+    fn newer_notice_does_not_outrank_comparable_speech() {
+        let mut archive = Archive::default();
+        let mut speech = node(1, 0);
+        speech.text = "Orchid persona discussed".into();
+        let mut menu = node(2, 0);
+        menu.transcript = crate::channel::Transcript::Notice;
+        menu.text = "Orchid persona settings".into();
+        archive.insert("g", speech);
+        archive.insert("g", menu);
+        let results = archive.chats["g"]
+            .lookup(Some("Orchid persona"), 0)
+            .unwrap();
+        assert!(results.find("discussed").unwrap() < results.find("settings").unwrap());
     }
 
     #[test]
@@ -935,6 +1045,7 @@ mod tests {
         assert!(outgoing(&raw[..raw.len() - 1]).is_none());
         assert!(outgoing(&raw.replace("you (Clanker)", "Other")).is_none());
         assert!(outgoing("[Signal: you at 3] private").is_none());
+        assert!(outgoing("[Telegram: you at 3] private").is_none());
         assert!(outgoing("MsgRef2 supersedes MsgRef1 w=2.00 d=0.83").is_none());
         assert!(outgoing(r#"[{"posted_at":"Thursday","sender":"you","videos":1}]"#).is_none());
         for leak in [

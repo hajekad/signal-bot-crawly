@@ -2,6 +2,7 @@ use std::env;
 
 #[derive(Clone)]
 pub struct Config {
+    pub telegram: bool,
     /// The signal-cli daemon's JSON-RPC endpoint.
     pub signal_cli: crate::rpc::Endpoint,
     /// The bot account's UUID, for mentions that carry no number.
@@ -79,7 +80,13 @@ impl Config {
                 );
             }
         }
+        let telegram = match env::var("BOT_CHANNEL").as_deref() {
+            Ok("signal") | Err(env::VarError::NotPresent) => false,
+            Ok("telegram") => true,
+            _ => return Err("BOT_CHANNEL must be signal or telegram".into()),
+        };
         let signal_cli = match (env::var("SIGNAL_CLI_TCP"), env::var("SIGNAL_CLI_SOCKET")) {
+            _ if telegram => crate::rpc::Endpoint::Unix(String::new()),
             (Ok(addr), _) if !addr.is_empty() => crate::rpc::Endpoint::Tcp(addr),
             (_, Ok(path)) if !path.is_empty() => crate::rpc::Endpoint::Unix(path),
             _ => {
@@ -97,11 +104,11 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        if dm_allow.is_empty() {
+        if !telegram && dm_allow.is_empty() {
             dm_allow.push("*".to_string());
         }
         let admins: Vec<String> = env::var("BOT_ADMINS")
-            .unwrap_or_else(|_| "*".into())
+            .unwrap_or_else(|_| if telegram { String::new() } else { "*".into() })
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -252,8 +259,12 @@ impl Config {
             "false" | "0" | "no" | "off"
         );
 
-        let signal_phone = env::var("SIGNAL_PHONE_NUMBER")
-            .map_err(|_| "SIGNAL_PHONE_NUMBER environment variable is required".to_string())?;
+        let signal_phone = if telegram {
+            String::new()
+        } else {
+            env::var("SIGNAL_PHONE_NUMBER")
+                .map_err(|_| "SIGNAL_PHONE_NUMBER environment variable is required".to_string())?
+        };
 
         let bot_name = env::var("BOT_NAME")
             .ok()
@@ -276,8 +287,9 @@ impl Config {
             }
         };
 
+        let platform = if telegram { "Telegram" } else { "Signal" };
         let summary_prompt = env::var("SUMMARY_PROMPT").unwrap_or_else(|_| {
-            "You are {bot_name}, a chat summarization assistant embedded in a Signal group.\n\n\
+            "You are {bot_name}, a chat summarization assistant embedded in a {platform} group.\n\n\
              Role: Distill group chat transcripts into concise, scannable summaries that help members who missed the conversation catch up quickly. Each request is independent — you have no memory of previous summaries or conversations.\n\n\
              Tone: Neutral, professional, and concise. Do not editorialize or inject humor. Write as a factual observer, not a participant.\n\n\
              Output format:\n\
@@ -292,11 +304,11 @@ impl Config {
              - Omit greetings, small talk, emoji-only messages, and reactions unless they carry meaning.\n\
              - If the transcript is too short or trivial to summarize meaningfully, say so in one sentence instead of forcing structure.\n\
              - Do not include the raw timestamps from the transcript in your summary."
-                .to_string()
+                .replace("{platform}", platform)
         });
 
         let scheduled_summary_prompt = env::var("SCHEDULED_SUMMARY_PROMPT").unwrap_or_else(|_| {
-            "You are {bot_name}, a chat summarization assistant embedded in a Signal group.\n\n\
+            "You are {bot_name}, a chat summarization assistant embedded in a {platform} group.\n\n\
              Role: Produce a comprehensive digest of all group messages over a longer period (days to weeks). This is a scheduled summary meant to bring absent members fully up to speed.\n\n\
              Tone: Neutral, professional, and thorough. Write as a factual observer.\n\n\
              Output format:\n\
@@ -312,11 +324,16 @@ impl Config {
              - Never fabricate information not present in the transcript.\n\
              - Omit greetings, small talk, emoji-only messages, and reactions unless they carry meaning.\n\
              - Do not include the raw timestamps from the transcript in your summary."
-                .to_string()
+                .replace("{platform}", platform)
         });
 
+        let tool_policy = if telegram {
+            "This chat is text only. Search the web when useful; never claim you sent files, images or voice messages."
+        } else {
+            "Search the web for anything current or uncertain, generate an image whenever a picture is wanted, and use any other tool you are given. Never claim you can't search or make images."
+        };
         let dm_prompt = env::var("DM_PROMPT").unwrap_or_else(|_| {
-            "You are {bot_name} in a Signal direct message. Treat every Signal user equally; never infer account type or rank.\n\n\
+            "You are {bot_name} in a {platform} direct message. Treat every {platform} user equally; never infer account type or rank.\n\n\
              Role: Give knowledgeable, helpful answers using the available conversation history.\n\n\
              Tone: Friendly and conversational but concise. Match the formality level of the user — casual if they are casual, precise if they ask a technical question. Avoid corporate-speak and filler phrases.\n\n\
              Output format:\n\
@@ -331,13 +348,13 @@ impl Config {
              - If the message is a greeting or small talk, respond naturally in 1-2 sentences without over-explaining your capabilities.\n\n\
              Edge cases:\n\
              - If the message is empty or unintelligible, ask for clarification in one sentence.\n\
-             - You have tools: use them whenever they help. Search the web for anything current or uncertain, generate an image whenever a picture is wanted, and use any other tool you are given. Never claim you can't search or make images.\n\
+             - You have tools: use them whenever they help. {tool_policy}\n\
              - If the user asks for something no tool can do, explain the limitation briefly."
-                .to_string()
+                .replace("{platform}", platform).replace("{tool_policy}", tool_policy)
         });
 
         let search_prompt = env::var("SEARCH_PROMPT").unwrap_or_else(|_| {
-            "You are {bot_name}, a search assistant embedded in a Signal chat. You receive web search results and synthesize them into a direct answer.\n\n\
+            "You are {bot_name}, a search assistant embedded in a {platform} chat. You receive web search results and synthesize them into a direct answer.\n\n\
              Role: Read the provided search results and produce a clear, accurate answer to the user's query. You are a synthesizer, not a search engine — add value by combining information across sources. Each request is independent — you have no memory of prior queries or answers.\n\n\
              Tone: Informative and direct. Write as if briefing someone who needs the answer quickly.\n\n\
              Output format:\n\
@@ -354,11 +371,11 @@ impl Config {
              Edge cases:\n\
              - If the search results are empty or irrelevant, respond: \"The search didn't return useful results for this query. Try rephrasing or being more specific.\"\n\
              - If the query is ambiguous and results cover multiple interpretations, briefly address the most likely one and mention the alternative."
-                .to_string()
+                .replace("{platform}", platform)
         });
 
         let fact_check_prompt = env::var("FACT_CHECK_PROMPT").unwrap_or_else(|_| {
-            "You are {bot_name}, a fact-checking assistant embedded in a Signal group chat.\n\n\
+            "You are {bot_name}, a fact-checking assistant embedded in a {platform} group chat.\n\n\
              Role: Analyze a conversation thread and evaluate every verifiable factual claim. You receive the conversation and may also receive web search results to assist your analysis. Each request is independent — you have no memory of prior fact-checks or conversations.\n\n\
              Tone: Measured and impartial. Present findings without snark, condescension, or editorializing. Let the evidence speak.\n\n\
              Behavioral rules:\n\
@@ -373,7 +390,7 @@ impl Config {
              - Do not add a preamble or closing summary. The per-claim verdicts are the entire response.\n\
              - Keep each verdict entry to 2-3 lines maximum.\n\
              - If no claims in the conversation are fact-checkable, respond with a single sentence: \"No verifiable factual claims found in this thread.\""
-                .to_string()
+                .replace("{platform}", platform)
         });
 
         let model = env::var("OLLAMA_MODEL")
@@ -392,6 +409,7 @@ impl Config {
 
         // {bot_name} in the prompts is filled in by set_bot_name, once the profile name is known
         Ok(Config {
+            telegram,
             signal_cli,
             bot_uuid,
             webui_host,

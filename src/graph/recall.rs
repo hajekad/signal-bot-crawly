@@ -220,6 +220,13 @@ impl Graph {
             0.12,
         );
         fuse(&mut scores, recent.into_iter(), 0.08);
+        // Rank fusion uses positions, not lexical weights. Apply the prior here
+        // too so recency and semantic matches cannot erase it.
+        for (&id, score) in &mut scores {
+            if self.nodes[&id].is_notice() {
+                *score *= super::NOTICE_WEIGHT;
+            }
+        }
         let mut seen = crate::novelty::Evidence::default();
         let (mut unique, copies): (Vec<_>, Vec<_>) = ordered(scores)
             .into_iter()
@@ -451,7 +458,7 @@ impl Graph {
             .join("\n");
         let ranked = self.recall(&text, &seeds);
         let q = Query {
-            topic: Some(text),
+            topic: Some(text.clone()),
             ..Default::default()
         };
         rows.extend(self.observations(&q, &ranked, 0, 6));
@@ -461,9 +468,30 @@ impl Graph {
                 seen.adds(keys);
             }
         }
+        let mut notice = false;
         for id in ranked.into_iter().take(16) {
             if rows.len() >= 8 {
                 break;
+            }
+            if self.nodes[&id].is_notice() {
+                // A soft match buys at most one matching line, not a whole menu.
+                if !notice && !presented.contains(&id) {
+                    let terms = self.terms(&text);
+                    let mut m = self.message(id);
+                    let best = m
+                        .text
+                        .lines()
+                        .map(|line| (self.terms(line).intersection(&terms).count(), line))
+                        .filter(|(hits, _)| *hits > 0)
+                        .max_by_key(|(hits, _)| *hits);
+                    if let Some((_, line)) = best {
+                        m.text = line.to_owned();
+                        rows.push(self.message_excerpt(&m, 160));
+                        notice = true;
+                        crate::trace::event!("context.notice", "selection":"excerpt");
+                    }
+                }
+                continue;
             }
             if presented.contains(&id)
                 || self.knowledge.claims.contains_key(&id)

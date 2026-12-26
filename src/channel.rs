@@ -3,7 +3,9 @@
 //! service (`signal.rs`); its message identity, a timestamp in milliseconds plus the author,
 //! is the one every service maps its own message ids onto.
 
-/// A Signal group the account belongs to.
+pub mod format;
+
+/// A group the account belongs to.
 #[derive(Debug, Clone)]
 pub struct Group {
     pub name: String,
@@ -39,6 +41,9 @@ pub struct Original {
 /// A message someone sent: text, files, or both.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Message {
+    /// Local delivery provenance; older records and incoming posts are ordinary conversation.
+    #[serde(default)]
+    pub transcript: Transcript,
     #[serde(default)]
     pub group_revision: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,7 +53,7 @@ pub struct Message {
     pub voice_generation: Option<usize>,
     /// Signal timer on this message. None for our own sends (inherit chat timer).
     pub ttl: Option<u64>,
-    /// Phone number when Signal shares it, otherwise the sender's UUID.
+    /// Channel sender ID (phone number or UUID on Signal, prefixed ID on Telegram).
     pub sender: String,
     pub sender_name: Option<String>,
     /// Local metadata on delivered answers only, separate from the Signal profile.
@@ -60,7 +65,7 @@ pub struct Message {
     pub mentions_bot: bool,
     pub quote: Option<Quote>,
     pub sender_uuid: Option<String>,
-    /// People tagged in the message, in text order (one per U+FFFC placeholder)
+    /// Verified wire mentions, in text order (one per U+FFFC placeholder).
     pub mentions: Vec<Mention>,
     /// Files sent with the message (stored by signal-cli until deleted)
     pub attachments: Vec<Attachment>,
@@ -73,6 +78,10 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn is_notice(&self) -> bool {
+        self.transcript == Transcript::Notice
+    }
+
     /// Only the first *wire* tag at the start is an address cue. A mention
     /// in the sentence can just be who the speaker is talking about.
     pub fn opening_tag(&self) -> Option<&Mention> {
@@ -171,6 +180,19 @@ pub struct Mention {
 pub enum Thread {
     Group(String),
     Dm(String),
+}
+
+impl Thread {
+    pub fn of(id: &str) -> Self {
+        if crate::signal::is_phone(id)
+            || crate::signal::is_aci(id)
+            || crate::telegram::chat_id(id).is_some_and(|n| n > 0)
+        {
+            Self::Dm(id.to_owned())
+        } else {
+            Self::Group(id.to_owned())
+        }
+    }
 }
 
 impl Message {
@@ -349,10 +371,14 @@ pub enum Inbound {
 /// What a service can do. Features that need a missing ability stay off for its chats.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Capabilities {
+    /// Resolve other members' tags and render native mentions in outgoing messages.
+    pub member_tags: bool,
     /// Emoji reactions, sent and received
     pub reactions: bool,
     /// Typing indicators and read receipts
     pub presence: bool,
+    /// Native images and file delivery
+    pub media: bool,
     /// Voice messages, sent and received
     pub voice_notes: bool,
     pub stickers: bool,
@@ -362,6 +388,14 @@ pub struct Capabilities {
     pub membership_history: bool,
     /// Voice and video calls
     pub calls: bool,
+}
+
+/// Notices are graph evidence, not examples of conversational speech.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Transcript {
+    #[default]
+    Conversation,
+    Notice,
 }
 
 /// One messaging service. Chat ids are the service's own; message identity is a millisecond
@@ -403,6 +437,10 @@ pub trait Channel: Send + Sync {
     fn profile_details(&self, _person: &str) -> Vec<(&'static str, String)> {
         Vec::new()
     }
+    /// The handle used to address commands may differ from the display name.
+    fn command_name<'a>(&'a self, display: &'a str) -> &'a str {
+        display
+    }
     fn own_profile_name(&self, _me: &str, _id: &str) -> Option<String> {
         None
     }
@@ -411,15 +449,52 @@ pub trait Channel: Send + Sync {
     }
 
     // ── Sending ──
-    fn send_message(&self, to: &str, markdown: &str) -> Result<(), String>;
-    /// Sent only while `live` holds when the send happens
+    /// All text sends accept the same lightweight Markdown. Each transport
+    /// encodes format::FormattedText in native styles, never a provider parse mode.
+    fn send_text_when(
+        &self,
+        to: &str,
+        markdown: &str,
+        transcript: Transcript,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), String>;
+
+    fn send_message(&self, to: &str, markdown: &str) -> Result<(), String> {
+        self.send_message_when(to, markdown, &|| true)
+    }
     fn send_message_when(
         &self,
         to: &str,
         markdown: &str,
         live: &dyn Fn() -> bool,
-    ) -> Result<(), String>;
-    /// Sent with `people` (name, id) turned into real mentions
+    ) -> Result<(), String> {
+        self.send_text_when(to, markdown, Transcript::Conversation, live)
+    }
+    /// Retain the delivery address but label this output as operational evidence.
+    fn send_notice(&self, to: &str, markdown: &str) -> Result<(), String> {
+        self.send_notice_when(to, markdown, &|| true)
+    }
+    fn send_notice_when(
+        &self,
+        to: &str,
+        markdown: &str,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let result = self.send_text_when(to, markdown, Transcript::Notice, live);
+        crate::trace::event!("notice.result", "ok":result.is_ok(), "bytes":markdown.len());
+        result
+    }
+    /// A review must not change who gets tagged. Channels with native member
+    /// tags must compare the resolved mentions before accepting a revision.
+    fn preserves_mentions(
+        &self,
+        _original: &str,
+        _revision: &str,
+        _people: &[(String, String)],
+    ) -> bool {
+        !self.capabilities().member_tags
+    }
+    /// Resolve `people` (name, id) to native mentions where supported.
     fn send_message_tagging(
         &self,
         to: &str,
@@ -438,53 +513,76 @@ pub trait Channel: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn send_report(
         &self,
-        group: &str,
-        text: &str,
-        source: &Message,
-        character: Option<&str>,
-        recipient: &str,
-        live: &dyn Fn() -> bool,
-    ) -> Result<(), String>;
-    fn send_image(&self, job: &crate::agent::Job, caption: &str, png: &[u8]) -> Result<(), String>;
+        _group: &str,
+        _text: &str,
+        _source: &Message,
+        _character: Option<&str>,
+        _recipient: &str,
+        _live: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        Err("Unsupported by this channel".into())
+    }
+    fn send_image(
+        &self,
+        _job: &crate::agent::Job,
+        _caption: &str,
+        _png: &[u8],
+    ) -> Result<(), String> {
+        Err("Unsupported by this channel".into())
+    }
     fn send_images(
         &self,
-        job: &crate::agent::Job,
-        caption: &str,
-        images: &[(String, Vec<u8>)],
-    ) -> Result<(), String>;
+        _job: &crate::agent::Job,
+        _caption: &str,
+        _images: &[(String, Vec<u8>)],
+        _transcript: Transcript,
+    ) -> Result<(), String> {
+        Err("Unsupported by this channel".into())
+    }
     fn send_files(
         &self,
-        job: &crate::agent::Job,
-        caption: &str,
-        files: &[(String, &str, Vec<u8>)],
-    ) -> Result<(), String>;
+        _job: &crate::agent::Job,
+        _caption: &str,
+        _files: &[(String, &str, Vec<u8>)],
+        _transcript: Transcript,
+    ) -> Result<(), String> {
+        Err("Unsupported by this channel".into())
+    }
     fn send_voice_note(
         &self,
-        to: &str,
-        aac: &[u8],
-        spoken: &str,
-        reply_to: Option<&Message>,
-        until: i64,
-        draft: bool,
-    ) -> Result<(), String>;
+        _to: &str,
+        _aac: &[u8],
+        _spoken: &str,
+        _reply_to: Option<&Message>,
+        _until: i64,
+        _draft: bool,
+    ) -> Result<(), String> {
+        Err("Unsupported by this channel".into())
+    }
     fn send_reaction(
         &self,
-        to: &str,
-        emoji: &str,
-        target: &Message,
-        until: i64,
-    ) -> Result<(), String>;
+        _to: &str,
+        _emoji: &str,
+        _target: &Message,
+        _until: i64,
+    ) -> Result<(), String> {
+        Err("Unsupported by this channel".into())
+    }
     fn typing(&self, _to: &str, _stop: bool) {}
     fn read_receipt(&self, _sender: &str, _timestamp: i64) {}
     fn set_avatar(
         &self,
-        job: &crate::agent::Job,
-        source: &crate::agent::Job,
-        data: &str,
-    ) -> Result<(), String>;
+        _job: &crate::agent::Job,
+        _source: &crate::agent::Job,
+        _data: &str,
+    ) -> Result<(), String> {
+        Err("Unsupported by this channel".into())
+    }
 
     // ── Media ──
-    fn download_attachment(&self, id: &str, from: &str) -> Result<Vec<u8>, String>;
+    fn download_attachment(&self, _id: &str, _from: &str) -> Result<Vec<u8>, String> {
+        Err("Attachments unsupported".into())
+    }
     /// Forget a received file wherever the service keeps it
     fn delete_attachment(&self, _dir: &str, _id: &str) {}
     /// Delete received files older than `max_age`; how many were removed
@@ -504,7 +602,7 @@ pub trait Channel: Send + Sync {
         false
     }
     fn applied_withdrawals(&self) {}
-    /// Messages the account sent from another device, to add to the archive
+    /// Drain delivered messages and notices for the archive, with display text, not markup.
     fn take_sent(&self) -> Vec<(String, Message)> {
         Vec::new()
     }
@@ -587,13 +685,11 @@ mod tests {
         fn list_groups(&self) -> Result<Vec<Group>, String> {
             Ok(Vec::new())
         }
-        fn send_message(&self, _: &str, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn send_message_when(
+        fn send_text_when(
             &self,
             _: &str,
             _: &str,
+            _: Transcript,
             live: &dyn Fn() -> bool,
         ) -> Result<(), String> {
             live().then_some(()).ok_or_else(|| "stale".to_string())
@@ -616,61 +712,6 @@ mod tests {
             _: i64,
         ) -> Result<(), String> {
             Ok(())
-        }
-        fn send_report(
-            &self,
-            _: &str,
-            _: &str,
-            _: &Message,
-            _: Option<&str>,
-            _: &str,
-            _: &dyn Fn() -> bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn send_image(&self, _: &crate::agent::Job, _: &str, _: &[u8]) -> Result<(), String> {
-            Ok(())
-        }
-        fn send_images(
-            &self,
-            _: &crate::agent::Job,
-            _: &str,
-            _: &[(String, Vec<u8>)],
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn send_files(
-            &self,
-            _: &crate::agent::Job,
-            _: &str,
-            _: &[(String, &str, Vec<u8>)],
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn send_voice_note(
-            &self,
-            _: &str,
-            _: &[u8],
-            _: &str,
-            _: Option<&Message>,
-            _: i64,
-            _: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn send_reaction(&self, _: &str, _: &str, _: &Message, _: i64) -> Result<(), String> {
-            Ok(())
-        }
-        fn set_avatar(
-            &self,
-            _: &crate::agent::Job,
-            _: &crate::agent::Job,
-            _: &str,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn download_attachment(&self, _: &str, _: &str) -> Result<Vec<u8>, String> {
-            Err("none".to_string())
         }
     }
 
@@ -695,6 +736,8 @@ mod tests {
     fn signal_is_the_default_service_with_every_capability() {
         assert_eq!(active().name(), "signal");
         let caps = active().capabilities();
-        assert!(caps.calls && caps.membership_history && caps.timers && caps.reactions);
+        assert!(
+            caps.media && caps.calls && caps.membership_history && caps.timers && caps.reactions
+        );
     }
 }

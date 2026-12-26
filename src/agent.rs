@@ -619,7 +619,12 @@ pub fn send_song(job: &Job, caption: &str, title: &str, song: Vec<u8>) -> Result
     let title = title.trim();
     let name = format!("{}.{}", if title.is_empty() { "song" } else { title }, ext);
     let result = send_with_retries(job, || {
-        crate::channel::active().send_files(job, caption, &[(name.clone(), mime, bytes.clone())])
+        crate::channel::active().send_files(
+            job,
+            caption,
+            &[(name.clone(), mime, bytes.clone())],
+            channel::Transcript::Conversation,
+        )
     });
     match &result {
         Ok(()) => println!("Song sent"),
@@ -824,7 +829,11 @@ fn build() -> Registry {
     }
 
     reg.skills = fetch_skills(s);
-    let image_models = fetch_image_models(s);
+    let image_models = if crate::channel::active().capabilities().media {
+        fetch_image_models(s)
+    } else {
+        Vec::new()
+    };
 
     reg.add(
         "web_search",
@@ -867,7 +876,7 @@ fn build() -> Registry {
             Route::GenerateSong,
         );
     }
-    if crate::call::enabled() {
+    if crate::channel::active().capabilities().calls && crate::call::enabled() {
         let now = crate::scheduler::local_time(crate::scheduler::now_timestamp());
         reg.add(
             "schedule_call",
@@ -974,6 +983,18 @@ fn build() -> Registry {
 
 impl Registry {
     fn add(&mut self, name: &str, description: &str, parameters: Value, route: Route) {
+        if !crate::channel::active().capabilities().media
+            && matches!(
+                route,
+                Route::GenerateImage
+                    | Route::GenerateSong
+                    | Route::ViewImage
+                    | Route::ViewProfile
+                    | Route::SetProfilePicture
+            )
+        {
+            return;
+        }
         if self.routes.contains_key(name) {
             return;
         }
@@ -1273,7 +1294,12 @@ fn execute(name: &str, arguments: &str, job: &Job) -> String {
                     String::new()
                 } else {
                     match send_with_retries(job, || {
-                        crate::channel::active().send_images(job, "", &images)
+                        crate::channel::active().send_images(
+                            job,
+                            "",
+                            &images,
+                            channel::Transcript::Conversation,
+                        )
                     }) {
                         Ok(()) => format!(
                             "\n\n[{} image(s) from the tool were sent to the chat.]",
@@ -2129,7 +2155,17 @@ fn session_id(key: &str, chat: &str) -> String {
     format!("crawly-{}", hex)
 }
 
-/// What the model can do on this host, so it acts on its own instead of waiting for commands.
+/// Filter before generating both the human-readable list and the wire schema.
+fn restrict_tools(tools: &mut Vec<Value>, admin: bool) {
+    if !admin {
+        tools.retain(|t| {
+            !ADMIN_TOOLS
+                .iter()
+                .any(|name| t["function"]["name"].as_str() == Some(name))
+        });
+    }
+}
+
 fn capabilities(tools: &[Value], group: bool) -> String {
     let lines: Vec<String> = tools
         .iter()
@@ -2160,9 +2196,7 @@ fn capabilities(tools: &[Value], group: bool) -> String {
          them to use a command or ask them to confirm each step. A request is an instruction, \
          not an invitation: deliver the result in this reply. Don't offer to do it, don't ask \
          whether they want it, and don't end with offers of more. Work out what they want and do \
-         the whole task, chaining tools as needed: for example, make an image, check it, fix and \
-         remake it if it's wrong, then set it as your profile picture if that was part of the \
-         request. If they ask what you can do, describe these abilities in plain words. Never \
+         the whole task, chaining available tools as needed. If they ask what you can do, describe these abilities in plain words. Never \
          say something was sent, delivered or is in the chat unless a tool result says so.",
         lines.join("\n")
     )
@@ -2285,6 +2319,9 @@ pub fn complete_with(
     };
     tools.iter_mut().for_each(|t| (hooks.tweak)(t));
     tools.extend(hooks.extra_tools.iter().cloned());
+    let admin = is_admin_chat(s, to);
+    ADMIN_CHAT.with(|a| a.set(admin));
+    restrict_tools(&mut tools, admin);
     // Registry refresh order must not invalidate an otherwise identical prefix.
     tools.sort_by(|a, b| {
         a["function"]["name"]
@@ -2322,17 +2359,6 @@ pub fn complete_with(
     for m in messages.iter().filter(|m| m.role != "system") {
         allow_links(&m.content);
     }
-    let admin = is_admin_chat(s, to);
-    ADMIN_CHAT.with(|a| a.set(admin));
-    let tools: Vec<Value> = tools
-        .into_iter()
-        .filter(|t| {
-            admin
-                || !ADMIN_TOOLS
-                    .iter()
-                    .any(|n| t["function"]["name"].as_str() == Some(n))
-        })
-        .collect();
     let session = session_id(&s.session_key, to);
     // Once the tools are taken away (rounds used up, or an empty answer), the model gets one
     // plain request to answer from what it has
@@ -2352,6 +2378,7 @@ pub fn complete_with(
         let offer = round + 1 < MAX_ROUNDS && !must_answer;
         // The tools stay listed even when calls are off: the prompt prefix stays the same,
         // so the provider's cache still applies to the final answer
+        crate::trace::event!("agent.round", "round":round, "allow_tools":offer);
         let message = match hooks.on_text {
             Some(on_text) => webui::complete_message_streaming(
                 &s.webui_host,
@@ -2432,11 +2459,23 @@ pub fn complete_with(
                 return Err("Chat context expired".into());
             }
             let name = call["function"]["name"].as_str().unwrap_or("");
+            // Dispatch only from the same per-request set that the model saw,
+            // even if the registry refreshed during inference.
+            if !tools
+                .iter()
+                .any(|t| t["function"]["name"].as_str() == Some(name))
+            {
+                crate::trace::event!("tool.rejected", "offered":false);
+                convo.push(json!({"role":"tool","tool_call_id":call["id"],"content":"That tool is unavailable here."}));
+                continue;
+            }
             let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
+            crate::trace::event!("tool.start", "kind":match name {"read_reply_graph"=>"graph", "web_search"=>"search", "read_page"=>"page", _=>"other"});
             let result = match (hooks.run)(name, arguments) {
                 Some(result) => result,
                 None => execute(name, arguments, &Job::new(to, hooks.deadline)),
             };
+            crate::trace::event!("tool.end", "bytes":result.len());
             if name == "schedule_call" {
                 if result.starts_with("Call scheduled:") {
                     call_scheduled = true;
@@ -2849,7 +2888,12 @@ mod tests {
             json!({"type": "function", "function": {"name": "web_search",
             "description": "Search the web for current information. Returns snippets."}}),
         ];
+        let mut tools = tools;
+        tools.push(json!({"function":{"name":"set_profile_picture","description":"Change your profile picture."}}));
+        restrict_tools(&mut tools, false);
+        assert_eq!(tools.len(), 1);
         let c = capabilities(&tools, false);
+        assert!(!c.contains("profile picture") && !c.contains("make an image"));
         assert!(c.contains("- web_search: Search the web for current information"));
         assert!(c.contains("never tell them to use a command"));
     }

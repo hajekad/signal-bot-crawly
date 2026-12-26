@@ -119,6 +119,7 @@ pub fn compact(
     {
         return;
     }
+    crate::trace::event!("context.compact", "rows":messages.len(), "summarizing":split);
     let transcript = graph.compaction_input(&messages[..split]);
     if graph.deadline() <= crate::retention::now() {
         return;
