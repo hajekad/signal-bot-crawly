@@ -199,6 +199,16 @@ pub fn local_offset(utc: u64) -> i64 {
     (hours + i64::from(dst && eu_summer_time(utc))) * SECS_PER_HOUR as i64
 }
 
+/// Scroll-back anchors use the offset at the original post, even across a DST change.
+pub fn digest_stamp(millis: i64) -> (String, String) {
+    let utc = millis.max(0) as u64 / 1000;
+    let local = (utc as i64 + local_offset(utc)).max(0) as u64;
+    let (_, m, d) = days_to_ymd(local / SECS_PER_DAY);
+    let h = local % SECS_PER_DAY / SECS_PER_HOUR;
+    let min = local % SECS_PER_HOUR / 60;
+    (format!("{d}.{m}."), format!("{h:02}:{min:02}"))
+}
+
 /// `utc` as local "YYYY-MM-DD HH:MM" and the weekday.
 pub fn local_time(utc: u64) -> String {
     const DAYS: [&str; 7] = [

@@ -2015,6 +2015,20 @@ fn read_skill_file(s: &Settings, skill: &Skill, file: &str) -> Result<String, St
     }
 }
 
+/// One attempt on the configured image engine. A cover never replaces the chat's
+/// last image, enters vision context or causes an extra delivery on failure.
+pub fn digest_cover(job: &Job, prompt: &str) -> Option<Vec<u8>> {
+    if !job.valid() {
+        return None;
+    }
+    let (_, bytes) = generate_image(settings(), &json!({"prompt": prompt})).ok()?;
+    if !job.valid() {
+        return None;
+    }
+    check_image(&bytes).ok()?;
+    Some(bytes)
+}
+
 /// A checked image: a blank or broken result is retried once on the same model, then on
 /// each other allowed model, before giving up.
 fn make_image(s: &Settings, args: &Value, job: &Job) -> Result<(String, Vec<u8>), String> {
@@ -2083,11 +2097,17 @@ fn generate_image(s: &Settings, args: &Value) -> Result<(String, Vec<u8>), Strin
         "{}/images/generations",
         s.image_api_url.trim_end_matches('/')
     );
-    let mut resp = agent
+    // Direct image calls bypass Open WebUI's privacy filter. OpenUncensored
+    // uses a compliance header instead of the provider routing object.
+    let mut request = agent
         .post(&url)
-        .header("Authorization", &format!("Bearer {}", s.image_api_key))
-        .send_json(&body)
-        .map_err(|e| e.to_string())?;
+        .header("Authorization", &format!("Bearer {}", s.image_api_key));
+    if url.starts_with("https://api.openuncensored.com/") {
+        request = request.header("X-OU-Compliance", "zdr");
+    } else {
+        webui::apply_privacy_routing(&mut body);
+    }
+    let mut resp = request.send_json(&body).map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
     let v: Value = resp
         .body_mut()

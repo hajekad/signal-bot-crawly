@@ -717,14 +717,22 @@ pub fn send_message(to: &str, markdown: &str) -> Result<(), String> {
 
 /// A digest is derived from many revocable records. Never archive its
 /// generated text as an independent Signal source.
-pub fn send_digest(group: &str, text: &str, until: i64) -> Result<(), String> {
+pub fn send_digest(
+    job: &crate::agent::Job,
+    text: &str,
+    cover: Option<&[u8]>,
+) -> Result<(), String> {
+    let group = job.chat();
     if !matches!(Thread::of(group), Thread::Group(_)) {
         return Err("Invalid summary destination".into());
     }
-    disclose("send", send_params(group, text, &[]), &[group], || {
-        crate::retention::now() < until
-    })
-    .map(|_| ())
+    let mut params = send_params(group, text, &[]);
+    if let Some(data) = cover {
+        if let Some((mime, ext)) = crate::agent::image_kind(data) {
+            params["attachments"] = json!([attachment(&format!("week.{ext}"), mime, data)]);
+        }
+    }
+    disclose("send", params, &[group], || job.live()).map(|_| ())
 }
 
 /// Recheck a worker's lease after waiting for the Signal connection.
@@ -964,28 +972,28 @@ pub fn send_images(
     send_files(job, caption, &files)
 }
 
+fn attachment(name: &str, mime: &str, data: &[u8]) -> String {
+    use base64::prelude::*;
+    let safe: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    format!(
+        "data:{mime};filename={safe};base64,{}",
+        BASE64_STANDARD.encode(data)
+    )
+}
+
 /// Send files in one message, each as (file name, MIME type, bytes).
 pub fn send_files(
     job: &crate::agent::Job,
     caption: &str,
     files: &[(String, &str, Vec<u8>)],
 ) -> Result<(), String> {
-    use base64::prelude::*;
     let to = job.chat();
     let attachments: Vec<String> = files
         .iter()
-        .map(|(name, mime, data)| {
-            let safe: String = name
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                .collect();
-            format!(
-                "data:{};filename={};base64,{}",
-                mime,
-                safe,
-                BASE64_STANDARD.encode(data)
-            )
-        })
+        .map(|(name, mime, data)| attachment(name, mime, data))
         .collect();
     let mut params = send_params(to, caption, &[]);
     params["attachments"] = json!(attachments);
@@ -1734,8 +1742,13 @@ impl crate::channel::Channel for Signal {
     fn is_account_id(&self, id: &str) -> bool {
         is_aci(id)
     }
-    fn send_digest(&self, group: &str, text: &str, until: i64) -> Result<(), String> {
-        send_digest(group, text, until)
+    fn send_digest(
+        &self,
+        job: &crate::agent::Job,
+        text: &str,
+        cover: Option<&[u8]>,
+    ) -> Result<(), String> {
+        send_digest(job, text, cover)
     }
     fn send_shared_draft(
         &self,

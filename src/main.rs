@@ -1521,7 +1521,7 @@ fn main() {
                 };
                 archive.summarize(
                     id,
-                    graph::digest::Period::Scheduled(window.clone()),
+                    graph::digest::Period::Scheduled(config.schedule, window.clone()),
                     &model,
                     &prompt,
                     cards.selected_deadline(id),

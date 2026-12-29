@@ -517,9 +517,14 @@ pub trait Channel: Send + Sync {
     fn is_account_id(&self, _id: &str) -> bool {
         false
     }
-    /// A scheduled summary to a group, only while `until` hasn't passed
-    fn send_digest(&self, group: &str, text: &str, _until: i64) -> Result<(), String> {
-        self.send_message(group, text)
+    /// A revocable group summary, never a new archive source. Text-only by default.
+    fn send_digest(
+        &self,
+        job: &crate::agent::Job,
+        text: &str,
+        _cover: Option<&[u8]>,
+    ) -> Result<(), String> {
+        self.send_message_when(job.chat(), text, &|| job.live())
     }
     /// A draft visible to `who` in DM `chat`, covering what they share in `groups`
     fn send_shared_draft(

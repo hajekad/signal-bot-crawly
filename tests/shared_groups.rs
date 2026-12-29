@@ -156,7 +156,25 @@ fn webui(s: TcpStream, round: &mut usize) {
                 assert!(text.contains("west-source") && text.contains("passive-correction"));
                 assert!(text.contains("replying to") && text.contains("signal_header"));
                 assert!(!text.contains("ordinary follow-up") && !text.contains("east-source"));
-                json!({"content":"The crossing was postponed."})
+                let prompt = body["messages"][1]["content"].as_str().unwrap();
+                let edition = prompt
+                    .split_once("\"edition\":\"")
+                    .unwrap()
+                    .1
+                    .split('"')
+                    .next()
+                    .unwrap();
+                let row: Value = serde_json::from_str(
+                    prompt
+                        .lines()
+                        .find(|line| line.contains("west-source"))
+                        .unwrap(),
+                )
+                .unwrap();
+                let answer = json!({"edition":edition,"highlights":[
+                    {"source":row["source"],"text":"The crossing was postponed."}
+                ]});
+                json!({"content":answer.to_string()})
             }
             10 => {
                 assert!(text.contains("data:image/jpeg;base64,") && text.contains("riverbank"));
@@ -806,14 +824,11 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
             }
             "send" if sent == 3 => {
                 assert_eq!(params["groupId"], "w");
-                assert!(params["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("The crossing was postponed."));
-                assert!(params["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("2 messages summarized"));
+                assert_eq!(
+                    params["message"],
+                    "1.1. · 💬 2\n• 1.1. 01:00  The crossing was postponed."
+                );
+                assert!(params["attachments"].is_null());
                 sent += 1;
                 // A passive image, older than the entire PickRef window.
                 let mut photo = json!({"timestamp":17,"message":"riverbank","attachments":[{"id":"photo","contentType":"image/jpeg","size":8}]});

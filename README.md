@@ -231,11 +231,16 @@ phone attach it with 📎 → File. A card's `.json` works too.
 
 ### Group helpers
 
-- **Summaries** use surviving group messages since the last `forget`. Scheduled
-  digests cover the preceding daily, weekly or monthly interval ending at 09:00 UTC
-  (`SCHEDULE`). Manual reads have a separate delivery checkpoint. With `SIGNAL_HISTORY`
-  enabled, both read the sealed archive across restarts. Long windows use source
-  selection, with original messages reopened for the final summary.
+- **Summaries** show the message count and up to three highlights. Each starts with
+  the local date and time of a post worth scrolling back to. Weekly digests can add
+  a running joke or mood, a separate tongue-in-cheek score and an illustration in
+  the same message. The image engine gets only stock symbols chosen for that week,
+  such as a cat and a server. If generation fails, the text goes out on its own.
+  Scheduled digests use surviving group messages since `forget` in the preceding
+  daily, weekly or monthly interval ending at 09:00 UTC (`SCHEDULE`). Manual reads
+  have a separate delivery checkpoint. With `SIGNAL_HISTORY` enabled, both read the
+  sealed archive across restarts. Long windows use source selection, with original
+  messages reopened for the final summary.
 - **Fact-checks**: reply to a message with `@bot is this true?` and it checks every claim in the
   thread, with a web search when it helps.
 - **Per-chat model**: `models` lists what your Open WebUI offers, `use <model>` switches the
@@ -491,7 +496,7 @@ Everything is set through environment variables. Only the first two are required
 | `STT_MODEL` | `mistralai/voxtral-mini-transcribe-3-0` | Speech recognition model. On OpenRouter HTTP 402, retries the clip using `AUDIO_MODEL` with ZDR on the same endpoint and retries primary STT after one minute. `AUDIO_MODEL=none` disables this fallback. |
 | `TTS_VOICE` | `jessica` | Default voice (a name from `voices`) |
 | `CALLS` | on with speech | `false` stops it from answering or making calls |
-| `LOCAL_UTC_OFFSET` / `LOCAL_EU_DST` | `1` / `true` | Local time for planned calls: hours from UTC, EU summer time |
+| `LOCAL_UTC_OFFSET` / `LOCAL_EU_DST` | `1` / `true` | Local time for digest timestamps and planned calls: hours from UTC, EU summer time |
 
 **Tools**
 
@@ -521,6 +526,8 @@ it loads one when a task calls for it.
 **Prompts** (built-in defaults; `{bot_name}` is filled in): `DM_PROMPT`, `SUMMARY_PROMPT`,
 `SCHEDULED_SUMMARY_PROMPT`, `SEARCH_PROMPT`, `FACT_CHECK_PROMPT`. Summaries: `SCHEDULE`
 (`daily`, `weekly` default, `monthly`), `GROUP_REFRESH_INTERVAL` (seconds, `300`).
+Summary prompts set the editorial style. Crawly supplies the output format, dates
+and message count, and limits each highlight to 20 words and 120 characters.
 
 ## Upgrading
 

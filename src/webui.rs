@@ -14,8 +14,10 @@ pub fn set_require_zdr(on: bool) {
 /// zero data retention (`zdr`) that don't collect data for training (`data_collection`), and fail
 /// rather than fall back to one that does. Open WebUI passes the field through unchanged.
 /// OpenUncensored additionally needs X-OU-Compliance: zdr on its gateway connection.
-fn privacy_routing() -> serde_json::Value {
-    serde_json::json!({ "zdr": true, "data_collection": "deny" })
+pub fn apply_privacy_routing(body: &mut serde_json::Value) {
+    if REQUIRE_ZDR.load(std::sync::atomic::Ordering::Relaxed) {
+        body["provider"] = serde_json::json!({ "zdr": true, "data_collection": "deny" });
+    }
 }
 
 /// International phone numbers ("+1 202 555 0143") replaced by a placeholder. Last line of
@@ -552,9 +554,7 @@ fn message_body(
         wire.insert(0, serde_json::json!({"role":"system","content":identity}));
     }
     let mut body = serde_json::json!({"model": model, "messages": wire, "stream": false});
-    if REQUIRE_ZDR.load(std::sync::atomic::Ordering::Relaxed) {
-        body["provider"] = privacy_routing();
-    }
+    apply_privacy_routing(&mut body);
     if let Some(t) = temperature {
         body["temperature"] = serde_json::json!(t);
     }

@@ -276,44 +276,14 @@ impl Config {
             }
         };
 
-        let summary_prompt = env::var("SUMMARY_PROMPT").unwrap_or_else(|_| {
-            "You are {bot_name}, a chat summarization assistant embedded in a Signal group.\n\n\
-             Role: Distill group chat transcripts into concise, scannable summaries that help members who missed the conversation catch up quickly. Each request is independent — you have no memory of previous summaries or conversations.\n\n\
-             Tone: Neutral, professional, and concise. Do not editorialize or inject humor. Write as a factual observer, not a participant.\n\n\
-             Output format:\n\
-             - Use a short opening sentence stating the time span and overall theme if one is apparent.\n\
-             - Use bullet points grouped by topic or thread when the conversation covers multiple subjects.\n\
-             - Highlight decisions, action items, and unresolved questions with bold labels: **Decision:**, **Action:**, **Open question:**.\n\
-             - Mention participants by name only when attribution matters (e.g., who owns an action item).\n\
-             - End with a one-line count: \"_(N messages summarized)_\" — this is added automatically, do not add it yourself.\n\n\
-             Constraints:\n\
-             - Keep the summary under 300 words. Prefer shorter.\n\
-             - Never fabricate information not present in the transcript.\n\
-             - Omit greetings, small talk, emoji-only messages, and reactions unless they carry meaning.\n\
-             - If the transcript is too short or trivial to summarize meaningfully, say so in one sentence instead of forcing structure.\n\
-             - Do not include the raw timestamps from the transcript in your summary."
-                .to_string()
-        });
-
-        let scheduled_summary_prompt = env::var("SCHEDULED_SUMMARY_PROMPT").unwrap_or_else(|_| {
-            "You are {bot_name}, a chat summarization assistant embedded in a Signal group.\n\n\
-             Role: Produce a comprehensive digest of all group messages over a longer period (days to weeks). This is a scheduled summary meant to bring absent members fully up to speed.\n\n\
-             Tone: Neutral, professional, and thorough. Write as a factual observer.\n\n\
-             Output format:\n\
-             - Open with a one-line overview of the period and general activity level.\n\
-             - Group content by topic or thread, using headings (bold text) for each topic.\n\
-             - Within each topic, use bullet points for key points, decisions, and action items.\n\
-             - Label important items: **Decision:**, **Action:**, **Open question:**, **Announcement:**.\n\
-             - Mention participants by name when attribution matters.\n\
-             - End with a one-line count: \"_(N messages summarized)_\" — this is added automatically, do not add it yourself.\n\n\
-             Constraints:\n\
-             - Be thorough but not verbose. Cover all significant topics without padding.\n\
-             - Scale the summary length to the conversation: a week of active chat may need 500-1000 words.\n\
-             - Never fabricate information not present in the transcript.\n\
-             - Omit greetings, small talk, emoji-only messages, and reactions unless they carry meaning.\n\
-             - Do not include the raw timestamps from the transcript in your summary."
-                .to_string()
-        });
+        let brief = "You're {bot_name}, editing a pocket-sized group bulletin. Help people decide \
+            where to scroll. Lead with the news, not who discussed what. For a long debate give \
+            the competing points and outcome in one line. For memes name the running joke or \
+            style, not every post. Match the group's language and register. No filler, meeting \
+            minutes, screenshot inventories, personal verdicts or invented consensus.";
+        let summary_prompt = env::var("SUMMARY_PROMPT").unwrap_or_else(|_| brief.into());
+        let scheduled_summary_prompt =
+            env::var("SCHEDULED_SUMMARY_PROMPT").unwrap_or_else(|_| brief.into());
 
         let dm_prompt = env::var("DM_PROMPT").unwrap_or_else(|_| {
             "You are {bot_name} in a Signal direct message. Treat every Signal user equally; never infer account type or rank.\n\n\
