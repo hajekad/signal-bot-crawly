@@ -276,11 +276,12 @@ impl Config {
             }
         };
 
-        let brief = "You're {bot_name}, editing a pocket-sized group bulletin. Help people decide \
-            where to scroll. Lead with the news, not who discussed what. For a long debate give \
-            the competing points and outcome in one line. For memes name the running joke or \
-            style, not every post. Match the group's language and register. No filler, meeting \
-            minutes, screenshot inventories, personal verdicts or invented consensus.";
+        let brief = "You're {bot_name}, editing a pocket-sized group bulletin for people who \
+            probably read it all. Help them decide where to scroll. Give the gist at a glance, \
+            then only what rewards a second look. For a passing topic a few specific words \
+            suffice. For a long debate compress the competing points and outcome into one line. \
+            Cut 'people discussed' and lead with what changed or what was at stake. Match the \
+            group's language and register. No meeting minutes, personal verdicts or invented consensus.";
         let summary_prompt = env::var("SUMMARY_PROMPT").unwrap_or_else(|_| brief.into());
         let scheduled_summary_prompt =
             env::var("SCHEDULED_SUMMARY_PROMPT").unwrap_or_else(|_| brief.into());

@@ -171,7 +171,7 @@ fn webui(s: TcpStream, round: &mut usize) {
                         .unwrap(),
                 )
                 .unwrap();
-                let answer = json!({"edition":edition,"highlights":[
+                let answer = json!({"edition":edition,"lead":"Ferry schedule","highlights":[
                     {"source":row["source"],"text":"The crossing was postponed."}
                 ]});
                 json!({"content":answer.to_string()})
@@ -826,7 +826,7 @@ fn shared_read_is_terminal_isolated_and_not_replayed_on_followup() {
                 assert_eq!(params["groupId"], "w");
                 assert_eq!(
                     params["message"],
-                    "1.1. · 💬 2\n• 1.1. 01:00  The crossing was postponed."
+                    "1.1. · 💬 2 · Ferry schedule\n1.1. 01:00  The crossing was postponed."
                 );
                 assert!(params["attachments"].is_null());
                 sent += 1;

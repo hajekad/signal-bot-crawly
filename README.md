@@ -231,11 +231,13 @@ phone attach it with 📎 → File. A card's `.json` works too.
 
 ### Group helpers
 
-- **Summaries** show the message count and up to three highlights. Each starts with
-  the local date and time of a post worth scrolling back to. Weekly digests can add
-  a running joke or mood, a separate tongue-in-cheek score and an illustration in
-  the same message. The image engine gets only stock symbols chosen for that week,
-  such as a cat and a server. If generation fails, the text goes out on its own.
+- **Summaries** open with the message count and what filled the chat, down to the
+  style of memes or a shared reaction when clear. That can be the whole summary.
+  Up to three exchanges worth revisiting follow, each with a local date and time
+  and the key point or outcome. Weekly digests can add a separate joke score and
+  an illustration in the same message. The image engine gets only stock symbols
+  chosen for that week, such as a cat and a server. If generation fails, the text
+  goes out on its own.
   Scheduled digests use surviving group messages since `forget` in the preceding
   daily, weekly or monthly interval ending at 09:00 UTC (`SCHEDULE`). Manual reads
   have a separate delivery checkpoint. With `SIGNAL_HISTORY` enabled, both read the
